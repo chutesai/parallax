@@ -1,0 +1,51 @@
+{
+  "round": 3,
+  "package": "R7",
+  "authority": "STAGE23_PACKAGES_2026-11-04.md section 1 row R7; _briefs/r7_r1.md (allocate filenames before creation, as M did)",
+  "allocated_before_creation": [
+    "ops/qual/dyn_sim/stage2/__init__.py",
+    "ops/qual/dyn_sim/stage2/fleet2.py",
+    "ops/qual/dyn_sim/stage2/switching.py",
+    "ops/qual/dyn_sim/stage2/versions.py",
+    "ops/qual/dyn_sim/stage2/flood.py",
+    "ops/qual/dyn_sim/stage2/budgets2.py",
+    "ops/qual/dyn_sim/stage2/fixtures.py",
+    "ops/qual/dyn_sim/stage2/evidence.py",
+    "ops/qual/dyn_drills/at32a.py",
+    "ops/qual/dyn_drills/at32b.py",
+    "ops/qual/dyn_drills/at32c.py",
+    "ops/qual/dyn_drills/at32d.py",
+    "ops/qual/dyn_drills/at32e.py",
+    "ops/qual/dyn_drills/at32f.py",
+    "ops/qual/dyn_sim/stage2/run.py",
+    "ops/qual/dyn_sim/stage2/replay_observer.py"
+  ],
+  "tests": [
+    "tests/qual/dyn_sim/stage2/__init__.py",
+    "tests/qual/dyn_sim/stage2/conftest.py",
+    "tests/qual/dyn_sim/stage2/test_fleet2_plan.py",
+    "tests/qual/dyn_sim/stage2/test_budgets2.py",
+    "tests/qual/dyn_sim/stage2/test_fixture_scenarios.py",
+    "tests/qual/dyn_sim/stage2/test_switching_real.py",
+    "tests/qual/dyn_sim/stage2/test_drills_at32.py",
+    "tests/qual/dyn_sim/stage2/test_evidence.py",
+    "tests/dyn/r7/conftest.py",
+    "tests/dyn/r7/test_replay_probe.py"
+  ],
+  "evidence": "tests/dyn/r7/evidence/round{1,2,3}/; promotion only with MESH_DYN_WRITE_EVIDENCE=1; new run outputs under .artifacts/r7_r3/",
+  "work_summary": "docs/ops/dynamic_fleet/work_summaries/WORK_SUMMARY_R7.md",
+  "never_edit_stage1_seams": [
+    "ops/qual/dyn_sim/{sim,fleet,real_sim,budgets,worker,real_worker,views,report,metrics,relay_bytes}.py",
+    "ops/qual/dyn_drills/{model,run,support,pytest_plugin}.py + ALLOCATIONS.json (M round5; R7 adds at32*.py new files only)",
+    "ops/qual/dyn_soak/{compose,topology,scenarios,harness}.py"
+  ],
+  "fixture_stand_ins_named_per_package": {
+    "R1": "fixtures.FixtureLivenessAggregator (real: CTL/liveness.py LivenessAggregator, transfer_liveness, batched_freshness)",
+    "R2": "fixtures.FixtureRolloutController (real: CS/rollout.py RolloutController, UpgradeAgent, RolloutOrder)",
+    "R3": "fixtures.FixtureStandbyFolder (real: DO/standby.py StandbyFolder, CS/replicas.py ReplicaPlanner, promote_standby)",
+    "R4": "fixtures.FixtureAdmission (real: ID/admission_policy.py AdmissionPolicy, DH/ratelimit.py RateLimiter, CS/admission_queue.py AdmissionQueue)",
+    "R5": "fixtures.FixtureOperatorRegistry (real: CS/operators.py OperatorRegistry, issue_operator_cert, CS/relay_health.py RelayHealthEjector)",
+    "R6": "fixtures.FixtureClasses (real: mesh/runtime/capability.py CapabilityClass, class_for, accum_for)"
+  },
+  "evidence_schema": "Evidence schema is local qualification output, not a RunObject field, wire record, or transaction row."
+}

@@ -1,0 +1,13 @@
+{
+  "source_commit": "7914a4a872c6104663d7c8571c903aafaaa9b747",
+  "source_files": {
+    "deterministic.py": "b31905dc8b784d02615518e3d9ec76e6f1a09c74b5ae3423c5a6c9f4fe5d976c",
+    "deterministic_kernels.py": "3d0316bcf5a404e73d9631c5d1416b9cd07d05250545b3c36c1856e15abacf29"
+  },
+  "transformations": [
+    "package-relative imports; reversible recipe dispatch",
+    "constant-time integer tile index in place of a one-hot integer reduction; identical partial addresses",
+    "unchanged per-CTA floating operations and ordered left-to-right FP32 reduction",
+    "sparkperf4: row-owned DB/DC sum keeps original 128-row MMA partials and explicit left-to-right FP32 add.rn; DZ partial order unchanged; no DB/DC partial-plane traffic"
+  ]
+}

@@ -1,0 +1,88 @@
+syntax = "proto3";
+package mesh.coordinator;
+
+service CoordinatorService {
+  rpc HardBarrier(BarrierRequest) returns (BarrierResponse);
+  rpc SoftBarrier(BarrierRequest) returns (BarrierResponse);
+  rpc BackboneSync(BackboneSyncRequest) returns (BackboneSyncResponse);
+  rpc ExpertDeltas(ExpertDeltasRequest) returns (ExpertDeltasResponse);
+  rpc SharedExperts(SharedExpertsRequest) returns (SharedExpertsResponse);
+  rpc SurrogateWeights(SurrogateWeightsRequest) returns (SurrogateWeightsResponse);
+  rpc LatentSync(LatentSyncRequest) returns (LatentSyncResponse);
+  rpc CommitBarrier(CommitBarrierRequest) returns (CommitBarrierResponse);
+}
+
+message BackboneSyncRequest {
+  uint32 composer_id = 1;
+  uint64 step = 2;
+  bytes dense_params = 3;
+  bytes sparse_params = 4;
+  bool is_rebase = 5;
+  string round_key = 6;
+}
+message BackboneSyncResponse {
+  bytes dense_result = 1;
+  bytes sparse_result = 2;
+  bool success = 3;
+}
+
+message ExpertDeltasRequest {
+  uint32 composer_id = 1;
+  uint64 step = 2;
+  bytes delta_payload = 3;
+}
+message ExpertDeltasResponse {
+  bytes routed_deltas = 1;
+}
+
+message SharedExpertsRequest {
+  uint32 composer_id = 1;
+  uint64 step = 2;
+  bytes shared_expert_params = 3;
+}
+message SharedExpertsResponse {
+  bytes averaged_params = 1;
+}
+
+message SurrogateWeightsRequest {
+  uint32 composer_id = 1;
+  uint64 step = 2;
+  bytes weights = 3;
+  int32 version = 4;
+}
+message SurrogateWeightsResponse {
+  bytes weights = 1;
+  int32 version = 2;
+}
+
+message LatentSyncRequest {
+  uint32 composer_id = 1;
+  uint64 step = 2;
+  bytes latent_params = 3;
+  bool is_init = 4;
+}
+message LatentSyncResponse {
+  bytes synced_params = 1;
+}
+
+message BarrierRequest {
+  uint32 composer_id = 1;
+  uint64 step = 2;
+  float timeout_secs = 3;
+}
+message BarrierResponse {
+  bool go = 1;
+  repeated uint32 arrived_ids = 2;
+  repeated uint32 missing_ids = 3;
+  repeated uint32 dead_ids = 4;
+}
+
+message CommitBarrierRequest {
+  uint32 composer_id = 1;
+  string channel = 2;
+  uint32 round_id = 3;
+  uint64 step = 4;
+}
+message CommitBarrierResponse {
+  bool go = 1;
+}

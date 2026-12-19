@@ -1,0 +1,2 @@
+static constexpr const char* shader_source=R"NAXSOURCE(@METAL_SOURCE@)NAXSOURCE";
+static constexpr const char* shader_hash="@METAL_HASH@";

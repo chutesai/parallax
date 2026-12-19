@@ -1,0 +1,183 @@
+{
+  "v": 1,
+  "kind": "hwfirst-spec",
+  "hwfirst": true,
+  "execution_profile": "production",
+  "profile_note": "Operator template for the first mixed run. Identity pubs, package digests, corpus members, Mac class policy, and genesis-model hashes are filled by author-hwfirst from operator files. This file is not a CPU seal and does not invent owner eligibility.",
+  "operator_id": "parallax",
+  "single_operator": true,
+  "reduced_diversity": true,
+  "allowed_capacity_classes": ["spark-gb10-128", "m5max-128"],
+  "rank_count": 1,
+  "shape": "fine3_f7168_k10",
+  "geometry": {
+    "layers": 22,
+    "experts": 96,
+    "B": 4,
+    "slots": 2112
+  },
+  "geometry_note": "B=4 is a legal partition of 2112 slots (2112 % 4 == 0). It is not an SW03 owner-fit assignment.",
+  "tokenizer_id": "o200k-d1",
+  "sequence_length": 4096,
+  "adapter_rank": 32,
+  "vocab_padded": 201216,
+  "class_policies": {
+    "spark-gb10-128": {
+      "source": "hwrun_plan.md measured Spark geometry; recipe R-SPARKNUM sparkperf3; CUDA cap is a plan admission proposal, not a class floor",
+      "execution_recipe_id": "spark-gb10-flex-head4096-v2",
+      "dense_recipe_id": "spark-gb10-dense-head1024-v1",
+      "microbatch_tokens": 4096,
+      "accumulation": 16,
+      "owner_eligible": false,
+      "block_cap_1x": 0,
+      "block_cap_2x": 0,
+      "min_vram_bytes": 111669149696,
+      "min_vram_source": "hwrun_plan.md proposed Spark CUDA allocation cap 104GiB",
+      "measured_tokens_per_s": "UNBOUND",
+      "min_tokens_per_s": "UNBOUND",
+      "grant_token_cap": "UNBOUND"
+    },
+    "m5max-128": {
+      "status": "UNBOUND",
+      "source": "Mac accumulation must come from its measured signed class policy (SW05). Do not copy Spark.",
+      "owner_eligible": false,
+      "block_cap_1x": 0,
+      "block_cap_2x": 0,
+      "min_vram_bytes": 103079215104,
+      "min_vram_source": "R-MLXADMIT device cap 96GiB"
+    }
+  },
+  "owner_capacity": {
+    "status": "UNBOUND",
+    "owner_eligible": false,
+    "note": "SW03 has not delivered a fitting 2112-slot assignment. Never set owner_eligible by configuration."
+  },
+  "packages": "UNBOUND",
+  "source_digest": "UNBOUND",
+  "genesis_model": {
+    "status": "UNBOUND",
+    "note": "Bind packed ternary bases/scales, trunk/shared weights, factors/anchors and optimizer/RNG policy by original content hashes. No model blobs in control values."
+  },
+  "corpus": {
+    "status": "UNBOUND",
+    "kind": "mt-1-r7",
+    "seq_len": 4096,
+    "tile_tokens": 4096,
+    "part_tokens": 4096,
+    "origin": "owner-nas",
+    "transport": "origin-initiated-ssh-reverse-tunnel-to-ds-loopback",
+    "raw_corpus_on_trainers": false,
+    "raw_corpus_on_ds": false,
+    "members": []
+  },
+  "network_policy": {
+    "inv2": true,
+    "trainer_dials": "owner-ds-relays-only",
+    "third_party_relays": false,
+    "r5": false,
+    "etcd_to_trainers": false,
+    "peer_lifetime_ms": 600000
+  },
+  "relays": [
+    {
+      "id": "r0",
+      "host": "ds",
+      "host_addr": "192.0.2.40",
+      "host_arch": "x86_64",
+      "region": "ds-r0",
+      "failure_domain": "ds",
+      "capacity_class": "spark-gb10-128",
+      "capacity_class_note": "Schema requires a production class label on relay peer records. ds is the x86_64 control host, not a trainer.",
+      "voter": true,
+      "capacity_slots": 8,
+      "capacity_bps": 1000000,
+      "discovery_port": 19200,
+      "multiaddrs": ["/ip4/192.0.2.40/tcp/19200", "/ip4/192.0.2.40/tcp/19100"],
+      "public_endpoints": [
+        {"family": "public", "service": "discovery", "transport": "tcp", "multiaddr": "/ip4/192.0.2.40/tcp/19200"},
+        {"family": "public", "service": "bulk", "transport": "tcp", "multiaddr": "/ip4/192.0.2.40/tcp/19100"}
+      ],
+      "peer_urls": ["http://127.0.0.1:12380"],
+      "client_urls": ["http://127.0.0.1:12379"],
+      "etcd_endpoints": [
+        {"family": "public", "service": "etcd", "transport": "tcp", "multiaddr": "/ip4/127.0.0.1/tcp/12379"}
+      ]
+    },
+    {
+      "id": "r1",
+      "host": "ds",
+      "host_addr": "192.0.2.40",
+      "host_arch": "x86_64",
+      "region": "ds-r1",
+      "failure_domain": "ds",
+      "capacity_class": "spark-gb10-128",
+      "capacity_class_note": "Schema requires a production class label on relay peer records. ds is the x86_64 control host, not a trainer.",
+      "voter": true,
+      "capacity_slots": 8,
+      "capacity_bps": 1000000,
+      "discovery_port": 19201,
+      "multiaddrs": ["/ip4/192.0.2.40/tcp/19201", "/ip4/192.0.2.40/tcp/19101"],
+      "public_endpoints": [
+        {"family": "public", "service": "discovery", "transport": "tcp", "multiaddr": "/ip4/192.0.2.40/tcp/19201"},
+        {"family": "public", "service": "bulk", "transport": "tcp", "multiaddr": "/ip4/192.0.2.40/tcp/19101"}
+      ],
+      "peer_urls": ["http://127.0.0.1:22380"],
+      "client_urls": ["http://127.0.0.1:22379"],
+      "etcd_endpoints": [
+        {"family": "public", "service": "etcd", "transport": "tcp", "multiaddr": "/ip4/127.0.0.1/tcp/22379"}
+      ]
+    },
+    {
+      "id": "r2",
+      "host": "ds",
+      "host_addr": "192.0.2.40",
+      "host_arch": "x86_64",
+      "region": "ds-r2",
+      "failure_domain": "ds",
+      "capacity_class": "m5max-128",
+      "capacity_class_note": "Schema requires a production class label on relay peer records. ds is the x86_64 control host, not a trainer.",
+      "voter": true,
+      "capacity_slots": 8,
+      "capacity_bps": 1000000,
+      "discovery_port": 19202,
+      "multiaddrs": ["/ip4/192.0.2.40/tcp/19202", "/ip4/192.0.2.40/tcp/19102"],
+      "public_endpoints": [
+        {"family": "public", "service": "discovery", "transport": "tcp", "multiaddr": "/ip4/192.0.2.40/tcp/19202"},
+        {"family": "public", "service": "bulk", "transport": "tcp", "multiaddr": "/ip4/192.0.2.40/tcp/19102"}
+      ],
+      "peer_urls": ["http://127.0.0.1:32380"],
+      "client_urls": ["http://127.0.0.1:32379"],
+      "etcd_endpoints": [
+        {"family": "public", "service": "etcd", "transport": "tcp", "multiaddr": "/ip4/127.0.0.1/tcp/32379"}
+      ]
+    }
+  ],
+  "trainers": [
+    {
+      "id": "spark-0",
+      "host": "198.51.100.54",
+      "capacity_class": "spark-gb10-128",
+      "rank_count": 1,
+      "accelerator_count": 1,
+      "owner_eligible": false
+    },
+    {
+      "id": "spark-1",
+      "host": "198.51.100.78",
+      "capacity_class": "spark-gb10-128",
+      "rank_count": 1,
+      "accelerator_count": 1,
+      "owner_eligible": false
+    },
+    {
+      "id": "mac",
+      "host": "198.51.100.17",
+      "capacity_class": "m5max-128",
+      "rank_count": 1,
+      "accelerator_count": 1,
+      "owner_eligible": false,
+      "launch": "local"
+    }
+  ],
+  "attachment": "UNBOUND"
+}

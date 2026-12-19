@@ -1,0 +1,32 @@
+{
+  "commit": "dfa733801ca946773e95139c23f57ffcec80668a",
+  "files": [
+    {
+      "changes": [],
+      "destination": "learner/fine3_runtime.py",
+      "packaged_sha256": "8b774e366fda4a5c994b1c57a70c1f69b0fa197ce6fe3bd69a21552a5a1b990a",
+      "source": "integration/fine3_runtime.py",
+      "source_sha256": "8b774e366fda4a5c994b1c57a70c1f69b0fa197ce6fe3bd69a21552a5a1b990a"
+    },
+    {
+      "changes": [
+        "Package-relative lazy routing imports; numerical code unchanged."
+      ],
+      "destination": "learner/packed.py",
+      "packaged_sha256": "309c1cd0efc48949aa36753dd2e099f70b3f98889b23fc7b8e03ba0b398bcb65",
+      "source": "packed/layer.py",
+      "source_sha256": "1e973dfabceda1533e102e384e38aeeca0e0e06319eb442d9049c021a02cc61e"
+    },
+    {
+      "changes": [],
+      "destination": "learner/routing_kernels.py",
+      "packaged_sha256": "f151e91d748f0a47b706fd84f9a20b567a17d8f381523752367b424f540103bf",
+      "source": "packed/routing_kernels.py",
+      "source_sha256": "f151e91d748f0a47b706fd84f9a20b567a17d8f381523752367b424f540103bf"
+    }
+  ],
+  "license": "No top-level license notice in selected source tree; same local repository lineage. Upstream redistribution/license clearance requested from spark/linuxpkg.",
+  "ref": "best",
+  "selection": "Original reusable seam provenance retained. Full selected tuned graph/native closure is now recorded independently in TUNED_PROVENANCE.json; authoritative optimizer/initialization remain main objects. See README.md for supported native recipe and production mount gaps.",
+  "source_tree": "/opt/parallax/mesh"
+}

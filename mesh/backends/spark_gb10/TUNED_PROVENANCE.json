@@ -1,0 +1,545 @@
+{
+  "candidate_source_sha256": "ab71ec3f2283fa9ea8477b7d9f129cfbb2c9c40247f8b16442ddbe07c4256b09",
+  "commit": "dfa733801ca946773e95139c23f57ffcec80668a",
+  "files": [
+    {
+      "destination": "graph/_mamba3_stub.py",
+      "packaged_sha256": "81dc532f95822357531d04464fe1615dec5648c22c5da815ecfaca3ca556c4c4",
+      "source": "integration/frozen_mesh/mesh/model/_mamba3_stub.py",
+      "source_sha256": "1142e055cf350682399a28b5748459c778f237b210719a1209d12a358931640d"
+    },
+    {
+      "destination": "graph/_mamba_stub.py",
+      "packaged_sha256": "6732b2ba4faeeb216ed6470530f0ed60e8ef0adb4f2f23bc4a64b678e850931d",
+      "source": "integration/frozen_mesh/mesh/model/_mamba_stub.py",
+      "source_sha256": "97914c22eb2570c8a01ddde0e54530443f7577b79f5a51940d23447fcfa150fe"
+    },
+    {
+      "destination": "graph/atlas_memory.py",
+      "packaged_sha256": "b9e395b8635bd967411ca8edf8b15ff1a9d4918498be86c4ef5643245284541f",
+      "source": "integration/frozen_mesh/mesh/model/atlas_memory.py",
+      "source_sha256": "e39922f383f2cb4b94cb7eecf03cc83d4c22d361c78d40f70bcb6e36b6cff333"
+    },
+    {
+      "destination": "graph/attention.py",
+      "packaged_sha256": "b0c6dac50b31b72e70c9b51fec16399408a6bfae6b53c6c5bd814df2e6b07efd",
+      "source": "integration/frozen_mesh/mesh/model/attention.py",
+      "source_sha256": "8e011adc85a97196eeb0f2c5020043a7561f554a7284709aa3c5480866f53397",
+      "transformations": [
+        "sparkperf: pad partial MSA target keys on sequence axis; independent FP64 regression",
+        "sparkperf: preserve dense SDPA kernels and Q/K/V; regenerate only long-document intermediates in backward",
+        "R-SPARKNUM: immutable per-layer dense/Flex recipe dispatch; static Triton training Flex backend",
+        "Canonicalize unused singleton-axis RoPE backward strides; every accessed address is unchanged.",
+        "R-SPARKGRAD: scope explicit Triton Flex forward/backward and warm-up to the standalone reduction policy; preserve ambient deterministic recipe."
+      ]
+    },
+    {
+      "destination": "graph/block_attn_res.py",
+      "packaged_sha256": "13792b142857e35d30d379efd95f9161cc335c208c5fe90bc2a0ca0736dd00d9",
+      "source": "integration/frozen_mesh/mesh/model/block_attn_res.py",
+      "source_sha256": "3d3d3cf1e9d1585ec41247ab85b5772941496e12f9cbd8c5ede8bc8aa24951c7"
+    },
+    {
+      "destination": "graph/config.py",
+      "packaged_sha256": "7d90704adda28d3dc2cc2d7774d930892732b629efe9a531b246afa084fe0bb6",
+      "source": "integration/frozen_mesh/mesh/model/config.py",
+      "source_sha256": "755a066f4d90a070b03a3a9d7316eda1471ad08de7029c5110d1ba43e297c4a4"
+    },
+    {
+      "destination": "graph/cpu_adamw_replay.py",
+      "packaged_sha256": "40b62bfa0aab548846fe0622916fb88ad1f8ee25a681129db312d60e3d841cdf",
+      "source": "integration/frozen_mesh/mesh/model/cpu_adamw_replay.py",
+      "source_sha256": "40b62bfa0aab548846fe0622916fb88ad1f8ee25a681129db312d60e3d841cdf"
+    },
+    {
+      "destination": "graph/cutlass_grouped_expert.py",
+      "packaged_sha256": "a5741afe1e033e068de4c239612fce6783cd2791eef62be3c75add06133f7b3b",
+      "source": "integration/frozen_mesh/mesh/model/cutlass_grouped_expert.py",
+      "source_sha256": "27ece78f6ae5b2918dcf46d8839f81534b26f0d591998be78923ede523fd0b9a"
+    },
+    {
+      "destination": "graph/cutlass_grouped_expert_lora.py",
+      "packaged_sha256": "81f626a4e67f41706b3d988d900be2f7693e19b737df7ae50566107c7009b405",
+      "source": "integration/frozen_mesh/mesh/model/cutlass_grouped_expert_lora.py",
+      "source_sha256": "7363cd85e202a61ed23880457c8a8699eca8e27649b8bf946b1d22902772eae9"
+    },
+    {
+      "destination": "graph/deepseek_v4_streamed.py",
+      "packaged_sha256": "f61c1f893ec9b2a56c588a05264bfc9d8564a07eec4b5434a7c1d7ccd55ae97a",
+      "source": "integration/frozen_mesh/mesh/model/deepseek_v4_streamed.py",
+      "source_sha256": "f61c1f893ec9b2a56c588a05264bfc9d8564a07eec4b5434a7c1d7ccd55ae97a"
+    },
+    {
+      "destination": "graph/deepseek_v4_tilelang.py",
+      "packaged_sha256": "125de32efcfaae589783f2175fd70fbe42c8b1b880bb2b6ff5b1e63139242ac2",
+      "source": "integration/frozen_mesh/mesh/model/deepseek_v4_tilelang.py",
+      "source_sha256": "125de32efcfaae589783f2175fd70fbe42c8b1b880bb2b6ff5b1e63139242ac2"
+    },
+    {
+      "destination": "graph/dense_ffn.py",
+      "packaged_sha256": "39a6b9e5ecd05bc912288a4c8bb9706eb6f23a796cd76a77fc304b5363258250",
+      "source": "integration/frozen_mesh/mesh/model/dense_ffn.py",
+      "source_sha256": "028c564222533708722a61bf98e48d1066b7f868291bda2e4a727e21950101e1"
+    },
+    {
+      "destination": "graph/doc_context.py",
+      "packaged_sha256": "26ce28a24fbf0020a3646283605e230a7644c438d5f42b907ed5e39785a95856",
+      "source": "integration/frozen_mesh/mesh/model/doc_context.py",
+      "source_sha256": "2e744ed013d640dcc391705e5f2e834f1a44e6b4f2f3cd972e78ab59f891fd1e"
+    },
+    {
+      "destination": "graph/eda.py",
+      "packaged_sha256": "e43a8b55f97eaa645aec87ab673d2f13c9ac9c5021b6c8e6274dd0f86e84494e",
+      "source": "integration/frozen_mesh/mesh/model/eda.py",
+      "source_sha256": "b63c63ef2bb096c8a6424f9f70b779a1134b384c24b5d20baa744571b61553c1",
+      "transformations": [
+        "sparkperf4: omit DW zero fill only when the ordered reducer overwrites every element"
+      ]
+    },
+    {
+      "destination": "graph/eda_docmask.py",
+      "packaged_sha256": "0227df14518227b8c41f36dcce149858dd85c2030d26804968f4828d7ab89098",
+      "source": "integration/frozen_mesh/mesh/model/eda_docmask.py",
+      "source_sha256": "a3b6d53ed6710d0cb9bac17e20c3ab96bf6cedca067a117c483141721248dbf2"
+    },
+    {
+      "destination": "graph/eda_kernels.py",
+      "packaged_sha256": "360a61317640037d023c9442a4fcd2c1721abba88b300d30589b9d5e45964364",
+      "source": "integration/frozen_mesh/mesh/model/eda_kernels.py",
+      "source_sha256": "ac46288bae350ce98e086732a8d5ee114fb284657f9127f5aef4039cbd748c7e"
+    },
+    {
+      "destination": "graph/eda_native244.py",
+      "packaged_sha256": "74a868b7d669f5b5207397f58894a4775d8ed34f71457a3acef2850aa2c1a91e",
+      "source": "integration/frozen_mesh/mesh/model/eda_native244.py",
+      "source_sha256": "f2848bd5e386509c548d724fe537b7d3158d44783e85ff9f8b273ea88eeedf7f"
+    },
+    {
+      "destination": "graph/expert.py",
+      "packaged_sha256": "07e541a5ded1ccb76ef4f9638144aab5954ba7f5814a68231901bf624d49f845",
+      "source": "integration/frozen_mesh/mesh/model/expert.py",
+      "source_sha256": "07e541a5ded1ccb76ef4f9638144aab5954ba7f5814a68231901bf624d49f845"
+    },
+    {
+      "destination": "graph/expert_fragmentation.py",
+      "packaged_sha256": "1aeab4ecd3032689b43e7f1d3e116de8a1e1d3259906a2cc5aa66f245fa2246a",
+      "source": "integration/frozen_mesh/mesh/model/expert_fragmentation.py",
+      "source_sha256": "1aeab4ecd3032689b43e7f1d3e116de8a1e1d3259906a2cc5aa66f245fa2246a"
+    },
+    {
+      "destination": "graph/fused_coordquant.py",
+      "packaged_sha256": "2059494a38ed799ce0806308e14271eb4e2f81c4ffff00b08ada6708fe52aa32",
+      "source": "integration/frozen_mesh/mesh/model/fused_coordquant.py",
+      "source_sha256": "a4234c451749d1d10a24bc67ffd82e1754d6be3464e55c844bd7a5b19b429b68"
+    },
+    {
+      "destination": "graph/gdn2.py",
+      "packaged_sha256": "37042cf870d58f6a7b55dd5bc58604c190fc4d8658837dbf8183b5d049d80f2f",
+      "source": "integration/frozen_mesh/mesh/model/gdn2.py",
+      "source_sha256": "37042cf870d58f6a7b55dd5bc58604c190fc4d8658837dbf8183b5d049d80f2f"
+    },
+    {
+      "destination": "graph/hybrid.py",
+      "packaged_sha256": "7eba821b1ae7804aa90e03c8c2ffcf8933979780bcbdcdce40d2c340e7f90bcb",
+      "source": "integration/frozen_mesh/mesh/model/hybrid.py",
+      "source_sha256": "d6fedf54238deb34c8052226ff5d8240e243252077bee5f34418d08541d79d28"
+    },
+    {
+      "destination": "graph/int8_expert.py",
+      "packaged_sha256": "2cefe53fc81ccac0a6670cf2cc12c3ac39e343f503c9d5742836db4eac4578f6",
+      "source": "integration/frozen_mesh/mesh/model/int8_expert.py",
+      "source_sha256": "2cefe53fc81ccac0a6670cf2cc12c3ac39e343f503c9d5742836db4eac4578f6"
+    },
+    {
+      "destination": "graph/m2rnn.py",
+      "packaged_sha256": "9daea86c2d5e298260a564a60bb80987d8ef4c4ec824a05cb0a2dc20b325d978",
+      "source": "integration/frozen_mesh/mesh/model/m2rnn.py",
+      "source_sha256": "9daea86c2d5e298260a564a60bb80987d8ef4c4ec824a05cb0a2dc20b325d978"
+    },
+    {
+      "destination": "graph/mamba2.py",
+      "packaged_sha256": "cdcde2a476d4c2906af0d83a2038a0edc519041bf90b93926f0a166f26d95a29",
+      "source": "integration/frozen_mesh/mesh/model/mamba2.py",
+      "source_sha256": "35c0a10c95107e7b5f93135f78c6256c09b975888ff289a89babb6b38a843ada"
+    },
+    {
+      "destination": "graph/mamba3.py",
+      "packaged_sha256": "beab4ccd1c291f5d31e7546d89ccbadf35710106ba5bc56b1b7c6b417dbe0b6f",
+      "source": "integration/frozen_mesh/mesh/model/mamba3.py",
+      "source_sha256": "3dae2c4844552629212db70c52a9071d3fc5ae52ddd340212b4c5aa7ca95c42a"
+    },
+    {
+      "destination": "graph/mhc.py",
+      "packaged_sha256": "81fcd68f5b9ea9651cd7b5252567225a6f48fac805fe80f0906df4e60352ee47",
+      "source": "integration/frozen_mesh/mesh/model/mhc.py",
+      "source_sha256": "35875dccb6f0d736a2c0c1dc6f4c02dd9f4b84ec52025aa006087d537390355f"
+    },
+    {
+      "destination": "graph/mingru.py",
+      "packaged_sha256": "a60e36a94c2a44ef4749b1ec1d566a72b1f71bd763c712b7da3c253b924900fd",
+      "source": "integration/frozen_mesh/mesh/model/mingru.py",
+      "source_sha256": "134ec6b7ebacd8c873163dadeed9e4950920aa7296b634c7ed198069a83a9675"
+    },
+    {
+      "destination": "graph/moe.py",
+      "packaged_sha256": "58b0d386b6e17bac49be75b4f1fbdbc83c6ea3cd71bca7890069c81d8286d4be",
+      "source": "integration/frozen_mesh/mesh/model/moe.py",
+      "source_sha256": "4565fa52e1bdab0f3c7f60bfa3017bcfbbd188994387e08653f181c578e4c798"
+    },
+    {
+      "destination": "graph/moe_deepgemm.py",
+      "packaged_sha256": "d117462c0b3203b10ba78ccd16b6fe162cba1dd23a0818a2b5aac662904e96c8",
+      "source": "integration/frozen_mesh/mesh/model/moe_deepgemm.py",
+      "source_sha256": "240216e0584fe418c9932387a96a39e73337a3f5cd655cbc01f3b5aa90c31308"
+    },
+    {
+      "destination": "graph/moe_grouped.py",
+      "packaged_sha256": "5d51c7874ef398f34c11d9ef97dad8b2762a88d9ba90d15796913692dd7be436",
+      "source": "integration/frozen_mesh/mesh/model/moe_grouped.py",
+      "source_sha256": "e994c38a93f221bde7c897394120ebe92a4381f890e13324cf50db76d8bf5e25"
+    },
+    {
+      "destination": "graph/mtp.py",
+      "packaged_sha256": "d0bb7b2a3770467e8cee481dff93430825568e96ddc438f3cb1ba131c6149cae",
+      "source": "integration/frozen_mesh/mesh/model/mtp.py",
+      "source_sha256": "2bc4bd0dafe520b67c06cfca70a2e9721c460f5a45f0c296a095ca4f04d0b6e2"
+    },
+    {
+      "destination": "graph/norm_gain.py",
+      "packaged_sha256": "219e2068082b0426f679ce673d9141a23773ff805729bd8920fc4d344d7d804d",
+      "source": "integration/frozen_mesh/mesh/model/norm_gain.py",
+      "source_sha256": "ceebdd99faee0aa01fa0113784b0ec61b2b5c50a83ddcd8f9ee7926edc740ef8"
+    },
+    {
+      "destination": "graph/packed_ternary.py",
+      "packaged_sha256": "a14701f7103be41f1104dd6878a55f5ad9b16ccb12b25737969f90ab239f7136",
+      "source": "integration/frozen_mesh/mesh/model/packed_ternary.py",
+      "source_sha256": "12aabf3fcb9aec2828bbce37981e1565307f5d0264680ba2b3ec3742bb888abf"
+    },
+    {
+      "destination": "graph/parallax_evolution.py",
+      "packaged_sha256": "ee4b35da4f190cfe867df240a49d7a80986df344c1a64e40be161f0fefdaabdb",
+      "source": "integration/frozen_mesh/mesh/model/parallax_evolution.py",
+      "source_sha256": "ee4b35da4f190cfe867df240a49d7a80986df344c1a64e40be161f0fefdaabdb"
+    },
+    {
+      "destination": "graph/recompute_guard.py",
+      "packaged_sha256": "581e3553f78f165d410c748f81fb8903916bbde24df16900cdd7977cd254d738",
+      "source": "integration/frozen_mesh/mesh/model/recompute_guard.py",
+      "source_sha256": "581e3553f78f165d410c748f81fb8903916bbde24df16900cdd7977cd254d738"
+    },
+    {
+      "destination": "graph/router.py",
+      "packaged_sha256": "84feb205649fdaaae422ed79d2b08a7668b1534777e8ddb364990f6874ababd3",
+      "source": "integration/frozen_mesh/mesh/model/router.py",
+      "source_sha256": "84feb205649fdaaae422ed79d2b08a7668b1534777e8ddb364990f6874ababd3"
+    },
+    {
+      "destination": "graph/sparse_fp4_expert.py",
+      "packaged_sha256": "602d9abd31aba6d1baeb63216261843cc4a84f27e25828dc6f1219d21ac08035",
+      "source": "integration/frozen_mesh/mesh/model/sparse_fp4_expert.py",
+      "source_sha256": "49d9bc3692f466ae5f347e99571fd81283299d46ff0fc235f4a41828f1bde961",
+      "transformations": [
+        "grscanner (2c16a978): spell out the fourth cuSPARSELt version component in a docstring; executable Python AST unchanged"
+      ]
+    },
+    {
+      "destination": "graph/ternary_expert.py",
+      "packaged_sha256": "7b0034d9f7bdd62fc684a73c46e3d40bb05fd784ba0749ff97cb41e1012ce057",
+      "source": "integration/frozen_mesh/mesh/model/ternary_expert.py",
+      "source_sha256": "57a691daecdc0db67bc10cb0d674ccaf7d1e55e19e8918a841ad726adaad2e09"
+    },
+    {
+      "destination": "graph/trainable_packed_ternary.py",
+      "packaged_sha256": "c0be7a4da9ae778ecbb0cad4541b6520c75f7441005036a410d96225538c5bec",
+      "source": "integration/frozen_mesh/mesh/model/trainable_packed_ternary.py",
+      "source_sha256": "06de97673b69c231acbf17e557869653658c4f6cd4332307c5ba84fe19f1efda"
+    },
+    {
+      "destination": "graph/triton_block_attn_res.py",
+      "packaged_sha256": "1a1af85b6c3e547702df795a89b0502482cd40f64715cd42ed67a1a4a59853c2",
+      "source": "integration/frozen_mesh/mesh/model/triton_block_attn_res.py",
+      "source_sha256": "6a42449949aa4b0f0f85d764a79cdf086712a2b7e971ce05c8d8e05c989beea8",
+      "transformations": [
+        "sparkperf4: omit zero fills for ordered inter-stats and deterministic per-token qeff complete writes",
+        "R-SPARKGRAD: reduce deterministic BAR-head FP32 token partials in token order using the existing fixed reducer, replacing the cancellation-changing tree sum."
+      ]
+    },
+    {
+      "destination": "graph/triton_fp8.py",
+      "packaged_sha256": "4439c1eea30e691d179bf84de25eaa217adebf980618b8d773174681ce5f8a4e",
+      "source": "integration/frozen_mesh/mesh/model/triton_fp8.py",
+      "source_sha256": "4439c1eea30e691d179bf84de25eaa217adebf980618b8d773174681ce5f8a4e"
+    },
+    {
+      "destination": "graph/triton_moe_dw.py",
+      "packaged_sha256": "fa0f1209f509484f69a364a1268b5308455279f1a5b86023f8179eae964082dd",
+      "source": "integration/frozen_mesh/mesh/model/triton_moe_dw.py",
+      "source_sha256": "fa0f1209f509484f69a364a1268b5308455279f1a5b86023f8179eae964082dd"
+    },
+    {
+      "destination": "graph/triton_moe_routing.py",
+      "packaged_sha256": "c1f38c5f3c650c86ad55fd70ea968e495dabc8e02fba1cd76a22e425744b8c9f",
+      "source": "integration/frozen_mesh/mesh/model/triton_moe_routing.py",
+      "source_sha256": "c1f38c5f3c650c86ad55fd70ea968e495dabc8e02fba1cd76a22e425744b8c9f"
+    },
+    {
+      "destination": "graph/triton_surrogate.py",
+      "packaged_sha256": "83fbe5ad7ac4adff5627b7d0dee9f94593ee2ec5f1b4ae8da5ab479065ea26f0",
+      "source": "integration/frozen_mesh/mesh/model/triton_surrogate.py",
+      "source_sha256": "83fbe5ad7ac4adff5627b7d0dee9f94593ee2ec5f1b4ae8da5ab479065ea26f0"
+    },
+    {
+      "destination": "graph/triton_ternary.py",
+      "packaged_sha256": "36d519c9a59b85246a45681c836c9db87d770bebc49408492390600c218df276",
+      "source": "integration/frozen_mesh/mesh/model/triton_ternary.py",
+      "source_sha256": "e4b2b49e25bf70a1b57978037744384e4982bdcdef34f6d3b13b0eada73ca0f4"
+    },
+    {
+      "destination": "graph/triton_ternary_native.py",
+      "packaged_sha256": "d7ff08b1acb5228cf482c111d737ed9c339a670cceb04fb21e51fc9b2f8f8455",
+      "source": "integration/frozen_mesh/mesh/model/triton_ternary_native.py",
+      "source_sha256": "84f28093e1c9a410306c5e5548c23442c543753c573e57e3708a465843e36acc"
+    },
+    {
+      "destination": "native/beta_wgrad.py",
+      "packaged_sha256": "e44c99dc4e51881d070fa35c987d4343f73e8b41911ace03e050a050ce6c480f",
+      "source": "beta_wgrad/beta_wgrad.py",
+      "source_sha256": "0db8d8a38e93fc04b93ed1641636b50009c1eeeacb96dd5676086445c34a2df5"
+    },
+    {
+      "destination": "native/bucketed.py",
+      "packaged_sha256": "a1bcf764bb653d55ebb5824c52fc74b1a9c01d136f50b1145846d11c573df254",
+      "source": "packed_v3/bucketed.py",
+      "source_sha256": "8eaa077632b98596ce21e60ff3757f8df1572cdeb02938d423e3a794241cf5fd"
+    },
+    {
+      "backendend_adaptation": "explicit toolchain diagnostics / accumulation / restore discard; original source hash retained",
+      "destination": "native/cached_head.py",
+      "packaged_sha256": "9e08126c3dad5c5532cf06a86475a2a9f754a73055f3118932abe23d266b4f0a",
+      "previous_packaged_sha256": "dca3cbeeac7339960d2af18b2837c214c25b1cd91873c0be3bbb91914dae4df3",
+      "source": "head_cache/cached_head.py",
+      "source_sha256": "dca3cbeeac7339960d2af18b2837c214c25b1cd91873c0be3bbb91914dae4df3"
+    },
+    {
+      "destination": "native/chunk_kda.py",
+      "packaged_sha256": "6996bab8243bafa00b130cc0cb492a9e5cd1e376c6d4c228329db7007ac8d328",
+      "source": "gdn_cast_epilogue/source/chunk_kda.py",
+      "source_sha256": "6996bab8243bafa00b130cc0cb492a9e5cd1e376c6d4c228329db7007ac8d328"
+    },
+    {
+      "destination": "native/compact.py",
+      "packaged_sha256": "309cd413e04c672e32d2aef73eb4aded6224d55e86f03846f7a04996571d17eb",
+      "source": "compact_dgrad/compact.py",
+      "source_sha256": "ba7c106a1a1795ab9186792443230d0d854b830ea13539e3d11bc40f51d156e2"
+    },
+    {
+      "destination": "native/compact_block.py",
+      "packaged_sha256": "24d1cae528f89dec702ef36e4d24e45890d40adb16be6c981c32a316eb49b1da",
+      "source": "checkpoint_compact/compact_block.py",
+      "source_sha256": "1ce74221f60b6922c20c0945c67e45163147b79d1f82118c6cc910eabe984381"
+    },
+    {
+      "destination": "native/compact_bucket.py",
+      "packaged_sha256": "d2e35dea81f24ba031ab2ff6982edc8ec0575ac6a3b2e96072e9802d38c9e849",
+      "source": "compact_bucket/backend.py",
+      "source_sha256": "052c728e6442f2dcd63698be74263beec66285d5fb92184435be4ba7ab1113af",
+      "transformations": [
+        "sparkperf4: attach BF16 producer split metadata; preserve stock FP32 path"
+      ]
+    },
+    {
+      "destination": "native/compact_f11.py",
+      "packaged_sha256": "aadb31a6da4bb5eb542843d577484d14db0e9087312291ccd026b7da16701044",
+      "source": "integration/kernels/vendor/compact_f11.py",
+      "source_sha256": "2518f9f78be02f4ebf5e34d4a4c8cbb6a5cff32cc7e4520626ff1c6da782cdb3"
+    },
+    {
+      "destination": "native/consumer.cu",
+      "packaged_sha256": "c89578c58b3ae14777e28c2c03b8234739f14960988b58651f4fc826b230d45c",
+      "previous_packaged_sha256": "98da30db42833c056c211ff88c48b748cdadb620dc06f5d8d9b219243dd49900",
+      "source": "compact_dgrad/onchip_consumer/consumer.cu",
+      "source_sha256": "126d330555d42fe7e336871b195b962779fc0351f250a80c0188c5055ab82882",
+      "transformations": [
+        "sparkperf: optional original-axis logical bank TMA load and exact integer shared-memory transpose; same MMA, scales and quantizer cache storage",
+        "sparkperf4: remove diagnostic cache counters and synchronous stdout flush; cache and quantizer unchanged",
+        "sparkperf4: source-built original-only specialization folds the already-selected true integer layout branch; only original entry exported; same MMA/scale/SR/cache/epilogue"
+      ]
+    },
+    {
+      "backendend_adaptation": "explicit toolchain diagnostics / accumulation / restore discard; original source hash retained",
+      "destination": "native/consumer_backend.py",
+      "packaged_sha256": "cd823cc17ade9b304aa0e889e870fe2f00b36094c0d08dcb60b2f7f78033c39f",
+      "previous_packaged_sha256": "2f13517ab5561126b5b4e2407772fc9674f7b049546f9afbc070dba96faa37ff",
+      "source": "compact_dgrad/onchip_consumer/consumer_backend.py",
+      "source_sha256": "657e8e517f15da029ffe5c1fda353df02fb618213c6f2bd6380f1c5cefd3af3b",
+      "transformations": [
+        "sparkperf4: source-built original-only specialization folds the already-selected true integer layout branch; only original entry exported; same MMA/scale/SR/cache/epilogue"
+      ]
+    },
+    {
+      "destination": "native/csrc/dense_batched.cu",
+      "packaged_sha256": "cd2a038efd087b9e485ed7988f7822d3634bd9ec06ba879ba46fad0c31242c82",
+      "source": "backward/csrc/dense_batched.cu",
+      "source_sha256": "cd2a038efd087b9e485ed7988f7822d3634bd9ec06ba879ba46fad0c31242c82"
+    },
+    {
+      "destination": "native/csrc/device_backward.cu",
+      "packaged_sha256": "3e7df6e1874983a5ca06938555e73b8ac77392e0d72829feacf3667c8234d719",
+      "source": "backward/csrc/device_backward.cu",
+      "source_sha256": "3e7df6e1874983a5ca06938555e73b8ac77392e0d72829feacf3667c8234d719"
+    },
+    {
+      "destination": "native/csrc/lt_dx384.cu",
+      "packaged_sha256": "37b5486a22d790ec36610723cafbd4616771710ee3153f936a4a605963e44bc6",
+      "source": "head_cache/csrc/lt_dx384.cu",
+      "source_sha256": "37b5486a22d790ec36610723cafbd4616771710ee3153f936a4a605963e44bc6"
+    },
+    {
+      "destination": "native/csrc/sparse_fp4_expert_block_fast_sr.cu",
+      "packaged_sha256": "30b678622429a137c8279ca8c434dd0eae2616aaf4d861039568b5f02d8cdcc5",
+      "source": "integration/kernels/vendor/csrc/sparse_fp4_expert_block_fast_sr.cu",
+      "source_sha256": "0f71742789d623146ef5e51e5404df429347700528d44f3f33fad3cc704dc324",
+      "transformations": [
+        "sparkperf: streamed compressor entrypoint; preserve original constructor; complete-tile byte overwrite qualified against original A/E"
+      ]
+    },
+    {
+      "backendend_adaptation": "explicit toolchain diagnostics / accumulation / restore discard; original source hash retained",
+      "destination": "native/dense_batched.py",
+      "packaged_sha256": "753cbbbd76d42ccd3fd102dbcd9f40ff1a49d34a6150caadd2775f86ef3d965e",
+      "previous_packaged_sha256": "03161cb6de2f6a98055d333f81f02864374fe39e00822b7d0125226b18f95308",
+      "source": "backward/dense_batched.py",
+      "source_sha256": "de2fc8e8f0d61379fb622f6465e21c00d2b7f93af2045c599831a4709e1ec60b"
+    },
+    {
+      "backendend_adaptation": "explicit toolchain diagnostics / accumulation / restore discard; original source hash retained",
+      "destination": "native/device_backward.py",
+      "packaged_sha256": "70e4d188c4e585608ef28f08ec5bc911fc5f7c56e9b60e417d1b9558e72a21e3",
+      "previous_packaged_sha256": "5a521a652fad623f4d47e1a712c2a0dfb5c8810e6a4e480d6f0c8616cb2e7812",
+      "source": "backward/device_backward.py",
+      "source_sha256": "9f55ea07954072880c7725231ac419e56ac41f77474cea4361bc0126499261eb"
+    },
+    {
+      "destination": "native/fp4_backend.py",
+      "packaged_sha256": "37190249cb2043e79016777c2326526c14152dd99e504f6df60cc1625399e043",
+      "source": "packed/fp4_backend.py",
+      "source_sha256": "282dfaebc8f44be0577d94487381907fc2bda7ccb6484eb2f68c658897aec86b"
+    },
+    {
+      "backendend_adaptation": "explicit toolchain diagnostics / accumulation / restore discard; original source hash retained",
+      "destination": "native/fp4_expert_block_fast_sr.py",
+      "packaged_sha256": "bd52510d2bfaf6c52fd32b04b70009d190bf52bf1cb8bd4e1d2f9e95e2fa7ac4",
+      "previous_packaged_sha256": "285379de092f245319790475b6887d93130c28313a3bb2a5394b758ae9757978",
+      "source": "integration/kernels/vendor/fp4_expert_block_fast_sr.py",
+      "source_sha256": "884b8a5efd8089dfdb0672488c8ba968e65eb57558215a19632f3ebbc56eb3cf"
+    },
+    {
+      "destination": "native/fused.py",
+      "packaged_sha256": "a4e8dbab8363789f6facae1789914793848603bada5e5413b58a1a9f5b3ced27",
+      "source": "packed_v2/fused.py",
+      "source_sha256": "d963870f2407a30b47c41613c591c6cdf061c786b0292c8bc2c9eae3525b65fd",
+      "transformations": [
+        "sparkperf4: omit zero fills for complete ordered writes; preserve atomic fallback",
+        "sparkperf4: BF16 producer destinations preserve each microbatch rounding; hooks and overlapping graphs use stock autograd"
+      ]
+    },
+    {
+      "destination": "native/fused_ce.py",
+      "packaged_sha256": "0c4d0304679942a81285b3ec97d5e7630c5ad07208f8f09261534024362d2e1c",
+      "source": "trunk_opt/fused_ce.py",
+      "source_sha256": "0c4d0304679942a81285b3ec97d5e7630c5ad07208f8f09261534024362d2e1c"
+    },
+    {
+      "destination": "native/fused_expand.py",
+      "packaged_sha256": "f6e60b2d0541e595b27af8875cc1f80280f8a93ca29f7d286483ebe0835a3307",
+      "source": "adapter_fusion/fused_expand.py",
+      "source_sha256": "f6e60b2d0541e595b27af8875cc1f80280f8a93ca29f7d286483ebe0835a3307"
+    },
+    {
+      "destination": "native/fused_expand_v2.py",
+      "packaged_sha256": "1c9e4f7edcd1bc3b42b283109241be4418ea1be3cebe232fa9c3f0a4c8007005",
+      "source": "adapter_fusion/v2/fused_expand_v2.py",
+      "source_sha256": "1c9e4f7edcd1bc3b42b283109241be4418ea1be3cebe232fa9c3f0a4c8007005"
+    },
+    {
+      "destination": "native/cutlass_overrides/cutlass/gemm/collective/sm120_blockscaled_mma_tma.hpp",
+      "packaged_sha256": "42e13aed78c20b672834d956d6e89079b5287115d3a544dfb361979ceed70f05",
+      "previous_packaged_sha256": "0e38f8d8c5ebf906d6b83732412189966721f3a96598afb7653af595c96c09af",
+      "source": "compact_dgrad/onchip_consumer/include/cutlass/gemm/collective/sm120_blockscaled_mma_tma.hpp",
+      "source_sha256": "61d1ab04fc3eadc8266789f5a94537c5527c79870fb658a78f6961f2a81153fb",
+      "transformations": [
+        "sparkperf: optional original-axis logical bank TMA load and exact integer shared-memory transpose; same MMA, scales and quantizer cache storage",
+        "sparkperf4: source-built original-only specialization folds the already-selected true integer layout branch; only original entry exported; same MMA/scale/SR/cache/epilogue"
+      ]
+    },
+    {
+      "destination": "native/layer.py",
+      "packaged_sha256": "309c1cd0efc48949aa36753dd2e099f70b3f98889b23fc7b8e03ba0b398bcb65",
+      "source": "packed/layer.py",
+      "source_sha256": "1e973dfabceda1533e102e384e38aeeca0e0e06319eb442d9049c021a02cc61e"
+    },
+    {
+      "destination": "native/msa_selector.py",
+      "packaged_sha256": "7dd19bacd5b7f45595eee381fb6ba8201acb64373f70546ab7b38be79a8ec52f",
+      "source": "msa_selector/selector.py",
+      "source_sha256": "44a489d32cbaec8c5302d274429bcb1dc1ae7a5c345fea9cd206b51b1d21e993"
+    },
+    {
+      "destination": "native/packed_forward.py",
+      "packaged_sha256": "d57a54983b2fcec4b6fdfb03f126f4f3b5bacbbe6e4f7cf1b01a54ba55921702",
+      "source": "forward/packed_forward.py",
+      "source_sha256": "a6abb8ec42f50b912030562a2d734c8ffdc605c09acda768957614bcd9b2ec90"
+    },
+    {
+      "destination": "native/pointer_routing.py",
+      "packaged_sha256": "1a3670343898db92f2ed3b4704d28699fe1fb7d4a469992557f10aba64b4373a",
+      "source": "packed_v4/pointer_routing.py",
+      "source_sha256": "4135f9e64d9ccc3dc9efef9e95564518439f4e86e7860142dfb593460c8f8b0a"
+    },
+    {
+      "destination": "native/qstat.py",
+      "packaged_sha256": "f6a8d9c5f3a6130f2ce7abc8f4134259f5156ef01d81eaeebcdd28862dac935d",
+      "source": "msa_qstat/reference/qstat.py",
+      "source_sha256": "88b8a7a5b8bd5dc8b80107066a739255991b50133ff18e3786b0f2331f86c71e"
+    },
+    {
+      "destination": "native/routing_kernels.py",
+      "packaged_sha256": "d54eae7e34a94c6804838982ba4df64c268e7538f706fb790daff51964b8e344",
+      "source": "packed/routing_kernels.py",
+      "source_sha256": "f151e91d748f0a47b706fd84f9a20b567a17d8f381523752367b424f540103bf"
+    },
+    {
+      "destination": "native/sparse_batched.cu",
+      "packaged_sha256": "424371cecf81444f27149315269111c661d16e35a3008b781e78aa8a16a49d54",
+      "source": "forward/sparse_batched.cu",
+      "source_sha256": "086780c480bd4f86f2d1c44a37dbd773271f1bb724ab56f5448738208ffacb0f"
+    },
+    {
+      "backendend_adaptation": "explicit toolchain diagnostics / accumulation / restore discard; original source hash retained",
+      "destination": "native/sparse_batched.py",
+      "packaged_sha256": "8d0761481bc3d18714a58f02ea49fee0aacb5a5eb3f2637396a134451f794f22",
+      "previous_packaged_sha256": "b11ce23a521205cc82e662243670357449ca21a1fbcacea7d685c52a800cbe66",
+      "source": "forward/sparse_batched.py",
+      "source_sha256": "046dc97666b068684ff237857bd5a61dc0e1737e6b37dc8bc4c61621d516f17a"
+    },
+    {
+      "destination": "reference/census_runner.py",
+      "packaged_sha256": "2dc520a9d3164ad77d3af442b4dee040abd7341761c424f8b14dc75e1baca89e",
+      "source": "integration/census-runner-v2.py",
+      "source_sha256": "2dc520a9d3164ad77d3af442b4dee040abd7341761c424f8b14dc75e1baca89e"
+    }
+  ],
+  "license": "Local mesh lineage; FLA chunk_kda retains SPDX MIT header. CUTLASS supplied as pinned build input with its BSD-3-Clause notice.",
+  "ref": "best",
+  "selected_candidate_sha256": "a39695c691875c2a12fa9c13843be7713a402aae270054b221269f4e50fcf4e0",
+  "source_tree": "/opt/parallax/mesh",
+  "transformations": [
+    "Isolated graph namespace; main protocol/optimizer imports retained.",
+    "Package-relative native imports; build consumer from source without binary fallback.",
+    "EDA stage-replay source path points inside this package.",
+    "sparkperf4: consumer_original.py selects SPARK_ORIGINAL_AXES_ONLY=1; generic compact/original module remains available; both binaries bound by native build receipt.",
+    "sparkperf4: batched forward FP4 encoding uses the bit-equivalent hardware pair conversion for |x|<=8, canonicalizes zero, and retains the legacy encoder outside that domain; all 2^32 float patterns and full payloads verified on GB10.",
+    "sparkqual leak5: exact analytical sliding-window metadata; dynamic Flex sequence shapes and bounded masks; runtime Triton row/sequence extents; synchronous Inductor compilation on UMA. Source originals remain independently pinned. Numerical equality requires the recorded 11-loss device oracle. Explicit full-tile divisibility preserves the static Flex rounding path. Warm signatures under the actual autocast context; controls warm after selecting their deterministic policy. Preload selected FLA operators before warming so lazy Transformers pytree registration cannot invalidate the captured signatures. Warm independent RMSNorm row/alignment classes and every native RoPE head geometry, including singleton backward; canonicalize unused singleton-axis strides without changing any accessed address."
+  ]
+}

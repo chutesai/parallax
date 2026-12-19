@@ -1,0 +1,60 @@
+site_name: Parallax
+site_description: Training a sparse mixture-of-experts language model on a public fleet of volunteer machines
+repo_url: https://github.com/chutesai/parallax
+docs_dir: docs
+exclude_docs: |
+  _gen/
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - content.code.copy
+markdown_extensions:
+  - tables
+  - admonition
+  - toc:
+      permalink: true
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+nav:
+  - Home: index.md
+  - Concepts:
+      - Roles and trust boundaries: concepts/roles-and-trust.md
+      - The training round: concepts/training-round.md
+      - Trunk fragments and homes: concepts/trunk-fragments-and-homes.md
+      - Experts and owner hosts: concepts/experts-and-owner-hosts.md
+      - Admission and the run object: concepts/admission-and-run-object.md
+      - Update guards and the independent checker: concepts/update-guards-and-checker.md
+      - Publication formats and bandwidth: concepts/publication-and-bandwidth.md
+      - Outages and takeover: concepts/outages-and-takeover.md
+  - Run:
+      - Volunteer:
+          - Requirements: run/volunteer/requirements.md
+          - Install: run/volunteer/install.md
+          - Join: run/volunteer/join.md
+          - Stop: run/volunteer/stop.md
+          - What the messages mean: run/volunteer/messages.md
+      - Operator:
+          - The production shape: run/operator/production-shape.md
+          - Host layout: run/operator/host-layout.md
+          - Start ceremony: run/operator/start-ceremony.md
+          - Day-two operations: run/operator/day-two.md
+          - Alarms: run/operator/alarms.md
+  - Reference:
+      - Sealed keys: reference/sealed-keys.md
+      - Command lines: reference/cli.md
+      - Status and refusal codes: reference/refusal-codes.md
+      - Wire formats: reference/wire-formats.md
+  - Design:
+      - Design notes: design/index.md
+      - Push-only learners: design/push-only-learners.md
+      - Sealed run and policy: design/sealed-run-and-policy.md
+      - Deterministic merge: design/deterministic-merge.md
+      - Ownership epochs: design/ownership-epochs.md
+      - Corpus blocks and grants: design/corpus-blocks-and-grants.md
+  - Security:
+      - Threat model: security/threat-model.md
+      - Who checks what: security/who-checks-what.md

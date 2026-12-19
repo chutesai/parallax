@@ -1,0 +1,63 @@
+{
+  "shape": "fine3_p20_e96_k10_f7168",
+  "production_eligible": true,
+  "execution_profile": "production",
+  "allowed_capacity_classes": [
+    "m5max-128",
+    "spark-gb10-128"
+  ],
+  "rank_count": 1,
+  "optimized_recipe": true,
+  "ordered_reductions": false,
+  "native_owner_layout": "native-owner-grid-v2",
+  "max_nodes": 1000,
+  "geometry": {
+    "layers": 20,
+    "experts": 96,
+    "B": 128,
+    "slots": 1920
+  },
+  "state_paging": {
+    "v": 4,
+    "format": "native-block-state-v1",
+    "max_state_bytes": 8589934592,
+    "page_bytes": 524288
+  },
+  "native_faa_paging": {
+    "v": 1,
+    "mode": "canonical-faa-pages-v1",
+    "page_bytes": 524288,
+    "max_state_bytes": 269484032
+  },
+  "native_departure": {
+    "v": 2,
+    "mode": "original-native-drain-source-clock-v2"
+  },
+  "m_min": 1,
+  "reserve": 1,
+  "corpus": {
+    "seq_len": 4096,
+    "tile_tokens": 65536,
+    "part_tokens": 65536,
+    "shard_tokens_per_node": 4194304
+  },
+  "canon": {
+    "stage": "S1",
+    "stage_tokens": 2537000000000,
+    "blocks_per_grant": 4,
+    "eval_every_steps": 1000,
+    "eval_windows_per_node": 8,
+    "corrupt_quarantine_threshold": 1
+  },
+  "timing": {
+    "T_observe": 120000,
+    "T_rank": 1200000,
+    "T_coll": 1200000,
+    "session_ttl": 1500000,
+    "T_ready": 1500000,
+    "T_open_max": 1800000,
+    "T_hb": 10000,
+    "T_hb_max": 30000,
+    "T_lease": 30000
+  }
+}

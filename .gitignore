@@ -1,0 +1,63 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+/build/
+/dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# compiled extensions and kernel caches
+*.so
+*.cubin
+.triton/
+triton_cache/
+
+# data, weights and run artefacts
+*.bin
+*.u32
+*.npy
+*.npz
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.gguf
+*.pkl
+*.parquet
+*.jsonl
+*.sqlite3
+*.db
+/data/
+/datasets/
+/checkpoints/
+/model_saves/
+/outputs/
+/results/
+/runs/
+/wandb/
+/logs/
+*.log
+
+# secrets and local config
+.env
+.env.*
+*.pem
+*.key
+authorized_keys
+known_hosts
+
+# editors / OS
+.idea/
+.vscode/
+.DS_Store
+
+# build output
+/site/
+target/

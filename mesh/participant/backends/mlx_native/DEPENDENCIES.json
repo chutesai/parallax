@@ -1,0 +1,96 @@
+{
+  "base_sha": "3706f17fb237d421a19de8038f89b9c883c861f3",
+  "config_source": "integration/candidates.json:fine3_f7168_k10",
+  "config_source_sha256": "ab71ec3f2283fa9ea8477b7d9f129cfbb2c9c40247f8b16442ddbe07c4256b09",
+  "contract_pins": {
+    "mesh/model/eda.py": "b241e0b37ae53ee3eec769b0173c48f3502ec965daa2f96fe48f52785c557a88",
+    "mesh/model/eda_kernels.py": "a1df7b5ceaa81bf2f2fdb57ede0cbeb261ecda228c88cafc024e30b4e3f37341",
+    "mesh/model/federated_relora.py": "2ebe6b11c241f60e640682017015ad62e2145846953b2f9e943fe209dcc78833",
+    "mesh/optim/muon.py": "f4b287f377446928bc754577c638509318ef180fd801ceb7eeb9ff2dbd0ccf83",
+    "mesh/runtime/federated_relora_evidence.py": "84a8102a3e212bd8ec98b609b3b08848fc0895d641f47e9166d03fc33077d147",
+    "mesh/runtime/federated_relora_state.py": "a47ace2b3ecee11797af65e4e6ab364e9ae14bb229053b5fcaf131849104be91",
+    "mesh/runtime/fleet_owner.py": "2be0cac27f0364cf4f74fe690e1a1fa60c80b0db3e7e108d4e9e35a17c1e551f",
+    "scripts/experiment_local_parallax_c_sweep.py": "b7f6ac97763498f6c7eac3bcb80c5983420ce8e06d742e779b2eac1ba998bbee"
+  },
+  "files": [
+    {
+      "destination": "mesh/participant/backends/mlx_native/selected/bank_words.py",
+      "sha256": "fa9bdf18dc2004fbb6b7adb848c3eb36f87802dc9503cbba910ce0834224f3b0",
+      "source": "mac_lane/mlx_learner/bank_words.py"
+    },
+    {
+      "destination": "mesh/participant/backends/mlx_native/selected/fine3_synth.py",
+      "sha256": "1ceee4e166b6b3eaa2793964c312a1d9ec1c9ffc583bee312ec90914773d668b",
+      "source": "mac_lane/mlx_learner/fine3_synth.py"
+    },
+    {
+      "destination": "mesh/participant/backends/mlx_native/selected/native/deferred_seed/CMakeLists.txt",
+      "sha256": "ee16949d4dc727076452cffd2ff4bb72fa131e4f92804531e4915bd46b0667db",
+      "source": "mac_lane/mlx_learner/native/deferred_seed/CMakeLists.txt"
+    },
+    {
+      "destination": "mesh/participant/backends/mlx_native/selected/native/deferred_seed/native.cpp",
+      "sha256": "17ecc8bc5aac5d88b0e18efae20abcd1cc04e28c226c1c3f3bbfe7f16147982a",
+      "source": "mac_lane/mlx_learner/native/deferred_seed/native.cpp"
+    },
+    {
+      "destination": "mesh/participant/backends/mlx_native/selected/native/macos27/nax_indexed_nn_join/CMakeLists.txt",
+      "sha256": "80dc7a62403be69cf0f54881915758eddb94d44ab4d421ca25fecee7f07f7d3c",
+      "source": "mac_lane/mlx_learner/native/macos27/nax_indexed_nn_join/CMakeLists.txt"
+    },
+    {
+      "destination": "mesh/participant/backends/mlx_native/selected/native/macos27/nax_indexed_nn_join/kernel.metal",
+      "sha256": "ac8f3cf21525d2e130d1d6f02adbd501bde38638561f4a36b3f0e18e7bff3e0b",
+      "source": "mac_lane/mlx_learner/native/macos27/nax_indexed_nn_join/kernel.metal"
+    },
+    {
+      "backendend_adaptation": "diagnostic range matches admitted M<=4096; kernel condition unchanged",
+      "destination": "mesh/participant/backends/mlx_native/selected/native/macos27/nax_indexed_nn_join/native.cpp",
+      "original_packaged_sha256": "025a0f15208cc45590a3e5ce3996322f5120f8ff5679a2de64328cee2df008d9",
+      "sha256": "7576811f70342ec6c08fbb277752a25520cdf5a3a124cc392d5c0940f68fa686",
+      "source": "mac_lane/mlx_learner/native/macos27/nax_indexed_nn_join/native.cpp"
+    },
+    {
+      "destination": "mesh/participant/backends/mlx_native/selected/native/macos27/nax_indexed_nn_join/source.h.in",
+      "sha256": "72fdcb9344e2ff03fcf9b63f42be04775cd8df32efc0c385e965228b8d7a0921",
+      "source": "mac_lane/mlx_learner/native/macos27/nax_indexed_nn_join/source.h.in"
+    },
+    {
+      "destination": "mesh/participant/backends/mlx_native/selected/native/macos27/nax_indexed_nt_lora_v1/CMakeLists.txt",
+      "sha256": "108d3ae13323cc0a6c2113fbc77266884455ad4399a1c5af90fa39d19885dab1",
+      "source": "mac_lane/mlx_learner/native/macos27/nax_indexed_nt_lora_v1/CMakeLists.txt"
+    },
+    {
+      "destination": "mesh/participant/backends/mlx_native/selected/native/macos27/nax_indexed_nt_lora_v1/kernel.metal",
+      "sha256": "9043968a4786a01346cbcb1eae11d431425697bf5b4bb30bd3257ca939fbc7b9",
+      "source": "mac_lane/mlx_learner/native/macos27/nax_indexed_nt_lora_v1/kernel.metal"
+    },
+    {
+      "destination": "mesh/participant/backends/mlx_native/selected/native/macos27/nax_indexed_nt_lora_v1/native.cpp",
+      "sha256": "ae7af287ce611e4860b61415ac94049e2dcba21758445cdee232edb55cbcbf87",
+      "source": "mac_lane/mlx_learner/native/macos27/nax_indexed_nt_lora_v1/native.cpp"
+    },
+    {
+      "destination": "mesh/participant/backends/mlx_native/selected/native/macos27/nax_indexed_nt_lora_v1/source.h.in",
+      "sha256": "72fdcb9344e2ff03fcf9b63f42be04775cd8df32efc0c385e965228b8d7a0921",
+      "source": "mac_lane/mlx_learner/native/macos27/nax_indexed_nt_lora_v1/source.h.in"
+    },
+    {
+      "destination": "mesh/participant/backends/mlx_native/selected/native/nax_direct_nn/CMakeLists.txt",
+      "sha256": "c33900c7f34ae8b9f00cbcd2f19969cb6d66dd6a9a851159a508052f330a3cb1",
+      "source": "mac_lane/mlx_learner/native/nax_direct_nn/CMakeLists.txt",
+      "upstream_sha256": "92456208ab9fdaa8e522e30a58694ae4effd0d2d0f60721f2014aff381201424",
+      "adaptation": "SW05: resolve digest-covered installed metallib beside module; no compiled build path or arithmetic change"
+    },
+    {
+      "destination": "mesh/participant/backends/mlx_native/selected/native/nax_direct_nn/native.cpp",
+      "sha256": "be5c05bac9304b5a659f76e850cde512fe949cfe16ce5daa9330606f4982d6b4",
+      "source": "mac_lane/mlx_learner/native/nax_direct_nn/native.cpp",
+      "upstream_sha256": "9b0c4dc36be321e648cf92e13fc7a22689a4e3c13da425f3ab69e5ee519f111e",
+      "adaptation": "SW05: resolve digest-covered installed metallib beside module; no compiled build path or arithmetic change"
+    }
+  ],
+  "frozen_config_sha256": "708ac48c4caac0ea023f032dd5b618f9db0ff12a661b2c27984746e04e558d56",
+  "source_commit": "ee8daa2658963a34f421da051f2380e378d0a700",
+  "source_tree": "/opt/parallax/mesh"
+}

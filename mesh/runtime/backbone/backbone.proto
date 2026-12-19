@@ -1,0 +1,1021 @@
+// Backbone transport: the ONLY WAN path for a Mesh training fleet.
+//
+// Role split
+// ----------
+//   GPU/trainer nodes  — permissionless hardware. Bad links, high RTT, and
+//                        inbound is frequently firewalled or NAT'd. They open
+//                        connections; they NEVER accept them.
+//   Backbone nodes     — CPU-only, publicly reachable, fast interconnect
+//                        (one per region). They carry every cross-region byte
+//                        and perform the merges.
+//
+// The invariant this protocol exists to enforce: **every WAN connection is
+// initiated by the GPU node.** Data still flows both directions, because a
+// response and a server-stream both travel down a client-opened channel. No
+// RPC here asks a backbone to dial a trainer.
+//
+// Why the backbone MERGES rather than relays
+// ------------------------------------------
+// A pure relay would still hand every node each peer's distinct contribution,
+// so a node's download grows with the fleet (the x(C-1) all_gather blowup).
+// Aggregating at the hub makes it N contributions in, ONE committed result
+// out: O(1) download per node at any fleet size, which is the property a
+// permissionless design needs.
+//
+// Two tiers
+// ---------
+// trainer -> regional backbone (one bad hop, paid once)
+// backbone <-> backbone        (one good hop, over cloud backbone)
+// Regional partials combine into a global result that both backbones then
+// serve to their own clients.
+
+syntax = "proto3";
+
+package mesh.backbone;
+
+// ---------------------------------------------------------------- framing --
+//
+// Payloads reach ~10 MB (GDN2 low-rank rounds) to ~150 MB (backbone RDA), so
+// every bulk RPC is a stream of Frames. The FIRST frame of a stream carries
+// the header and may carry payload bytes; subsequent frames carry payload
+// only. Receivers must reject a stream whose first frame has no header.
+message Frame {
+  Header header = 1;   // first frame only
+  bytes payload = 2;   // any frame; concatenated in arrival order
+}
+
+message Header {
+  string run_id = 1;
+  uint64 membership_epoch = 2;
+
+  // Collective addressing. `round_key` is derived identically on every node
+  // from (family, fragment, round) and is the ONLY key a merge is grouped by.
+  string round_key = 3;
+
+  // Weighted mean: the merge accumulates sum(weight * payload) and
+  // sum(weight). A node's weight is its data-parallel mass, so an 8-GPU node
+  // outvotes a 1-GPU node without emitting eight copies.
+  double weight = 4;
+
+  // Identity of the contributor. `composer_id` is the logical trainer rank;
+  // `node_id` groups composers that share a host.
+  uint32 composer_id = 5;
+  uint32 node_id = 6;
+
+  // Mailbox addressing (expert plane). Ignored by collective RPCs.
+  uint32 dest_composer = 7;
+  string idempotency_key = 8;
+  string kind = 9;              // "evidence" | "state" | caller-defined
+
+  // Total payload length across all frames, so a receiver can size its
+  // buffer once and detect truncation without trusting the sender's EOF.
+  uint64 total_bytes = 10;
+
+  // Element type of the contribution, so the backbone can decode, accumulate
+  // in fp32, and re-encode without the client shipping a schema every round.
+  // "f32" | "bf16" | "opaque". Opaque payloads are never merged -- they are
+  // mailbox traffic.
+  string dtype = 11;
+
+  // Merge algebra for this round. "mean" (default) is the linear weighted
+  // mean every tree family uses. "consensus_rda" is the backbone lane's
+  // non-linear coupled Sparse-RDA: each peer is unit-normalized, the unit
+  // directions are averaged, and the result is rescaled by a capped
+  // amplification. It exists here so the fleet needs exactly ONE transport --
+  // running a second sync path alongside this one is the failure mode this
+  // whole design removes.
+  string merge = 15;
+
+  // Cap on amplification over the ordinary mean direction, for
+  // "consensus_rda". Ramped by the trainer, so it travels per round.
+  double max_amplification = 16;
+
+  // Set by a backbone when forwarding a region's partial to its peer. Clients
+  // MUST leave it false; a backbone rejects a client frame that sets it.
+  bool is_partial = 12;
+
+  // How many contributors this partial already folded in, and their combined
+  // weight -- lets the far side combine partials without double counting.
+  uint32 partial_contributors = 13;
+  double partial_weight = 14;
+
+  // Fix C (dual round deadlines): the ORIGIN round's first-contribution
+  // wall-clock stamp (seconds since epoch), set by a backbone when it ships
+  // a regional partial. The committer anchors the round's accept/commit
+  // clocks to this COMMON epoch instead of restarting a fresh full deadline
+  // per relay -- the restart was why cross-region partials routinely arrived
+  // after the committer's clock had expired (2/4-contributor deadline
+  // commits). 0 = unstamped (old peer); the receiver falls back to arrival
+  // time. Wall clock (NTP, +/- seconds) is adequate against 45-90s commit
+  // extensions; monotonic clocks cannot cross hosts.
+  double round_epoch = 17;
+
+  // Immutable contribution identity (LIBP2P_BACKBONE v8 §2.7):
+  // blake2b(values ‖ round_key ‖ composer_id) computed at snapshot time.
+  // Empty = legacy client; server falls back to composer-id-only dedup.
+  bytes contrib_digest = 18;
+
+  // B6.5.1: negotiation is inside signed RpcAuth; version must agree.
+  bytes signed_rpc_auth = 30;
+  uint32 protocol_version = 31;
+}
+
+// --------------------------------------------------------------- collective --
+
+message ContributeAck {
+  string round_key = 1;
+  bool committed = 2;            // the round reached its participant set
+  uint32 contributors = 3;       // contributions folded so far (this region)
+  string error = 4;
+  // 0 = unknown (legacy), 1 = included, 2 = excluded, 3 = terminal
+  // excluded, 4 = FENCE_WAIT (v7: fence refused on a live round inside
+  // its deadline envelope; caller waits and re-observes -- never fatal,
+  // never a tombstone).
+  uint32 inclusion = 5;
+}
+
+message ResultRequest {
+  string run_id = 1;
+  string round_key = 2;
+  uint32 composer_id = 3;
+  // Server-side long poll. The client keeps training while this waits, and a
+  // NOT_READY answer is a normal outcome, never an error.
+  uint32 wait_ms = 4;
+  // Settlement gap probe (2026-08-26, never-born-round fix): the caller has
+  // PASSED this round's window and is blocked settling it. A fetch for a
+  // round that does not exist with this flag starts the relay's gap clock;
+  // if no contribution births the round within the commit envelope, the
+  // relay writes the standard durable "never_born" tombstone every client
+  // consumes as a terminal gap. Prefetch/lookahead fetches MUST leave this
+  // unset — they probe rounds whose windows have not arrived.
+  bool settle_probe = 5;
+}
+
+message ResultChunk {
+  Header header = 1;             // first chunk only; total_bytes set
+  bytes payload = 2;
+  Status status = 3;             // first chunk only
+  // Exact set of 32-byte contrib digests folded into this result.
+  bytes included_digests = 4;
+
+  enum Status {
+    READY = 0;
+    NOT_READY = 1;               // round still open; retry later
+    UNKNOWN_ROUND = 2;           // never seen, or already garbage collected
+  }
+}
+
+// ------------------------------------------------------------------ mailbox --
+//
+// Owner-routed traffic (expert evidence and authoritative state) is NOT
+// merged: it is addressed to one composer. The backbone stores it durably and
+// the destination pulls it on its own schedule.
+//
+// This is what removes the N-way acknowledgement barrier: a sender waits for
+// ONE ack -- the backbone's -- rather than for every destination composer to
+// confirm over gossip. A slow or dead destination can no longer stall a
+// healthy sender.
+
+message DeliverAck {
+  bool accepted = 1;
+  uint64 sequence = 2;           // position in the destination's queue
+  bool duplicate = 3;            // idempotency_key already present
+  string error = 4;
+}
+
+message PollRequest {
+  string run_id = 1;
+  uint32 composer_id = 2;
+  uint64 cursor = 3;             // deliver items with sequence > cursor
+  uint32 max_items = 4;
+  uint32 wait_ms = 5;            // long poll; 0 returns immediately
+  // Acknowledges durable consumption up to this sequence so the backbone can
+  // release storage. Separate from `cursor` because a consumer may read ahead
+  // before it has installed what it read.
+  uint64 ack_through = 6;
+}
+
+message PollItem {
+  Header header = 1;             // first chunk of each item
+  bytes payload = 2;
+  uint64 sequence = 3;
+  bool last_chunk = 4;
+}
+
+// ----------------------------------------------------------- coordination --
+
+message BarrierRequest {
+  string run_id = 1;
+  string barrier_key = 2;        // e.g. "checkpoint@500"
+  uint32 composer_id = 3;
+  uint32 wait_ms = 4;
+  // Opaque per-participant payload (e.g. a proposed checkpoint CID). The
+  // response returns every participant's value so the fleet can agree.
+  bytes value = 5;
+}
+
+message BarrierResponse {
+  bool released = 1;
+  uint32 arrived = 2;
+  uint32 expected = 3;
+  repeated BarrierEntry entries = 4;
+}
+
+message BarrierEntry {
+  uint32 composer_id = 1;
+  bytes value = 2;
+}
+
+message MembershipRequest {
+  string run_id = 1;
+  uint32 composer_id = 2;
+  uint32 node_id = 3;
+  double weight = 4;
+  string region = 5;
+  // Advertised so the backbone can size participant sets without a separate
+  // config push; the first registration for a run fixes the expected world.
+  uint32 world_size = 6;
+
+  // Set when one backbone forwards a registration to its peers. Mailbox
+  // routing needs a FLEET-WIDE view of which region owns each composer: a
+  // backbone that only knew its own members would store a remote-bound item
+  // locally, where its consumer -- which polls its own regional backbone --
+  // would never look for it. Relayed registrations are never forwarded again,
+  // which bounds propagation to one hop.
+  bool relayed = 7;
+
+  // How many NODES the run spans. Distinct from world_size, which counts
+  // logical composers: only one rank per node drives the collective planes, so
+  // a 24-composer run can present as few as 3 registrations. Round completion
+  // is judged per node, and judging its readiness guard in composer units made
+  // it unsatisfiable -- every round then sat until its deadline, merging
+  // correctly but ~120s stale. 0 means "not declared" (older clients).
+  uint32 node_count = 8;
+}
+
+message MembershipResponse {
+  bool accepted = 1;
+  uint64 membership_epoch = 2;
+  uint32 world_size = 3;
+  uint32 region_participants = 4;
+  repeated string peer_backbones = 5;
+  string error = 6;
+}
+
+message PartialAck {
+  bool accepted = 1;
+  string round_key = 2;
+  string error = 3;
+}
+
+message HealthRequest { string run_id = 1; }
+
+message HealthResponse {
+  bool healthy = 1;
+  string region = 2;
+  uint32 open_rounds = 3;
+  uint64 mailbox_items = 4;
+  uint64 mailbox_bytes = 5;
+  uint32 connected_peers = 6;
+  map<string, double> metrics = 7;
+}
+
+// ------------------------------------------------------------------ service --
+
+message ApplyAckItem {
+  string grp = 1;      // same namespace+fragment key as csrda_progress
+  int64 boundary = 2;  // max boundary APPLIED (confirm_applied done)
+}
+
+message ApplyAckRequest {
+  string run_id = 1;
+  int32 box_id = 2;
+  repeated ApplyAckItem items = 3;
+}
+
+message ApplyAckResponse {
+  bool accepted = 1;
+}
+
+// O(1) relay contract probe (B3/backbone review): constant-time, no run
+// scans, no state locks. serving_uuid changes on every Python relay
+// process start — clients detect a restart behind an intact sidecar.
+// B5 owner-failover assignment authority. Records travel as the
+// canonical owner_assignment JSON (schema versioned in-band); the
+// FIRST endpoint of the sorted backbone set is the single durable
+// first-wins CAS authority — other relays forward proposals to it.
+message AssignmentQuery { string run_id = 1; }
+
+message AssignmentState {
+  string active_json = 1;   // empty = identity/genesis assignment
+  string pending_json = 2;  // empty = none pending
+}
+
+// Leader lease for fleet-wide exact publication channels (51f5 R3: the
+// attention indexer). Minted by the assignment authority only; mirrors
+// forward. Grant rule: the LOWEST node id among live owners wins a vacant or
+// expired lease; the holder renews; everyone else is told who holds it.
+message LeaseClaim {
+  string run_id = 1;
+  string channel = 2;        // "msa_indexer"
+  uint32 composer_id = 3;
+  uint32 node_id = 4;
+  double ttl_s = 5;          // 0 => relay default (MESH_BACKBONE_LEASE_TTL_S)
+}
+message LeaseGrant {
+  bool granted = 1;
+  uint32 holder_composer = 2;
+  uint32 holder_node = 3;
+  int64 term = 4;            // fencing term; publications carry it as writer_term
+  double expires_in_s = 5;
+  string reason = 6;         // granted | renewed | held | not_owner | not_lowest_live_owner | authority_unreachable | no_owners
+}
+
+// Exact-publication bundle lane (51f5 R3): one durable, versioned,
+// lease-term-fenced blob per (run, channel). Publish is accepted only from
+// the lease holder with the current term and a strictly newer version;
+// fetch serves the newest version above the caller's have_version
+// (mirrors pull through from the assignment authority and cache).
+message BundleHeader {
+  string run_id = 1;
+  string channel = 2;
+  uint32 composer_id = 3;
+  uint32 node_id = 4;
+  int64 term = 5;
+  int64 version = 6;
+  string checksum = 7;       // blake2b-128 hex of the whole payload
+}
+message BundleChunk {
+  bytes payload = 1;
+  bool last_chunk = 2;
+  uint64 total_bytes = 3;
+  BundleHeader header = 4;   // first chunk only
+}
+message BundleAck {
+  bool accepted = 1;
+  string reason = 2;         // accepted | no_lease | not_holder | stale_term | version_regression | checksum_mismatch | too_large | authority_unreachable
+  int64 version = 3;
+  int64 term = 4;
+  string cid = 5;
+}
+message BundleRequest {
+  string run_id = 1;
+  string channel = 2;
+  int64 have_version = 3;    // -1 => anything
+  uint32 composer_id = 4;
+}
+
+message AssignmentPropose {
+  string run_id = 1;
+  string candidate_json = 2;
+  string prev_digest = 3;
+}
+
+message AssignmentDecision {
+  bool won = 1;
+  string standing_json = 2;  // the row that holds the slot (winner's)
+}
+
+message AssignmentActivate {
+  string run_id = 1;
+  string digest = 2;
+  int64 at_step = 3;
+}
+
+message PingRequest {}
+
+message PingResponse {
+  string serving_uuid = 1;
+  string live_generation = 2;
+  double sweep_age_s = 3;   // seconds since the maintenance sweeper ran
+  int64 uptime_s = 4;
+  // Fleet hold flag (2026-08-31): non-empty = every trainer pauses at
+  // step-top (quiesced, lanes held) until it clears. Set/cleared by ops
+  // via a file beside the generation pin; the remote-control plane for
+  // fleets on hardware we cannot ssh into.
+  string fleet_hold = 5;
+}
+
+// B5 promotion surface (owner failover): durable per-key promotion
+// heads at the assignment authority + non-TTL escrowed promotion
+// keyframes with identity-bound receipts (arch review steps 7-8).
+message PromotionHeadItem {
+  string key = 1;          // bank/expert key
+  string record_json = 2;  // (assignment_digest, writer_term, base, scale,
+                           //  checksum, cid, watermark, master_digest)
+}
+message PromotionHeadPut {
+  string run_id = 1;
+  repeated PromotionHeadItem items = 2;
+}
+message PromotionHeadQuery {
+  string run_id = 1;
+  repeated string keys = 2;  // empty = all heads for the run
+}
+message PromotionHeadState { repeated PromotionHeadItem items = 1; }
+message EscrowRequest {
+  string run_id = 1;
+  string key = 2;
+  bytes payload = 3;        // encoded promotion keyframe
+  string binding_json = 4;  // full promotion identity the receipt binds
+}
+message EscrowReceiptMsg {
+  bool accepted = 1;
+  string cid = 2;
+  string error = 3;
+  string serving_uuid = 4;  // which relay incarnation holds it
+}
+message EscrowRelease {
+  string run_id = 1;
+  string key = 2;    // empty = every escrow row for the run
+}
+message EscrowReleaseAck { int64 released = 1; }
+
+// Pack-free learner hydration (HYDRATION_DESIGN.md): a durable,
+// addressable LATEST-keyframe head per (run, expert wire key). Heads are
+// captured passively from state fan-out ingest and refreshed by direct
+// owner publishes; a joiner enumerates its geometry's wire keys, lists
+// coverage, then fetches + installs each head through the join-pack v2
+// keyframe install path. Every payload is a full ExpertStateArtifact
+// frame (MEXP1 manifest + FRS2 state), self-verifying end to end.
+message KeyframeHeadItem {
+  string wire_key = 1;        // "moe{ordinal}.expert{id}"
+  int64 base_version = 2;     // head keyframe's version (-1 = tail-only)
+  int64 scale_version = 3;    // FRS2 scale version (atomic with codes)
+  int64 writer_term = 4;      // B5 slot term of the publishing owner
+  string state_checksum = 5;  // manifest new_checksum (decode gate)
+  string cid = 6;             // artifact frame address ("" = no frame yet)
+  uint64 nbytes = 7;          // full frame size in the blob store
+  int64 source_step = 8;      // owner step the keyframe content is from
+  double updated_at = 9;      // relay wall clock of the last head write
+  int64 membership_epoch = 10;
+  // Live VERSION TAIL: advanced by EVERY state artifact this relay saw,
+  // patches included. head (epoch,term,version) < tail = the head lags
+  // the live chain -- coverage alone never proves freshness; a joiner
+  // must refresh (or request) any key whose head is behind its tail.
+  int64 tail_epoch = 11;
+  int64 tail_term = 12;
+  int64 tail_version = 13;
+  string tail_checksum = 14;
+  double tail_updated_at = 15;
+}
+message KeyframeHeadPut {
+  string run_id = 1;
+  bytes payload = 2;          // full ExpertStateArtifact keyframe frame
+  // Roster-asserted publisher identity, fenced exactly like Deliver's
+  // state ingress (holder + pending + retired + per-key term cap).
+  uint32 composer_id = 3;
+}
+message KeyframeHeadAck {
+  bool accepted = 1;          // false = refused (stale/zombie/corrupt)
+  string error = 2;
+  KeyframeHeadItem standing = 3;  // durable truth after the call
+  bool duplicate = 4;         // exact re-put of the standing head
+}
+message KeyframeHeadQuery {
+  string run_id = 1;
+  repeated string wire_keys = 2;  // empty = every head for the run
+}
+message KeyframeHeadList { repeated KeyframeHeadItem items = 1; }
+message KeyframeHeadFetch {
+  string run_id = 1;
+  string wire_key = 2;
+}
+message KeyframeHeadFrame {
+  bool found = 1;
+  KeyframeHeadItem item = 2;
+  bytes payload = 3;          // verify sha256 against item client-side
+  string error = 4;
+}
+
+// Expert Version Log (EXPERT_VERSION_LOG.md Stage B): expert STATE is a
+// versioned VALUE per wire key, not mail. An owner publishes ONE copy
+// (PublishState) to its nearest relay; relays replicate to each other
+// over the VPC; a consumer asks "from what I hold to the latest"
+// (SyncExperts) and receives, per changed key, one consolidated patch or
+// one absolute -- never an intermediate version, never a per-destination
+// queue that can evict.
+message StateHave {
+  string wire_key = 1;        // "moe{ordinal}.expert{id}"
+  int64 version = 2;          // version the consumer holds
+  string checksum = 3;        // its verified state checksum
+}
+message SyncExpertsRequest {
+  string run_id = 1;
+  uint32 composer_id = 2;     // requester (EVL_JOURNAL_CID = a peer relay)
+  string root = 3;            // consumer bank root; equal => nothing to do
+  repeated StateHave have = 4;  // empty + want_all=false => root check only
+  bool want_all = 5;          // joiner / empty bank: absolutes for every key
+  uint64 max_bytes = 6;       // page cap (0 => relay default, 64 MiB)
+  // A consumer whose install path accepts a multi-version "patch" (an
+  // EVL consolidation, update_id "evl-cons-*") opts in here. Default
+  // false: the relay serves the owner's own single-step patch when the
+  // consumer is exactly one version behind, else the absolute -- both
+  // install on every consumer today (prepare_code_install permits a
+  // version jump for keyframes only). Relays pull with it set.
+  bool accept_jump_patches = 7;
+}
+message ServeItem {
+  string wire_key = 1;
+  string kind = 2;            // "patch" | "keyframe"
+  string cid = 3;             // blob address (FetchBlob / nginx fallback)
+  int64 base_version = 4;
+  int64 new_version = 5;
+  string new_checksum = 6;
+  uint64 nbytes = 7;
+  bool inline = 8;            // payload carried in this message
+  bytes payload = 9;          // complete MEXP1 artifact frame
+  // nginx data plane (Stage C): when the relay advertises a blob base
+  // URL every item is served inline=false with a SIGNED url
+  // (secure_link_md5: "<base>/evl/blobs/<64-hex>?md5=<b64url>&expires=<unix>");
+  // FetchBlob(cid) stays the fallback. Empty in inline mode.
+  string url = 10;
+}
+// Server-streamed. The FIRST message has header=true (root_match,
+// relay_root, blob_base_url, relay_lsn, keys_known); a root match ends the
+// stream there with done=true. Otherwise one message per ServeItem
+// (items=[item]) followed by a trailer with done=true, truncated and
+// total_bytes.
+message SyncExpertsResponse {
+  bool root_match = 1;
+  string relay_root = 2;
+  repeated ServeItem items = 3;
+  uint64 total_bytes = 4;
+  bool truncated = 5;
+  string blob_base_url = 6;   // env MESH_EVL_BLOB_BASE_URL ("" = none)
+  int64 relay_lsn = 7;
+  uint32 keys_known = 8;
+  bool header = 9;
+  bool done = 10;
+}
+message BlobRequest {
+  string run_id = 1;
+  string cid = 2;
+}
+message BlobChunk {
+  bytes payload = 1;
+  bool last_chunk = 2;
+  uint64 total_bytes = 3;
+}
+
+// Canonical trunk chain (M0, ops/a0/NEXT_RUN_CONTRACT_20260904.md sections
+// 1 and 10; relay side in trunk_chain.py, definitions in
+// mesh/runtime/canonical_root.py). An offer is an OfferBinding (canonical
+// JSON) plus its CSRC payload bytes, pinned to the FULL current root hash;
+// the relay ADMITS or REFUSES it (Admission.reason) and never merges a
+// refused offer. Records are UPDATE/NOOP ChainRecords (canonical JSON,
+// content-hashed) served for catch-up by (fragment, since_seq).
+message TrunkOfferHeader {
+  string run_id = 1;
+  string binding_json = 2;   // OfferBinding.to_dict() as canonical JSON
+  uint64 total_bytes = 3;    // payload length across all frames
+}
+message TrunkOfferFrame {
+  TrunkOfferHeader header = 1;   // first frame only
+  bytes payload = 2;             // CSRC bytes, concatenated in order
+}
+message TrunkOfferAck {
+  bool admitted = 1;
+  string reason = 2;         // canonical_root.Admission.reason (+ relay-local: halted | malformed | payload_mismatch | identity_mismatch)
+  string root_hash = 3;      // the relay's CURRENT root hash after the decision
+  int64 fragment_seq = 4;    // current seq of the offer's fragment
+  bool halted = 5;           // the run epoch is halted (no round will open)
+}
+message TrunkRootRequest { string run_id = 1; }
+message TrunkRootResponse {
+  string root_json = 1;      // GlobalRoot.to_dict() as canonical JSON
+  string root_hash = 2;
+  int64 term = 3;
+  bool halted = 4;
+  string bounds_id = 5;
+  string roster_json = 6;    // {node_id: incarnation}
+}
+message TrunkRecordsRequest {
+  string run_id = 1;
+  uint32 fragment_id = 2;
+  int64 since_seq = 3;       // records with seq > since_seq, ascending
+  uint32 max_records = 4;    // 0 => relay default (512)
+}
+message TrunkRecordItem {
+  string record_json = 1;    // ChainRecord.to_dict() as canonical JSON
+  string record_hash = 2;
+  int64 seq = 3;
+}
+// CID-addressed trunk payloads. Deltas are written by round close only;
+// TrunkPutBlob is for the absolute fragment snapshots the canonical-state
+// holder hands the relay (catch-up = absolute snapshot + suffix replay;
+// the relay never composes or sums deltas). Bytes land under their CID
+// before anything names them; TrunkFetchBlob serves only CIDs the run's
+// chain names (an UPDATE's delta_cid or a put blob).
+message TrunkBlobHeader {
+  string run_id = 1;
+  string kind = 2;           // "snapshot" | caller-defined; never "delta"
+  string label = 3;          // free-form, e.g. "f3@seq120"
+  uint64 total_bytes = 4;
+}
+message TrunkBlobFrame {
+  TrunkBlobHeader header = 1;   // first frame only
+  bytes payload = 2;
+}
+message TrunkBlobAck {
+  bool accepted = 1;
+  string cid = 2;
+  string reason = 3;         // accepted | malformed | too_large
+}
+message TrunkBlobRequest {
+  string run_id = 1;
+  string cid = 2;
+}
+
+// Trunk HOMES for the relay-side syncer lane (S3; ops/a0/
+// SYNCER_ALGORITHM_20260904.md sections 2, 4.3, 6, 7, 15.1; relay side in
+// trunk_home.py, client side in trunk_transport.py). Fragment p's home is
+// `home_of(p, relays)` = the sorted relay set at index p mod len (stable,
+// identity hash). Boxes dial ANY relay (INV-2): a non-home relay forwards
+// envelopes/publishes/leases/retention to the home and serves records,
+// blobs, absolutes and checkpoints it pulled through from the home. The
+// relay never decodes a packet or a blob: it stores bytes under their
+// content id and verifies the id, nothing more.
+message TrunkPacketMeta {
+  string cls = 1;            // "rda" | "avg"
+  string kind = 2;           // "fresh" | "debt"
+  string cid = 3;            // content id of the CSRC bytes (BlobStore.cid_of)
+  uint64 nbytes = 4;
+}
+message TrunkEnvelopeHeader {
+  string run_id = 1;
+  string envelope_json = 2;  // Envelope as canonical JSON (trunk_home.to_plain)
+  repeated TrunkPacketMeta packets = 3;   // manifest, in payload order
+  int64 seq = 4;             // PullEnvelopes only: the home's per-fragment sequence
+}
+// SubmitEnvelope streams ONE envelope; PullEnvelopes streams many. The
+// first frame of an envelope carries the header (no payload); payload
+// frames name their packet by manifest index; `last` closes the envelope.
+message TrunkEnvelopeFrame {
+  TrunkEnvelopeHeader header = 1;
+  int32 packet_index = 2;
+  bytes payload = 3;
+  bool last = 4;
+}
+message TrunkEnvelopeAck {
+  bool accepted = 1;
+  string reason = 2;         // accepted | duplicate | duplicate_version | stale_term | stale_version | sealed | malformed | too_large | packet_mismatch | packet_identity | home_unreachable
+  bool duplicate = 3;        // the offer id was already retained (idempotent resend)
+                             // duplicate_version: this (node, incarnation) already offered (fragment, version)
+  int64 seq = 4;
+  string home = 5;           // the relay that retains it
+}
+message TrunkEnvelopeCursor {
+  uint32 fragment_id = 1;
+  int64 since_seq = 2;       // envelopes with seq > since_seq
+}
+message TrunkPullRequest {
+  string run_id = 1;
+  repeated TrunkEnvelopeCursor cursors = 2;
+  uint32 max_envelopes = 3;  // 0 => relay default (256)
+  uint64 max_bytes = 4;      // 0 => relay default (256 MiB)
+}
+// PublishVersion: the record + its blob (UPDATE) from the home syncer. The
+// relay enforces the commit order server-side: blob durable + verified
+// against record.blob_cid and every contributor's packets present ->
+// record row fsync'd uncommitted -> head swap + committed flag in one
+// store transaction. Idempotent by (fragment, version, record hash).
+message TrunkPublishHeader {
+  string run_id = 1;
+  string record_json = 2;    // VersionRecord as canonical JSON ("" for phase "blob")
+  string record_hash = 3;    // blake2b-128 of record_json (verified)
+  uint64 total_bytes = 4;    // blob length (0 for NOOP)
+  // Phased commit (S1a's TrunkSyncer drives the order itself):
+  //   ""       full server-side order (blob -> record -> head), the default
+  //   "blob"   step (1): the version blob durable + verified against blob_cid
+  //   "record" step (2): the record row fsync'd UNCOMMITTED (blob must be there)
+  //   "commit" step (3): compare-and-swap on (fragment, prev_version, term):
+  //            committed flag + head swap in one transaction
+  //   "stage_commit"  steps (2)+(3) under one lock, blob already at the home
+  //   "mirror"  home -> peer push of a COMMITTED record (+ blob); accepted
+  //            at non-home relays only (install, never a commit)
+  string phase = 5;
+  uint32 fragment_id = 6;    // phase "blob"
+  int64 version = 7;         // phase "blob"
+  string blob_cid = 8;       // phase "blob"
+  int64 term = 9;            // phase "blob" (the syncer's lease term)
+  // Lease identity (every phase but "mirror"): the commit CAS requires the
+  // exact (holder, term, token) of an UNEXPIRED lease in the same durable
+  // transaction as the head swap; anything else is `lease_lost`. A record's
+  // own term field cannot mint a term: only TrunkLease does, after expiry.
+  uint32 holder_id = 10;
+  string lease_token = 11;
+}
+message TrunkPublishFrame {
+  TrunkPublishHeader header = 1;   // first frame only
+  bytes payload = 2;
+}
+message TrunkPublishAck {
+  bool accepted = 1;
+  string reason = 2;         // accepted | duplicate | staged | installed | lease_lost | sealed | stale_term | version_gap | version_conflict | prev_digest_mismatch | blob_mismatch | blob_missing | packets_missing | record_missing | record_mismatch | not_mirror | malformed | too_large | home_unreachable
+  int64 head_version = 3;
+  string head_digest = 4;
+  int64 term = 5;
+  string outcome = 6;        // durable state of (fragment, version) after the call: absent | uncommitted | committed
+  bool sealed = 7;           // the fragment holds its FINAL record (no envelope, no record after it)
+}
+// Reconcile after a lost reply: the durable outcome of (fragment, version).
+message TrunkVersionStateRequest {
+  string run_id = 1;
+  uint32 fragment_id = 2;
+  int64 version = 3;
+}
+message TrunkVersionStateResponse {
+  string outcome = 1;        // absent | uncommitted | committed
+  string record_hash = 2;    // of the row when present
+  int64 term = 3;            // of the row when present
+  bool blob_present = 4;     // the row's blob is on disk (UPDATE)
+  int64 head_version = 5;
+  string head_digest = 6;
+  bool sealed = 7;
+}
+message TrunkVersionRequest {
+  string run_id = 1;
+  uint32 fragment_id = 2;
+  int64 since_version = 3;   // records with version > since_version
+  uint32 max_records = 4;    // 0 => relay default (512)
+  bool include_blobs = 5;    // stream each UPDATE's blob after its record
+}
+// One record = a header item (record fields, blob availability), then
+// payload items when include_blobs, then `last`. The stream ends with a
+// trailer carrying the head (version, digest) so a caller at head learns
+// it from an otherwise empty page.
+message TrunkVersionItem {
+  bool header = 1;
+  string record_json = 2;
+  string record_hash = 3;
+  int64 version = 4;
+  string kind = 5;
+  string blob_cid = 6;
+  bool blob_available = 7;   // false: KEEP_BLOBS evicted it (hydrate from an absolute)
+  uint64 blob_bytes = 8;
+  bytes payload = 9;
+  bool last = 10;
+  bool trailer = 11;
+  int64 head_version = 12;
+  string head_digest = 13;
+  bool sealed = 14;          // trailer: the fragment is sealed by its FINAL record
+  bool stale = 15;           // trailer: served by a mirror that could not reach the home
+  int64 authoritative_version = 16;   // trailer: the home's head as last learned
+}
+message TrunkHeadRequest {
+  string run_id = 1;
+  uint32 fragment_id = 2;
+  uint32 protocol_revision = 3;
+  string successor_config_sha256 = 4;
+}
+message TrunkHeadResponse {
+  bool known = 1;            // false: no version published yet (genesis)
+  int64 version = 2;
+  string digest = 3;
+  int64 term = 4;
+  int64 retain_until = 5;
+  string home = 6;
+  bool is_home = 7;          // the answering relay IS the fragment's home
+  bool sealed = 8;
+  // Mirror freshness: `stale` = this mirror could not reach the home for
+  // its last sync (the answer is its cached chain); `authoritative_version`
+  // = the home's head as this relay last learned it (== version at the
+  // home). A mirror never answers below the highest head it already served
+  // unless the home itself rolled back (FAILED_PRECONDITION mirror_regressed
+  // otherwise). A learner must never treat a stale answer as a rollback.
+  bool stale = 9;
+  int64 authoritative_version = 10;
+  double synced_age_s = 11;
+  uint32 protocol_revision = 12;
+  string successor_config_sha256 = 13;
+}
+message TrunkBatchHeadRequest {
+  string run_id = 1;
+  repeated uint32 fragment_ids = 2;
+  uint32 protocol_revision = 3;
+  string successor_config_sha256 = 4;
+}
+message TrunkFragmentHeadEntry {
+  uint32 fragment_id = 1;
+  TrunkHeadResponse head = 2;
+}
+message TrunkBatchHeadResponse {
+  repeated TrunkFragmentHeadEntry entries = 1;
+}
+message TrunkAbsoluteRequest {
+  string run_id = 1;
+  uint32 fragment_id = 2;
+  int64 version = 3;         // newest absolute with version <= this; -1 => newest
+  bool metadata_only = 4;
+}
+message TrunkAbsoluteFrame {
+  bool header = 1;           // first frame only
+  bool found = 2;
+  uint32 fragment_id = 3;
+  int64 version = 4;
+  string digest = 5;         // the fragment digest of Pub_p(version)
+  string cid = 6;
+  int64 term = 7;
+  uint64 total_bytes = 8;
+  string url = 9;            // signed static-plane URL when the relay advertises one ("" = none)
+  bytes payload = 10;
+  bool last = 11;
+}
+message TrunkAbsoluteHeader {
+  string run_id = 1;
+  uint32 fragment_id = 2;
+  int64 version = 3;
+  string digest = 4;
+  int64 term = 5;
+  uint64 total_bytes = 6;
+  bool replicate = 7;        // home fans out to every peer relay (a replica leg sets false)
+  uint32 holder_id = 8;      // lease identity (home path)
+  string lease_token = 9;
+}
+message TrunkAbsolutePutFrame {
+  TrunkAbsoluteHeader header = 1;   // first frame only
+  bytes payload = 2;
+}
+message TrunkAbsoluteAck {
+  bool accepted = 1;
+  string reason = 2;         // accepted | lease_lost | stale_term | malformed | too_large | home_unreachable
+  string cid = 3;
+  uint32 replicas = 4;       // peer relays that acknowledged the copy
+}
+message TrunkPayloadMeta {
+  string name = 1;           // "pub" | "u" | "r" | "controller"
+  string cid = 2;
+  uint64 nbytes = 3;
+}
+message TrunkCheckpointHeader {
+  string run_id = 1;
+  string checkpoint_json = 2;      // Checkpoint as canonical JSON
+  repeated TrunkPayloadMeta payloads = 3;
+  bool replicate = 4;              // home fans out to every peer relay
+  uint32 holder_id = 5;            // lease identity (home path)
+  string lease_token = 6;
+}
+message TrunkCheckpointFrame {
+  TrunkCheckpointHeader header = 1;   // first frame only (GetCheckpoint: found=false => header only)
+  int32 payload_index = 2;
+  bytes payload = 3;
+  bool last = 4;
+  bool found = 5;                     // GetCheckpoint only
+}
+message TrunkCheckpointAck {
+  bool accepted = 1;
+  string reason = 2;         // accepted | lease_lost | stale_term | payload_missing | payload_mismatch | malformed | too_large | home_unreachable
+  uint32 replicas = 3;       // peers that acknowledged the copy SO FAR; retention is gated on >= required
+  repeated string replica_errors = 4;
+  // Replication is ASYNCHRONOUS (never on the commit or the ack path):
+  // "pending" while the worker fans out, "done" at replicas >= required,
+  // "partial" when it finished below that, "none" without peers. The
+  // syncer waits on TrunkCheckpointState separately.
+  string replication = 5;
+  uint32 required = 6;
+}
+message TrunkCheckpointStateRequest {
+  string run_id = 1;
+  uint32 fragment_id = 2;
+  int64 version = 3;
+}
+message TrunkCheckpointStateResponse {
+  bool stored = 1;
+  int64 version = 2;
+  uint32 replicas = 3;
+  uint32 required = 4;
+  string replication = 5;    // pending | done | partial | none | absent
+  repeated string replica_errors = 6;
+}
+message TrunkCheckpointRequest {
+  string run_id = 1;
+  uint32 fragment_id = 2;
+  int64 version = 3;         // -1 => newest
+  bool metadata_only = 4;
+}
+// Retention is gated: only the lease holder may advance it, and never past
+// the newest checkpoint of the fragment acknowledged by the required
+// replicas (`clamped` when the request asked for more; `checkpoint_required`
+// when there is none). The relay never collects a replay suffix nobody else
+// holds.
+message TrunkRetainRequest {
+  string run_id = 1;
+  uint32 fragment_id = 2;
+  int64 version = 3;         // envelopes with version < this may be collected
+  uint32 holder_id = 4;
+  int64 term = 5;
+  string lease_token = 6;
+}
+message TrunkRetainAck {
+  bool accepted = 1;
+  string reason = 2;         // accepted | clamped | checkpoint_required | lease_lost | malformed | home_unreachable
+  int64 retain_until = 3;
+  int64 collected = 4;
+  int64 covered = 5;         // the newest replicated checkpoint version (the ceiling)
+}
+// Term lease per HOME (ClaimLease semantics): the home relay mints the
+// term; the holder renews with its token; the SAME holder id without its
+// token (a restart) re-claims at the same term with a fresh token
+// (`reclaimed`, the old token is fenced); a live lease held by another
+// syncer is refused `held`; an expired one goes to the claimant with
+// term + 1. Every envelope, record, checkpoint carries the term.
+message TrunkLeaseClaim {
+  string run_id = 1;
+  repeated uint32 fragment_ids = 2;   // must all share one home
+  uint32 holder_id = 3;
+  double ttl_s = 4;          // 0 => relay default (MESH_TRUNK_LEASE_TTL_S, 300)
+  string token = 5;          // renewal: the token the holder was granted (same token, extended expiry)
+  // Optional genesis registration ({"<fragment_id>": "<digest of Pub_p(0)>"}):
+  // the home records it as the version-0 head digest so learners can verify
+  // version 0 (TrunkHead: known=false, digest=genesis). Idempotent; ignored
+  // once the fragment has a published version.
+  string genesis_json = 6;
+  uint32 protocol_revision = 7;
+  string successor_config_sha256 = 8;
+}
+message TrunkLeaseGrant {
+  bool granted = 1;
+  string reason = 2;         // granted | renewed | reclaimed | held | mixed_homes | malformed | home_unreachable
+  int64 term = 3;
+  uint32 holder_id = 4;
+  double expires_in_s = 5;
+  string home = 6;
+  string token = 7;          // opaque lease token; carried by every publication of this holder
+  double expires_at = 8;     // relay wall clock
+  double ttl_s = 9;          // the ttl this grant was made with
+}
+
+service Backbone {
+  // --- trainer-initiated (the only RPCs a GPU node uses) ---
+  rpc Register(MembershipRequest) returns (MembershipResponse);
+  rpc Contribute(stream Frame) returns (ContributeAck);
+  rpc FetchResult(ResultRequest) returns (stream ResultChunk);
+  rpc Deliver(stream Frame) returns (DeliverAck);
+  rpc Poll(PollRequest) returns (stream PollItem);
+  rpc Barrier(BarrierRequest) returns (BarrierResponse);
+  rpc Health(HealthRequest) returns (HealthResponse);
+  // B2 (b010 expiry-cascade fix): batched idempotent post-apply ACKs.
+  // Retention protection follows the MIN over contribution AND apply
+  // progress, so a stalled pure consumer keeps committed bytes alive.
+  rpc ApplyAck(ApplyAckRequest) returns (ApplyAckResponse);
+  rpc Ping(PingRequest) returns (PingResponse);
+  rpc GetAssignment(AssignmentQuery) returns (AssignmentState);
+  rpc ProposeAssignment(AssignmentPropose) returns (AssignmentDecision);
+  rpc ClaimLease(LeaseClaim) returns (LeaseGrant);
+  rpc PublishBundle(stream BundleChunk) returns (BundleAck);
+  rpc FetchBundle(BundleRequest) returns (stream BundleChunk);
+  rpc ActivateAssignment(AssignmentActivate) returns (AssignmentState);
+  // B5 promotion surface: heads live at the assignment authority
+  // (forwarded like proposals); escrow is stored on the RECEIVING relay
+  // (the executor fans out to >= 2 relays itself and collects receipts).
+  rpc PutPromotionHeads(PromotionHeadPut) returns (PromotionHeadState);
+  rpc GetPromotionHeads(PromotionHeadQuery) returns (PromotionHeadState);
+  rpc EscrowKeyframe(EscrowRequest) returns (EscrowReceiptMsg);
+  rpc ReleaseEscrow(EscrowRelease) returns (EscrowReleaseAck);
+  // Pack-free hydration heads. PER-RELAY state (no authority forwarding):
+  // passive capture sees every fan-out on every region's relay, and the
+  // owner refresh lane publishes to each relay it dials, so a joiner
+  // queries ITS regional relay and unions others only on gaps.
+  rpc PutKeyframeHead(KeyframeHeadPut) returns (KeyframeHeadAck);
+  rpc ListKeyframeHeads(KeyframeHeadQuery) returns (KeyframeHeadList);
+  rpc FetchKeyframeHead(KeyframeHeadFetch) returns (KeyframeHeadFrame);
+  // Expert Version Log (EXPERT_VERSION_LOG.md §3.2). Gated by
+  // MESH_BACKBONE_EVL=1 on the relay (UNAVAILABLE "evl_disabled" off).
+  // SyncExperts is also the relay<->relay anti-entropy pull; PublishState
+  // replicates to peers through the RelayDeliver leg (dest = EVL slot).
+  rpc SyncExperts(SyncExpertsRequest) returns (stream SyncExpertsResponse);
+  rpc PublishState(stream Frame) returns (DeliverAck);
+  rpc FetchBlob(BlobRequest) returns (stream BlobChunk);
+  // Canonical trunk chain (M0). UNAVAILABLE "trunk_disabled" on a relay
+  // that runs without a chain for the run (no genesis, or no store).
+  rpc TrunkOffer(stream TrunkOfferFrame) returns (TrunkOfferAck);
+  rpc TrunkRoot(TrunkRootRequest) returns (TrunkRootResponse);
+  rpc TrunkRecords(TrunkRecordsRequest) returns (stream TrunkRecordItem);
+  rpc TrunkPutBlob(stream TrunkBlobFrame) returns (TrunkBlobAck);
+  rpc TrunkFetchBlob(TrunkBlobRequest) returns (stream BlobChunk);
+  // Trunk homes (S3, trunk_home.py). UNAVAILABLE "trunk_home_disabled" on
+  // a relay without a durable store. Non-home relays forward the writes
+  // to the home and pull reads through from it.
+  rpc TrunkSubmitEnvelope(stream TrunkEnvelopeFrame) returns (TrunkEnvelopeAck);
+  rpc TrunkPullEnvelopes(TrunkPullRequest) returns (stream TrunkEnvelopeFrame);
+  rpc TrunkPublishVersion(stream TrunkPublishFrame) returns (TrunkPublishAck);
+  rpc TrunkFetchVersion(TrunkVersionRequest) returns (stream TrunkVersionItem);
+  rpc TrunkHead(TrunkHeadRequest) returns (TrunkHeadResponse);
+  rpc TrunkBatchHead(TrunkBatchHeadRequest) returns (TrunkBatchHeadResponse);
+  rpc TrunkFetchAbsolute(TrunkAbsoluteRequest) returns (stream TrunkAbsoluteFrame);
+  rpc TrunkPutAbsolute(stream TrunkAbsolutePutFrame) returns (TrunkAbsoluteAck);
+  rpc TrunkPutCheckpoint(stream TrunkCheckpointFrame) returns (TrunkCheckpointAck);
+  rpc TrunkGetCheckpoint(TrunkCheckpointRequest) returns (stream TrunkCheckpointFrame);
+  rpc TrunkRetainUntil(TrunkRetainRequest) returns (TrunkRetainAck);
+  rpc TrunkLease(TrunkLeaseClaim) returns (TrunkLeaseGrant);
+  rpc TrunkHomeFetchBlob(TrunkBlobRequest) returns (stream BlobChunk);
+  rpc TrunkVersionState(TrunkVersionStateRequest) returns (TrunkVersionStateResponse);
+  rpc TrunkCheckpointState(TrunkCheckpointStateRequest) returns (TrunkCheckpointStateResponse);
+  // Explicit release by the holder (token): the next claimant mints term+1 at once.
+  rpc TrunkLeaseRelease(TrunkLeaseClaim) returns (TrunkLeaseGrant);
+
+  // --- backbone-to-backbone (both ends are publicly reachable) ---
+  rpc ExchangePartial(stream Frame) returns (PartialAck);
+  rpc RelayDeliver(stream Frame) returns (DeliverAck);
+}

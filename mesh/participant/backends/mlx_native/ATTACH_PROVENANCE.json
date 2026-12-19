@@ -1,0 +1,672 @@
+{
+  "base_sha": "aa7421eff270165b69bec041c1434440a51c805d",
+  "current_base_pins": {
+    "mesh/data/fleet_stream.py": "ec4fbee1c7c8a1234a3148373797b4b836020eee635e501debbe77e1f3b45134",
+    "mesh/node_supervisor/rank_bridge.py": "91b6e1ef29179e6f05acf89df7f9cad2119ed596a8bda7a082d9e24fb2d65973",
+    "mesh/participant/backends/base.py": "bca010ddd615106419806ed86b259c6788aa937e751548a908b629c412ca962c",
+    "mesh/runtime/fleet_formats/consumer.py": "b6e6e57ff7b5b5c5cc0d4b7fc2a65c8e95dc75d558c67a6ea96eab4195184ea1",
+    "mesh/runtime/fleet_handoff.py": "6619d009258e2d64d8e199c17df22231db9b37ca0a246a71d0145fee29d63d74",
+    "mesh/runtime/fleet_owner.py": "4b65793de80771d27a35d29978f5de63282df752ef65ad68fd5a185d05fbc222",
+    "mesh/runtime/fleet_provider.py": "be7f2502b166fd5a7018bea94ea01e498b36927356309567b66ac47cd8a3cac0",
+    "mesh/runtime/join_provider.py": "c4dfb2036d11db837b6940e12ed9b2edafceea606d585406f85bc4237670f3b7",
+    "ops/sparknet/experimental/session12_compact_optimization/apple/COMMON_CHECKPOINT.md": "f528f302a16220efaa0761028cccc5802dabce1ed0b63252413db8004ef71356",
+    "ops/sparknet/experimental/session12_compact_optimization/apple/train.py": "f58db901740de5e2c0c72f5a85f932be99768d395451652676cd3dbeb68be0c4",
+    "scripts/experiment_local_parallax_c_sweep.py": "a78d3744fe0ccecb1e8d1a9590f140d8c9a2f36326f03c1863040d48840c9558"
+  },
+  "entrypoints": [
+    {
+      "sha256": "1618ef5f76ed5eb0de2959f1a56f9122aec8f8888dd180fa5697269a94d51221",
+      "source": "bench.sh",
+      "structural_r1_sha256": "1618ef5f76ed5eb0de2959f1a56f9122aec8f8888dd180fa5697269a94d51221"
+    },
+    {
+      "sha256": "1b8801d6a611804899d6af67c7d74f2dbc8aebe5a816b8e75d66e30fe6f7dd3d",
+      "source": "mac_lane/run_bench_mlx.py",
+      "structural_r1_sha256": "1b8801d6a611804899d6af67c7d74f2dbc8aebe5a816b8e75d66e30fe6f7dd3d"
+    },
+    {
+      "sha256": "3f913a6f9ef50927454168c553fb9454aee691349745644fd961ba5f805d46e8",
+      "source": "mac_lane/mlx_learner/native_experts.py",
+      "structural_r1_sha256": "3f913a6f9ef50927454168c553fb9454aee691349745644fd961ba5f805d46e8"
+    },
+    {
+      "sha256": "e21502b867addb048e9ad9aa2b944e20c2b7bea6a677c3a5721510ed23c72626",
+      "source": "structural/run_r3.py",
+      "structural_r1_sha256": null
+    }
+  ],
+  "files": [
+    {
+      "actual_supplied_sha256": "0a0bd379f3c8dcfacad42f003d9a22515ed0c6d06e7970f2cb10609dd81e9c80",
+      "actual_tracked_origin_sha256": "6cd091f40be276ea34066354c750ed656cd6c69e09b319607ed0f37d31b62f9f",
+      "destination": "mesh/participant/backends/mlx_native/selected/hybrid.py",
+      "origin": "ops/sparknet/experimental/session12_compact_optimization/apple/hybrid.py",
+      "origin_sha256": "6cd091f40be276ea34066354c750ed656cd6c69e09b319607ed0f37d31b62f9f",
+      "packaged_sha256": "0a0bd379f3c8dcfacad42f003d9a22515ed0c6d06e7970f2cb10609dd81e9c80",
+      "sha256": "0a0bd379f3c8dcfacad42f003d9a22515ed0c6d06e7970f2cb10609dd81e9c80",
+      "source": "mac_lane/mlx_learner/hybrid.py",
+      "structural_r1_sha256": "ceb724d4b45e82a4dd5e3743d645e5ee45ebb0cf7d7cd4decacdb3cb133a2517",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/hybrid.py",
+      "upstream_packaged_sha256": "0a0bd379f3c8dcfacad42f003d9a22515ed0c6d06e7970f2cb10609dd81e9c80"
+    },
+    {
+      "actual_supplied_sha256": "679e81b204b2545fbc6df5a185721e316d904d1e3cd4911a70d9300768171c88",
+      "actual_tracked_origin_sha256": "679e81b204b2545fbc6df5a185721e316d904d1e3cd4911a70d9300768171c88",
+      "destination": "mesh/participant/backends/mlx_native/selected/ternary.py",
+      "origin": "ops/sparknet/experimental/session12_compact_optimization/apple/ternary.py",
+      "origin_sha256": "679e81b204b2545fbc6df5a185721e316d904d1e3cd4911a70d9300768171c88",
+      "packaged_sha256": "679e81b204b2545fbc6df5a185721e316d904d1e3cd4911a70d9300768171c88",
+      "sha256": "679e81b204b2545fbc6df5a185721e316d904d1e3cd4911a70d9300768171c88",
+      "source": "mac_lane/mlx_learner/ternary.py",
+      "structural_r1_sha256": "679e81b204b2545fbc6df5a185721e316d904d1e3cd4911a70d9300768171c88",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/ternary.py",
+      "upstream_packaged_sha256": "679e81b204b2545fbc6df5a185721e316d904d1e3cd4911a70d9300768171c88"
+    },
+    {
+      "actual_supplied_sha256": "c605882753cae2d3c82dab7fb1bf222c2f7258a9d7addc63cbc98ffb7a7e3927",
+      "actual_tracked_origin_sha256": "f791fb3dd05008ddd7206f02d1c6decd7b4f6d53a2bcb36e3766541e8c840ba9",
+      "destination": "mesh/participant/backends/mlx_native/selected/packing.py",
+      "origin": "ops/sparknet/experimental/session12_compact_optimization/apple/packing.py",
+      "origin_sha256": "f791fb3dd05008ddd7206f02d1c6decd7b4f6d53a2bcb36e3766541e8c840ba9",
+      "packaged_sha256": "c605882753cae2d3c82dab7fb1bf222c2f7258a9d7addc63cbc98ffb7a7e3927",
+      "sha256": "c605882753cae2d3c82dab7fb1bf222c2f7258a9d7addc63cbc98ffb7a7e3927",
+      "source": "mac_lane/mlx_learner/packing.py",
+      "structural_r1_sha256": "c605882753cae2d3c82dab7fb1bf222c2f7258a9d7addc63cbc98ffb7a7e3927",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/packing.py",
+      "upstream_packaged_sha256": "c605882753cae2d3c82dab7fb1bf222c2f7258a9d7addc63cbc98ffb7a7e3927"
+    },
+    {
+      "actual_supplied_sha256": "d0d97a2586a9b8ced5bcb2d561741d49c0a7cc6736e5d3b642cd5f224931a369",
+      "actual_tracked_origin_sha256": "d0d97a2586a9b8ced5bcb2d561741d49c0a7cc6736e5d3b642cd5f224931a369",
+      "destination": "mesh/participant/backends/mlx_native/selected/routing.py",
+      "origin": "ops/sparknet/experimental/session12_compact_optimization/apple/routing.py",
+      "origin_sha256": "d0d97a2586a9b8ced5bcb2d561741d49c0a7cc6736e5d3b642cd5f224931a369",
+      "packaged_sha256": "d0d97a2586a9b8ced5bcb2d561741d49c0a7cc6736e5d3b642cd5f224931a369",
+      "sha256": "d0d97a2586a9b8ced5bcb2d561741d49c0a7cc6736e5d3b642cd5f224931a369",
+      "source": "mac_lane/mlx_learner/routing.py",
+      "structural_r1_sha256": "d0d97a2586a9b8ced5bcb2d561741d49c0a7cc6736e5d3b642cd5f224931a369",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/routing.py",
+      "upstream_packaged_sha256": "d0d97a2586a9b8ced5bcb2d561741d49c0a7cc6736e5d3b642cd5f224931a369"
+    },
+    {
+      "actual_supplied_sha256": "bd55c53a067b7bda2e64730c5bcc7fe2f73087ebe51c5b4f4d1a1dabd82e8183",
+      "actual_tracked_origin_sha256": "7da2f3f6f708de202d63606b18f27660e21ed9047c455329b9f7f1b7bbd91a84",
+      "destination": "mesh/participant/backends/mlx_native/selected/attention_ops.py",
+      "origin": "ops/sparknet/experimental/session12_compact_optimization/apple/attention_ops.py",
+      "origin_sha256": "7da2f3f6f708de202d63606b18f27660e21ed9047c455329b9f7f1b7bbd91a84",
+      "packaged_sha256": "bd55c53a067b7bda2e64730c5bcc7fe2f73087ebe51c5b4f4d1a1dabd82e8183",
+      "sha256": "bd55c53a067b7bda2e64730c5bcc7fe2f73087ebe51c5b4f4d1a1dabd82e8183",
+      "source": "mac_lane/mlx_learner/attention_ops.py",
+      "structural_r1_sha256": "bd55c53a067b7bda2e64730c5bcc7fe2f73087ebe51c5b4f4d1a1dabd82e8183",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/attention_ops.py",
+      "upstream_packaged_sha256": "bd55c53a067b7bda2e64730c5bcc7fe2f73087ebe51c5b4f4d1a1dabd82e8183"
+    },
+    {
+      "actual_supplied_sha256": "b703dc90d09fce5f476114c1b5d94795239e440ef9e9e217340c75231d5a9c3a",
+      "actual_tracked_origin_sha256": "58e1de936ec1975ccb9c383ce3b22067986f89dbdb1fe6c7c4e028b63355bb2c",
+      "destination": "mesh/participant/backends/mlx_native/selected/bounded_experts.py",
+      "origin": "ops/sparknet/experimental/session12_compact_optimization/apple/bounded_experts.py",
+      "origin_sha256": "58e1de936ec1975ccb9c383ce3b22067986f89dbdb1fe6c7c4e028b63355bb2c",
+      "packaged_sha256": "b703dc90d09fce5f476114c1b5d94795239e440ef9e9e217340c75231d5a9c3a",
+      "sha256": "b703dc90d09fce5f476114c1b5d94795239e440ef9e9e217340c75231d5a9c3a",
+      "source": "mac_lane/mlx_learner/bounded_experts.py",
+      "structural_r1_sha256": "b703dc90d09fce5f476114c1b5d94795239e440ef9e9e217340c75231d5a9c3a",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/bounded_experts.py",
+      "upstream_packaged_sha256": "b703dc90d09fce5f476114c1b5d94795239e440ef9e9e217340c75231d5a9c3a"
+    },
+    {
+      "actual_supplied_sha256": "e69d2cf803da4df9255c4877bf8cb03cc2f6293be6ff6b427aa0d698a409eba1",
+      "actual_tracked_origin_sha256": "3799f78ca41b4e878b46c31c3c735d169b651d2e5515cc1aed516358ca5c888a",
+      "destination": "mesh/participant/backends/mlx_native/selected/staged_backward.py",
+      "origin": "ops/sparknet/experimental/session12_compact_optimization/apple/staged_backward.py",
+      "origin_sha256": "3799f78ca41b4e878b46c31c3c735d169b651d2e5515cc1aed516358ca5c888a",
+      "packaged_sha256": "e69d2cf803da4df9255c4877bf8cb03cc2f6293be6ff6b427aa0d698a409eba1",
+      "sha256": "e69d2cf803da4df9255c4877bf8cb03cc2f6293be6ff6b427aa0d698a409eba1",
+      "source": "mac_lane/mlx_learner/staged_backward.py",
+      "structural_r1_sha256": "63e8a08794eb0ba6553c23585fcb5ea71240c637df82fdfc03bbba449b6cf480",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/staged_backward.py",
+      "upstream_packaged_sha256": "e69d2cf803da4df9255c4877bf8cb03cc2f6293be6ff6b427aa0d698a409eba1"
+    },
+    {
+      "actual_supplied_sha256": "29e7e2363158e6bfb0666a582fb818c8cad70d714707aec2fb240f3b0072b161",
+      "actual_tracked_origin_sha256": "29e7e2363158e6bfb0666a582fb818c8cad70d714707aec2fb240f3b0072b161",
+      "destination": "mesh/participant/backends/mlx_native/selected/staged_head.py",
+      "origin": "ops/sparknet/experimental/session12_compact_optimization/apple/staged_head.py",
+      "origin_sha256": "29e7e2363158e6bfb0666a582fb818c8cad70d714707aec2fb240f3b0072b161",
+      "packaged_sha256": "29e7e2363158e6bfb0666a582fb818c8cad70d714707aec2fb240f3b0072b161",
+      "sha256": "29e7e2363158e6bfb0666a582fb818c8cad70d714707aec2fb240f3b0072b161",
+      "source": "mac_lane/mlx_learner/staged_head.py",
+      "structural_r1_sha256": "29e7e2363158e6bfb0666a582fb818c8cad70d714707aec2fb240f3b0072b161",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/staged_head.py",
+      "upstream_packaged_sha256": "29e7e2363158e6bfb0666a582fb818c8cad70d714707aec2fb240f3b0072b161"
+    },
+    {
+      "actual_supplied_sha256": "90c2bc74dbce70a61197e8bcfc794ca0af6a5b3f59d3f012bef0a3f82b809514",
+      "actual_tracked_origin_sha256": "90c2bc74dbce70a61197e8bcfc794ca0af6a5b3f59d3f012bef0a3f82b809514",
+      "destination": "mesh/participant/backends/mlx_native/selected/head_configurable.py",
+      "origin": "ops/sparknet/experimental/session12_compact_optimization/apple/head_configurable.py",
+      "origin_sha256": "90c2bc74dbce70a61197e8bcfc794ca0af6a5b3f59d3f012bef0a3f82b809514",
+      "packaged_sha256": "90c2bc74dbce70a61197e8bcfc794ca0af6a5b3f59d3f012bef0a3f82b809514",
+      "sha256": "90c2bc74dbce70a61197e8bcfc794ca0af6a5b3f59d3f012bef0a3f82b809514",
+      "source": "mac_lane/mlx_learner/head_configurable.py",
+      "structural_r1_sha256": "90c2bc74dbce70a61197e8bcfc794ca0af6a5b3f59d3f012bef0a3f82b809514",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/head_configurable.py",
+      "upstream_packaged_sha256": "90c2bc74dbce70a61197e8bcfc794ca0af6a5b3f59d3f012bef0a3f82b809514"
+    },
+    {
+      "actual_supplied_sha256": "05c5a6bddb6563110c90382c15005999e91429c582e31b220d8e9b4b4d045c1b",
+      "actual_tracked_origin_sha256": "45f5da7ad7b0e775e69f2465a4ac1cd4890555d71e07f7a9edc67e7c87a2702d",
+      "destination": "mesh/participant/backends/mlx_native/selected/saved_expert_layer.py",
+      "origin": "ops/sparknet/experimental/session12_compact_optimization/apple/saved_expert_layer.py",
+      "origin_sha256": "45f5da7ad7b0e775e69f2465a4ac1cd4890555d71e07f7a9edc67e7c87a2702d",
+      "packaged_sha256": "05c5a6bddb6563110c90382c15005999e91429c582e31b220d8e9b4b4d045c1b",
+      "sha256": "05c5a6bddb6563110c90382c15005999e91429c582e31b220d8e9b4b4d045c1b",
+      "source": "mac_lane/mlx_learner/saved_expert_layer.py",
+      "structural_r1_sha256": "05c5a6bddb6563110c90382c15005999e91429c582e31b220d8e9b4b4d045c1b",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/saved_expert_layer.py",
+      "upstream_packaged_sha256": "05c5a6bddb6563110c90382c15005999e91429c582e31b220d8e9b4b4d045c1b"
+    },
+    {
+      "actual_supplied_sha256": "373445596a1ae128daeb2ef26003973c9872d9645f95438811b6900f78e44e69",
+      "actual_tracked_origin_sha256": "5aa0f801a5c852f3baba0f56c117e6516183ed69f76225e5c44dc448471dd378",
+      "destination": "mesh/participant/backends/mlx_native/selected/saved_expert_core_deferred.py",
+      "origin": "ops/sparknet/experimental/session12_compact_optimization/apple/saved_expert_core_deferred.py",
+      "origin_sha256": "5aa0f801a5c852f3baba0f56c117e6516183ed69f76225e5c44dc448471dd378",
+      "packaged_sha256": "373445596a1ae128daeb2ef26003973c9872d9645f95438811b6900f78e44e69",
+      "sha256": "373445596a1ae128daeb2ef26003973c9872d9645f95438811b6900f78e44e69",
+      "source": "mac_lane/mlx_learner/saved_expert_core_deferred.py",
+      "structural_r1_sha256": "373445596a1ae128daeb2ef26003973c9872d9645f95438811b6900f78e44e69",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/saved_expert_core_deferred.py",
+      "upstream_packaged_sha256": "373445596a1ae128daeb2ef26003973c9872d9645f95438811b6900f78e44e69"
+    },
+    {
+      "actual_supplied_sha256": "845e4b1d34dedf999a14593cfcc45804c3daaa1ca6b0959da6590292717b7f4b",
+      "actual_tracked_origin_sha256": "845e4b1d34dedf999a14593cfcc45804c3daaa1ca6b0959da6590292717b7f4b",
+      "destination": "mesh/participant/backends/mlx_native/selected/bar_fused_v4.py",
+      "origin": "ops/sparknet/experimental/session12_compact_optimization/apple/bar_fused_v4.py",
+      "origin_sha256": "845e4b1d34dedf999a14593cfcc45804c3daaa1ca6b0959da6590292717b7f4b",
+      "packaged_sha256": "845e4b1d34dedf999a14593cfcc45804c3daaa1ca6b0959da6590292717b7f4b",
+      "sha256": "845e4b1d34dedf999a14593cfcc45804c3daaa1ca6b0959da6590292717b7f4b",
+      "source": "mac_lane/mlx_learner/bar_fused_v4.py",
+      "structural_r1_sha256": "845e4b1d34dedf999a14593cfcc45804c3daaa1ca6b0959da6590292717b7f4b",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/bar_fused_v4.py",
+      "upstream_packaged_sha256": "845e4b1d34dedf999a14593cfcc45804c3daaa1ca6b0959da6590292717b7f4b"
+    },
+    {
+      "actual_supplied_sha256": "377560b8895c1c95b79de9277d92e144f5d3c8dc28174eadc1f37807b51a1906",
+      "actual_tracked_origin_sha256": "1681dc4ad1c2f27b0e81b85f5a74e98e1106c103bdfa8b2f04f29e7f886f68c3",
+      "destination": "mesh/participant/backends/mlx_native/selected/bar_fused_v6.py",
+      "origin": "ops/sparknet/experimental/session12_compact_optimization/apple/bar_fused_v6.py",
+      "origin_sha256": "1681dc4ad1c2f27b0e81b85f5a74e98e1106c103bdfa8b2f04f29e7f886f68c3",
+      "packaged_sha256": "377560b8895c1c95b79de9277d92e144f5d3c8dc28174eadc1f37807b51a1906",
+      "sha256": "377560b8895c1c95b79de9277d92e144f5d3c8dc28174eadc1f37807b51a1906",
+      "source": "mac_lane/mlx_learner/bar_fused_v6.py",
+      "structural_r1_sha256": "377560b8895c1c95b79de9277d92e144f5d3c8dc28174eadc1f37807b51a1906",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/bar_fused_v6.py",
+      "upstream_packaged_sha256": "377560b8895c1c95b79de9277d92e144f5d3c8dc28174eadc1f37807b51a1906"
+    },
+    {
+      "actual_supplied_sha256": "162d27c373648e898b06fc0371088f868d2c2ee3632e62bc2e09f9dda4584480",
+      "actual_tracked_origin_sha256": "162d27c373648e898b06fc0371088f868d2c2ee3632e62bc2e09f9dda4584480",
+      "destination": "mesh/participant/backends/mlx_native/selected/bar_fused_v7.py",
+      "origin": "ops/sparknet/experimental/session12_compact_optimization/apple/bar_fused_v7.py",
+      "origin_sha256": "162d27c373648e898b06fc0371088f868d2c2ee3632e62bc2e09f9dda4584480",
+      "packaged_sha256": "162d27c373648e898b06fc0371088f868d2c2ee3632e62bc2e09f9dda4584480",
+      "sha256": "162d27c373648e898b06fc0371088f868d2c2ee3632e62bc2e09f9dda4584480",
+      "source": "mac_lane/mlx_learner/bar_fused_v7.py",
+      "structural_r1_sha256": "162d27c373648e898b06fc0371088f868d2c2ee3632e62bc2e09f9dda4584480",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/bar_fused_v7.py",
+      "upstream_packaged_sha256": "162d27c373648e898b06fc0371088f868d2c2ee3632e62bc2e09f9dda4584480"
+    },
+    {
+      "actual_supplied_sha256": "5f1b1961cc102dcfc81a2e61a2ef5525d3769dcf2003514f403d6df79432b8b1",
+      "actual_tracked_origin_sha256": null,
+      "destination": "mesh/participant/backends/mlx_native/selected/bar_saved_stats.py",
+      "origin": null,
+      "origin_sha256": null,
+      "packaged_sha256": "5f1b1961cc102dcfc81a2e61a2ef5525d3769dcf2003514f403d6df79432b8b1",
+      "sha256": "5f1b1961cc102dcfc81a2e61a2ef5525d3769dcf2003514f403d6df79432b8b1",
+      "source": "mac_lane/mlx_learner/bar_saved_stats.py",
+      "structural_r1_sha256": "5f1b1961cc102dcfc81a2e61a2ef5525d3769dcf2003514f403d6df79432b8b1",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/bar_saved_stats.py",
+      "upstream_packaged_sha256": "5f1b1961cc102dcfc81a2e61a2ef5525d3769dcf2003514f403d6df79432b8b1"
+    },
+    {
+      "actual_supplied_sha256": "963342a82b983c77f780b91214a71fd3e49792bc9c08214c9a70467ca64a9d17",
+      "actual_tracked_origin_sha256": null,
+      "destination": "mesh/participant/backends/mlx_native/selected/bar_rms_scores.py",
+      "origin": null,
+      "origin_sha256": null,
+      "packaged_sha256": "963342a82b983c77f780b91214a71fd3e49792bc9c08214c9a70467ca64a9d17",
+      "sha256": "963342a82b983c77f780b91214a71fd3e49792bc9c08214c9a70467ca64a9d17",
+      "source": "mac_lane/mlx_learner/bar_rms_scores.py",
+      "structural_r1_sha256": "963342a82b983c77f780b91214a71fd3e49792bc9c08214c9a70467ca64a9d17",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/bar_rms_scores.py",
+      "upstream_packaged_sha256": "963342a82b983c77f780b91214a71fd3e49792bc9c08214c9a70467ca64a9d17"
+    },
+    {
+      "actual_supplied_sha256": "14fcb5376b552fd9968141d7f38bdc9a86f351a7b4fa112970dc425a7182742c",
+      "actual_tracked_origin_sha256": null,
+      "destination": "mesh/participant/backends/mlx_native/selected/bar_rms_scores.metal",
+      "origin": null,
+      "origin_sha256": null,
+      "packaged_sha256": "14fcb5376b552fd9968141d7f38bdc9a86f351a7b4fa112970dc425a7182742c",
+      "sha256": "14fcb5376b552fd9968141d7f38bdc9a86f351a7b4fa112970dc425a7182742c",
+      "source": "mac_lane/mlx_learner/bar_rms_scores.metal",
+      "structural_r1_sha256": "14fcb5376b552fd9968141d7f38bdc9a86f351a7b4fa112970dc425a7182742c",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/bar_rms_scores.metal",
+      "upstream_packaged_sha256": "14fcb5376b552fd9968141d7f38bdc9a86f351a7b4fa112970dc425a7182742c"
+    },
+    {
+      "actual_supplied_sha256": "ff45d5f4f4bd21e567953a8fe818feef5dd6b200e007b54a078cad47df92a81e",
+      "actual_tracked_origin_sha256": null,
+      "destination": "mesh/participant/backends/mlx_native/selected/bar_da_fused.py",
+      "origin": null,
+      "origin_sha256": null,
+      "packaged_sha256": "ff45d5f4f4bd21e567953a8fe818feef5dd6b200e007b54a078cad47df92a81e",
+      "sha256": "ff45d5f4f4bd21e567953a8fe818feef5dd6b200e007b54a078cad47df92a81e",
+      "source": "mac_lane/mlx_learner/bar_da_fused.py",
+      "structural_r1_sha256": "ff45d5f4f4bd21e567953a8fe818feef5dd6b200e007b54a078cad47df92a81e",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/bar_da_fused.py",
+      "upstream_packaged_sha256": "ff45d5f4f4bd21e567953a8fe818feef5dd6b200e007b54a078cad47df92a81e"
+    },
+    {
+      "actual_supplied_sha256": "371f56bbaade1f06e901066a9a97fd10ca75c0d3cb1c3ca1be0ecd4840a3ce46",
+      "actual_tracked_origin_sha256": null,
+      "destination": "mesh/participant/backends/mlx_native/selected/gdn_saved_layer.py",
+      "origin": null,
+      "origin_sha256": null,
+      "packaged_sha256": "371f56bbaade1f06e901066a9a97fd10ca75c0d3cb1c3ca1be0ecd4840a3ce46",
+      "sha256": "371f56bbaade1f06e901066a9a97fd10ca75c0d3cb1c3ca1be0ecd4840a3ce46",
+      "source": "mac_lane/mlx_learner/gdn_saved_layer.py",
+      "structural_r1_sha256": "27aaecd6f02e3bdbe0c70efac9472539089303794d02dbea1f22597c722c580c",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/gdn_saved_layer.py",
+      "upstream_packaged_sha256": "371f56bbaade1f06e901066a9a97fd10ca75c0d3cb1c3ca1be0ecd4840a3ce46"
+    },
+    {
+      "actual_supplied_sha256": "b45e2f5b2c3afde5bb54cc889e3f62f6a36b9c1542876936b815463497abac71",
+      "actual_tracked_origin_sha256": null,
+      "destination": "mesh/participant/backends/mlx_native/selected/gdn_saved_scan.py",
+      "origin": null,
+      "origin_sha256": null,
+      "packaged_sha256": "b45e2f5b2c3afde5bb54cc889e3f62f6a36b9c1542876936b815463497abac71",
+      "sha256": "b45e2f5b2c3afde5bb54cc889e3f62f6a36b9c1542876936b815463497abac71",
+      "source": "mac_lane/mlx_learner/gdn_saved_scan.py",
+      "structural_r1_sha256": "b45e2f5b2c3afde5bb54cc889e3f62f6a36b9c1542876936b815463497abac71",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/gdn_saved_scan.py",
+      "upstream_packaged_sha256": "b45e2f5b2c3afde5bb54cc889e3f62f6a36b9c1542876936b815463497abac71"
+    },
+    {
+      "actual_supplied_sha256": "3f913a6f9ef50927454168c553fb9454aee691349745644fd961ba5f805d46e8",
+      "actual_tracked_origin_sha256": null,
+      "destination": "mesh/participant/backends/mlx_native/selected/native_experts.py",
+      "origin": null,
+      "origin_sha256": null,
+      "packaged_sha256": "3f913a6f9ef50927454168c553fb9454aee691349745644fd961ba5f805d46e8",
+      "sha256": "3f913a6f9ef50927454168c553fb9454aee691349745644fd961ba5f805d46e8",
+      "source": "mac_lane/mlx_learner/native_experts.py",
+      "structural_r1_sha256": "3f913a6f9ef50927454168c553fb9454aee691349745644fd961ba5f805d46e8",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/native_experts.py",
+      "upstream_packaged_sha256": "3f913a6f9ef50927454168c553fb9454aee691349745644fd961ba5f805d46e8"
+    },
+    {
+      "actual_supplied_sha256": "cd960952e815383a165717ebc843841bd760e6bdad766c480a9d632395395d44",
+      "actual_tracked_origin_sha256": "cd960952e815383a165717ebc843841bd760e6bdad766c480a9d632395395d44",
+      "destination": "mesh/participant/backends/mlx_native/selected/gdn2/scan.py",
+      "origin": "ops/sparknet/experimental/session12_compact_optimization/apple/gdn2/scan.py",
+      "origin_sha256": "cd960952e815383a165717ebc843841bd760e6bdad766c480a9d632395395d44",
+      "packaged_sha256": "cd960952e815383a165717ebc843841bd760e6bdad766c480a9d632395395d44",
+      "sha256": "cd960952e815383a165717ebc843841bd760e6bdad766c480a9d632395395d44",
+      "source": "mac_lane/mlx_learner/gdn2/scan.py",
+      "structural_r1_sha256": "cd960952e815383a165717ebc843841bd760e6bdad766c480a9d632395395d44",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/gdn2/scan.py",
+      "upstream_packaged_sha256": "cd960952e815383a165717ebc843841bd760e6bdad766c480a9d632395395d44"
+    },
+    {
+      "actual_supplied_sha256": "f826fb7242b4f280cfba78384d4c28f686fb82e3518b5a40ffb6308d8cba4898",
+      "actual_tracked_origin_sha256": "f826fb7242b4f280cfba78384d4c28f686fb82e3518b5a40ffb6308d8cba4898",
+      "destination": "mesh/participant/backends/mlx_native/selected/gdn2/metal_scan.py",
+      "origin": "ops/sparknet/experimental/session12_compact_optimization/apple/gdn2/metal_scan.py",
+      "origin_sha256": "f826fb7242b4f280cfba78384d4c28f686fb82e3518b5a40ffb6308d8cba4898",
+      "packaged_sha256": "f826fb7242b4f280cfba78384d4c28f686fb82e3518b5a40ffb6308d8cba4898",
+      "sha256": "f826fb7242b4f280cfba78384d4c28f686fb82e3518b5a40ffb6308d8cba4898",
+      "source": "mac_lane/mlx_learner/gdn2/metal_scan.py",
+      "structural_r1_sha256": "f826fb7242b4f280cfba78384d4c28f686fb82e3518b5a40ffb6308d8cba4898",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/gdn2/metal_scan.py",
+      "upstream_packaged_sha256": "f826fb7242b4f280cfba78384d4c28f686fb82e3518b5a40ffb6308d8cba4898"
+    },
+    {
+      "actual_supplied_sha256": "e3138a250c922b7b3230278201e42288d6d33378b9530db0c682ae28826229a1",
+      "actual_tracked_origin_sha256": "e3138a250c922b7b3230278201e42288d6d33378b9530db0c682ae28826229a1",
+      "destination": "mesh/participant/backends/mlx_native/selected/gdn2/stable_solve.py",
+      "origin": "ops/sparknet/experimental/session12_compact_optimization/apple/gdn2/stable_solve.py",
+      "origin_sha256": "e3138a250c922b7b3230278201e42288d6d33378b9530db0c682ae28826229a1",
+      "packaged_sha256": "e3138a250c922b7b3230278201e42288d6d33378b9530db0c682ae28826229a1",
+      "sha256": "e3138a250c922b7b3230278201e42288d6d33378b9530db0c682ae28826229a1",
+      "source": "mac_lane/mlx_learner/gdn2/stable_solve.py",
+      "structural_r1_sha256": "e3138a250c922b7b3230278201e42288d6d33378b9530db0c682ae28826229a1",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/gdn2/stable_solve.py",
+      "upstream_packaged_sha256": "e3138a250c922b7b3230278201e42288d6d33378b9530db0c682ae28826229a1"
+    },
+    {
+      "actual_tracked_origin_sha256": "fbd84bde371b0e9d3fcb3d61c2797ea181d83f561d824508d283347f09f31d21",
+      "destination": "mesh/participant/backends/mlx_native/selected/common_checkpoint.py",
+      "origin": "ops/sparknet/experimental/session12_compact_optimization/apple/checkpoint.py",
+      "origin_sha256": "fbd84bde371b0e9d3fcb3d61c2797ea181d83f561d824508d283347f09f31d21",
+      "packaged_sha256": "fbd84bde371b0e9d3fcb3d61c2797ea181d83f561d824508d283347f09f31d21",
+      "sha256": "fbd84bde371b0e9d3fcb3d61c2797ea181d83f561d824508d283347f09f31d21",
+      "source": "ops/sparknet/experimental/session12_compact_optimization/apple/checkpoint.py",
+      "source_commit": "f09509fe9d7fb49847e3fa8f80363c817d9b7ad3",
+      "source_tree": "/opt/parallax/mesh/fin/mlxprep",
+      "structural_r1_sha256": null,
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/common_checkpoint.py",
+      "upstream_packaged_sha256": "fbd84bde371b0e9d3fcb3d61c2797ea181d83f561d824508d283347f09f31d21"
+    },
+    {
+      "actual_supplied_sha256": "fa9bdf18dc2004fbb6b7adb848c3eb36f87802dc9503cbba910ce0834224f3b0",
+      "actual_tracked_origin_sha256": null,
+      "destination": "mesh/participant/backends/mlx_native/selected/bank_words.py",
+      "origin": null,
+      "packaged_sha256": "fa9bdf18dc2004fbb6b7adb848c3eb36f87802dc9503cbba910ce0834224f3b0",
+      "sha256": "fa9bdf18dc2004fbb6b7adb848c3eb36f87802dc9503cbba910ce0834224f3b0",
+      "source": "mac_lane/mlx_learner/bank_words.py",
+      "structural_r1_sha256": "fa9bdf18dc2004fbb6b7adb848c3eb36f87802dc9503cbba910ce0834224f3b0",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/bank_words.py",
+      "upstream_packaged_sha256": "fa9bdf18dc2004fbb6b7adb848c3eb36f87802dc9503cbba910ce0834224f3b0"
+    },
+    {
+      "actual_supplied_sha256": "1ceee4e166b6b3eaa2793964c312a1d9ec1c9ffc583bee312ec90914773d668b",
+      "actual_tracked_origin_sha256": null,
+      "destination": "mesh/participant/backends/mlx_native/selected/fine3_synth.py",
+      "origin": null,
+      "packaged_sha256": "1ceee4e166b6b3eaa2793964c312a1d9ec1c9ffc583bee312ec90914773d668b",
+      "sha256": "1ceee4e166b6b3eaa2793964c312a1d9ec1c9ffc583bee312ec90914773d668b",
+      "source": "mac_lane/mlx_learner/fine3_synth.py",
+      "structural_r1_sha256": "472adda99053096bf3f2b7fb82afef81f92258a998cb79ed10211758a5f63d5a",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/fine3_synth.py",
+      "upstream_packaged_sha256": "1ceee4e166b6b3eaa2793964c312a1d9ec1c9ffc583bee312ec90914773d668b"
+    },
+    {
+      "actual_supplied_sha256": "3d439d6e453acb444f750667f7e13c2904fd5e3c7db1689643c4c17a12ffd7ce",
+      "actual_tracked_origin_sha256": null,
+      "destination": "mesh/participant/backends/mlx_native/selected/native/deferred_seed/CMakeLists.txt",
+      "origin": null,
+      "packaged_sha256": "ee16949d4dc727076452cffd2ff4bb72fa131e4f92804531e4915bd46b0667db",
+      "sha256": "ee16949d4dc727076452cffd2ff4bb72fa131e4f92804531e4915bd46b0667db",
+      "source": "mac_lane/mlx_learner/native/deferred_seed/CMakeLists.txt",
+      "structural_r1_sha256": "3d439d6e453acb444f750667f7e13c2904fd5e3c7db1689643c4c17a12ffd7ce",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/native/deferred_seed/CMakeLists.txt",
+      "upstream_packaged_sha256": "3d439d6e453acb444f750667f7e13c2904fd5e3c7db1689643c4c17a12ffd7ce"
+    },
+    {
+      "actual_supplied_sha256": "17ecc8bc5aac5d88b0e18efae20abcd1cc04e28c226c1c3f3bbfe7f16147982a",
+      "actual_tracked_origin_sha256": null,
+      "destination": "mesh/participant/backends/mlx_native/selected/native/deferred_seed/native.cpp",
+      "origin": null,
+      "packaged_sha256": "17ecc8bc5aac5d88b0e18efae20abcd1cc04e28c226c1c3f3bbfe7f16147982a",
+      "sha256": "17ecc8bc5aac5d88b0e18efae20abcd1cc04e28c226c1c3f3bbfe7f16147982a",
+      "source": "mac_lane/mlx_learner/native/deferred_seed/native.cpp",
+      "structural_r1_sha256": "17ecc8bc5aac5d88b0e18efae20abcd1cc04e28c226c1c3f3bbfe7f16147982a",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/native/deferred_seed/native.cpp",
+      "upstream_packaged_sha256": "17ecc8bc5aac5d88b0e18efae20abcd1cc04e28c226c1c3f3bbfe7f16147982a"
+    },
+    {
+      "actual_supplied_sha256": "ca9b954bd3fdcd7fded22b6540fcc23530b9cfe8b0e3f51ffba6299d38316ca4",
+      "actual_tracked_origin_sha256": null,
+      "destination": "mesh/participant/backends/mlx_native/selected/native/macos27/nax_indexed_nn_join/CMakeLists.txt",
+      "origin": null,
+      "packaged_sha256": "80dc7a62403be69cf0f54881915758eddb94d44ab4d421ca25fecee7f07f7d3c",
+      "sha256": "80dc7a62403be69cf0f54881915758eddb94d44ab4d421ca25fecee7f07f7d3c",
+      "source": "mac_lane/mlx_learner/native/macos27/nax_indexed_nn_join/CMakeLists.txt",
+      "structural_r1_sha256": "ca9b954bd3fdcd7fded22b6540fcc23530b9cfe8b0e3f51ffba6299d38316ca4",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/native/macos27/nax_indexed_nn_join/CMakeLists.txt",
+      "upstream_packaged_sha256": "ca9b954bd3fdcd7fded22b6540fcc23530b9cfe8b0e3f51ffba6299d38316ca4"
+    },
+    {
+      "actual_supplied_sha256": "ac8f3cf21525d2e130d1d6f02adbd501bde38638561f4a36b3f0e18e7bff3e0b",
+      "actual_tracked_origin_sha256": null,
+      "destination": "mesh/participant/backends/mlx_native/selected/native/macos27/nax_indexed_nn_join/kernel.metal",
+      "origin": null,
+      "packaged_sha256": "ac8f3cf21525d2e130d1d6f02adbd501bde38638561f4a36b3f0e18e7bff3e0b",
+      "sha256": "ac8f3cf21525d2e130d1d6f02adbd501bde38638561f4a36b3f0e18e7bff3e0b",
+      "source": "mac_lane/mlx_learner/native/macos27/nax_indexed_nn_join/kernel.metal",
+      "structural_r1_sha256": "ac8f3cf21525d2e130d1d6f02adbd501bde38638561f4a36b3f0e18e7bff3e0b",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/native/macos27/nax_indexed_nn_join/kernel.metal",
+      "upstream_packaged_sha256": "ac8f3cf21525d2e130d1d6f02adbd501bde38638561f4a36b3f0e18e7bff3e0b"
+    },
+    {
+      "actual_supplied_sha256": "025a0f15208cc45590a3e5ce3996322f5120f8ff5679a2de64328cee2df008d9",
+      "actual_tracked_origin_sha256": null,
+      "backendend_adaptation": "diagnostic M bound text; original supplied/reference/origin hashes retained",
+      "destination": "mesh/participant/backends/mlx_native/selected/native/macos27/nax_indexed_nn_join/native.cpp",
+      "origin": null,
+      "original_packaged_sha256": "025a0f15208cc45590a3e5ce3996322f5120f8ff5679a2de64328cee2df008d9",
+      "packaged_sha256": "7576811f70342ec6c08fbb277752a25520cdf5a3a124cc392d5c0940f68fa686",
+      "sha256": "025a0f15208cc45590a3e5ce3996322f5120f8ff5679a2de64328cee2df008d9",
+      "source": "mac_lane/mlx_learner/native/macos27/nax_indexed_nn_join/native.cpp",
+      "structural_r1_sha256": "025a0f15208cc45590a3e5ce3996322f5120f8ff5679a2de64328cee2df008d9",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/native/macos27/nax_indexed_nn_join/native.cpp",
+      "upstream_packaged_sha256": "025a0f15208cc45590a3e5ce3996322f5120f8ff5679a2de64328cee2df008d9"
+    },
+    {
+      "actual_supplied_sha256": "72fdcb9344e2ff03fcf9b63f42be04775cd8df32efc0c385e965228b8d7a0921",
+      "actual_tracked_origin_sha256": null,
+      "destination": "mesh/participant/backends/mlx_native/selected/native/macos27/nax_indexed_nn_join/source.h.in",
+      "origin": null,
+      "packaged_sha256": "72fdcb9344e2ff03fcf9b63f42be04775cd8df32efc0c385e965228b8d7a0921",
+      "sha256": "72fdcb9344e2ff03fcf9b63f42be04775cd8df32efc0c385e965228b8d7a0921",
+      "source": "mac_lane/mlx_learner/native/macos27/nax_indexed_nn_join/source.h.in",
+      "structural_r1_sha256": "72fdcb9344e2ff03fcf9b63f42be04775cd8df32efc0c385e965228b8d7a0921",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/native/macos27/nax_indexed_nn_join/source.h.in",
+      "upstream_packaged_sha256": "72fdcb9344e2ff03fcf9b63f42be04775cd8df32efc0c385e965228b8d7a0921"
+    },
+    {
+      "actual_supplied_sha256": "37a9400a4312e4c0b6b0879866f0e7ff34ad78a371837d71a21f9e59f0b9b389",
+      "actual_tracked_origin_sha256": null,
+      "destination": "mesh/participant/backends/mlx_native/selected/native/macos27/nax_indexed_nt_lora_v1/CMakeLists.txt",
+      "origin": null,
+      "packaged_sha256": "108d3ae13323cc0a6c2113fbc77266884455ad4399a1c5af90fa39d19885dab1",
+      "sha256": "108d3ae13323cc0a6c2113fbc77266884455ad4399a1c5af90fa39d19885dab1",
+      "source": "mac_lane/mlx_learner/native/macos27/nax_indexed_nt_lora_v1/CMakeLists.txt",
+      "structural_r1_sha256": "37a9400a4312e4c0b6b0879866f0e7ff34ad78a371837d71a21f9e59f0b9b389",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/native/macos27/nax_indexed_nt_lora_v1/CMakeLists.txt",
+      "upstream_packaged_sha256": "37a9400a4312e4c0b6b0879866f0e7ff34ad78a371837d71a21f9e59f0b9b389"
+    },
+    {
+      "actual_supplied_sha256": "9043968a4786a01346cbcb1eae11d431425697bf5b4bb30bd3257ca939fbc7b9",
+      "actual_tracked_origin_sha256": null,
+      "destination": "mesh/participant/backends/mlx_native/selected/native/macos27/nax_indexed_nt_lora_v1/kernel.metal",
+      "origin": null,
+      "packaged_sha256": "9043968a4786a01346cbcb1eae11d431425697bf5b4bb30bd3257ca939fbc7b9",
+      "sha256": "9043968a4786a01346cbcb1eae11d431425697bf5b4bb30bd3257ca939fbc7b9",
+      "source": "mac_lane/mlx_learner/native/macos27/nax_indexed_nt_lora_v1/kernel.metal",
+      "structural_r1_sha256": "9043968a4786a01346cbcb1eae11d431425697bf5b4bb30bd3257ca939fbc7b9",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/native/macos27/nax_indexed_nt_lora_v1/kernel.metal",
+      "upstream_packaged_sha256": "9043968a4786a01346cbcb1eae11d431425697bf5b4bb30bd3257ca939fbc7b9"
+    },
+    {
+      "actual_supplied_sha256": "ae7af287ce611e4860b61415ac94049e2dcba21758445cdee232edb55cbcbf87",
+      "actual_tracked_origin_sha256": null,
+      "destination": "mesh/participant/backends/mlx_native/selected/native/macos27/nax_indexed_nt_lora_v1/native.cpp",
+      "origin": null,
+      "packaged_sha256": "ae7af287ce611e4860b61415ac94049e2dcba21758445cdee232edb55cbcbf87",
+      "sha256": "ae7af287ce611e4860b61415ac94049e2dcba21758445cdee232edb55cbcbf87",
+      "source": "mac_lane/mlx_learner/native/macos27/nax_indexed_nt_lora_v1/native.cpp",
+      "structural_r1_sha256": "ae7af287ce611e4860b61415ac94049e2dcba21758445cdee232edb55cbcbf87",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/native/macos27/nax_indexed_nt_lora_v1/native.cpp",
+      "upstream_packaged_sha256": "ae7af287ce611e4860b61415ac94049e2dcba21758445cdee232edb55cbcbf87"
+    },
+    {
+      "actual_supplied_sha256": "72fdcb9344e2ff03fcf9b63f42be04775cd8df32efc0c385e965228b8d7a0921",
+      "actual_tracked_origin_sha256": null,
+      "destination": "mesh/participant/backends/mlx_native/selected/native/macos27/nax_indexed_nt_lora_v1/source.h.in",
+      "origin": null,
+      "packaged_sha256": "72fdcb9344e2ff03fcf9b63f42be04775cd8df32efc0c385e965228b8d7a0921",
+      "sha256": "72fdcb9344e2ff03fcf9b63f42be04775cd8df32efc0c385e965228b8d7a0921",
+      "source": "mac_lane/mlx_learner/native/macos27/nax_indexed_nt_lora_v1/source.h.in",
+      "structural_r1_sha256": "72fdcb9344e2ff03fcf9b63f42be04775cd8df32efc0c385e965228b8d7a0921",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/native/macos27/nax_indexed_nt_lora_v1/source.h.in",
+      "upstream_packaged_sha256": "72fdcb9344e2ff03fcf9b63f42be04775cd8df32efc0c385e965228b8d7a0921"
+    },
+    {
+      "actual_supplied_sha256": "92456208ab9fdaa8e522e30a58694ae4effd0d2d0f60721f2014aff381201424",
+      "actual_tracked_origin_sha256": null,
+      "destination": "mesh/participant/backends/mlx_native/selected/native/nax_direct_nn/CMakeLists.txt",
+      "origin": null,
+      "packaged_sha256": "c33900c7f34ae8b9f00cbcd2f19969cb6d66dd6a9a851159a508052f330a3cb1",
+      "sha256": "c33900c7f34ae8b9f00cbcd2f19969cb6d66dd6a9a851159a508052f330a3cb1",
+      "source": "mac_lane/mlx_learner/native/nax_direct_nn/CMakeLists.txt",
+      "structural_r1_sha256": "92456208ab9fdaa8e522e30a58694ae4effd0d2d0f60721f2014aff381201424",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/native/nax_direct_nn/CMakeLists.txt",
+      "upstream_packaged_sha256": "92456208ab9fdaa8e522e30a58694ae4effd0d2d0f60721f2014aff381201424",
+      "sw05_upstream_sha256": "92456208ab9fdaa8e522e30a58694ae4effd0d2d0f60721f2014aff381201424",
+      "sw05_adaptation": "installed module-relative Metal asset resolution"
+    },
+    {
+      "actual_supplied_sha256": "9b0c4dc36be321e648cf92e13fc7a22689a4e3c13da425f3ab69e5ee519f111e",
+      "actual_tracked_origin_sha256": null,
+      "destination": "mesh/participant/backends/mlx_native/selected/native/nax_direct_nn/native.cpp",
+      "origin": null,
+      "packaged_sha256": "be5c05bac9304b5a659f76e850cde512fe949cfe16ce5daa9330606f4982d6b4",
+      "sha256": "be5c05bac9304b5a659f76e850cde512fe949cfe16ce5daa9330606f4982d6b4",
+      "source": "mac_lane/mlx_learner/native/nax_direct_nn/native.cpp",
+      "structural_r1_sha256": "9b0c4dc36be321e648cf92e13fc7a22689a4e3c13da425f3ab69e5ee519f111e",
+      "upstream_packaged_path": "mesh/backends/mlx_m5/research/native/nax_direct_nn/native.cpp",
+      "upstream_packaged_sha256": "9b0c4dc36be321e648cf92e13fc7a22689a4e3c13da425f3ab69e5ee519f111e",
+      "sw05_upstream_sha256": "9b0c4dc36be321e648cf92e13fc7a22689a4e3c13da425f3ab69e5ee519f111e",
+      "sw05_adaptation": "installed module-relative Metal asset resolution"
+    }
+  ],
+  "ref_differences": {
+    "changed_or_new_source_files": 4,
+    "unchanged_source_files": 120
+  },
+  "refs": {
+    "HEAD": "ee8daa2658963a34f421da051f2380e378d0a700",
+    "structural-r1": "9ccdd83f22f4d9e1a7ac034150ce8fcdb2f85e1e"
+  },
+  "selection": "supplied HEAD default B; EDA/main recipe adapters from reviewed mlxprep2; no R3 flags",
+  "source_status": "",
+  "source_tree": "/opt/parallax/mesh",
+  "upstream_adapters": [
+    {
+      "backendend_adaptation": "accumulation / recoverable native state; upstream hash retained",
+      "packaged_sha256": "ea5311b2c159e339246fd1918a737e34afcbaca85aea4a185ca3d45251e60871",
+      "path": "DEPENDENCIES.json",
+      "previous_packaged_sha256": "23a9c8933d3b13c79ff8874b55999e2cc095c262daea4663169eab4cb4485cf4",
+      "upstream_sha256": "390898b0330921236760404128b03ae6bb421de05238dda87f9f122affac0f95",
+      "sw05_upstream_sha256": "1fca70cbc536c8402b1db1056de734ff6b8bc9b75221117a17261ea976ed1bd7"
+    },
+    {
+      "packaged_sha256": "01b00789ec62cba599e220669376e7d291e5fd49a4903fbd457280c25566bd5b",
+      "path": "PROVENANCE.json",
+      "upstream_sha256": "6c5e8a7af4d7c9a1a9cf1946001663ecce59072018c3c7904d479f6dfe150f60"
+    },
+    {
+      "packaged_sha256": "a1e0da134678c86d5147f96206bdd72e384042654f3048d40d0d4741ea902bbc",
+      "path": "__init__.py",
+      "upstream_sha256": "a1e0da134678c86d5147f96206bdd72e384042654f3048d40d0d4741ea902bbc"
+    },
+    {
+      "packaged_sha256": "3089261363ab59677a7adf1f0b24d6e4ab554caa4a0fd68d20d6f97a30054db4",
+      "path": "backend.py",
+      "upstream_sha256": "3089261363ab59677a7adf1f0b24d6e4ab554caa4a0fd68d20d6f97a30054db4"
+    },
+    {
+      "packaged_sha256": "8c17c21e3e9d1d824f61f10401370a2f5950fe924592e78cf12059f7a83ade43",
+      "path": "batches.py",
+      "upstream_sha256": "8c17c21e3e9d1d824f61f10401370a2f5950fe924592e78cf12059f7a83ade43"
+    },
+    {
+      "backendend_adaptation": "accumulation / recoverable native state; upstream hash retained",
+      "packaged_sha256": "5529833ba6347d1a6fc5a95a214db5a6c824a6a71c4da1c97f2ce9e04d35edec",
+      "path": "build_native.sh",
+      "previous_packaged_sha256": "72877b65b369d542105324fc6fccb4f5c22f0e20b46b8820fc6a49f796c00a8e",
+      "upstream_sha256": "db927929c258b00be78b4261a9c5893770594632ab335333e8b47fa3d2ac9dc4",
+      "sw05_upstream_sha256": "7c3947c3c3b032307c1b981959713b30469430c1bf40e338f13a0e4450c9f749"
+    },
+    {
+      "packaged_sha256": "1f14ad94bc1c0e4996f71d1f6f207240fe20fa42da6b7772e151819b8b9e5d54",
+      "path": "checkpoint.py",
+      "upstream_sha256": "1f14ad94bc1c0e4996f71d1f6f207240fe20fa42da6b7772e151819b8b9e5d54"
+    },
+    {
+      "packaged_sha256": "250837427624c36b0c4cb9f6ab17451d37b543a19361401f2c96d0ce1e8e4696",
+      "path": "codec.py",
+      "upstream_sha256": "250837427624c36b0c4cb9f6ab17451d37b543a19361401f2c96d0ce1e8e4696"
+    },
+    {
+      "backendend_adaptation": "accumulation / recoverable native state; upstream hash retained",
+      "packaged_sha256": "817ac6436ebe475f96b35dd8f05ebc7809afa18e8e0abd2242ee026144e4adf8",
+      "path": "eda.py",
+      "previous_packaged_sha256": "e89b00063fb1427e8da7a7c2e0328cacdf94373348e38a430b774dfb589f3b42",
+      "upstream_sha256": "e89b00063fb1427e8da7a7c2e0328cacdf94373348e38a430b774dfb589f3b42"
+    },
+    {
+      "backendend_adaptation": "accumulation / recoverable native state; upstream hash retained",
+      "packaged_sha256": "30c3f9db53d2acc1b327972c700467ee31441d072033d0bb2b73a72f512229e6",
+      "path": "frozen.py",
+      "previous_packaged_sha256": "90eee07c1a2f20db88a65f17dd1a88452014323413686ef88343ccb044a20656",
+      "upstream_sha256": "90eee07c1a2f20db88a65f17dd1a88452014323413686ef88343ccb044a20656"
+    },
+    {
+      "packaged_sha256": "708ac48c4caac0ea023f032dd5b618f9db0ff12a661b2c27984746e04e558d56",
+      "path": "frozen_config.json",
+      "upstream_sha256": "708ac48c4caac0ea023f032dd5b618f9db0ff12a661b2c27984746e04e558d56"
+    },
+    {
+      "packaged_sha256": "9e8b3e951c378f4a84b1fbdd3c681a0d01cb23e03c46ff65ea7d9c5677889e9f",
+      "path": "initialization.py",
+      "upstream_sha256": "9e8b3e951c378f4a84b1fbdd3c681a0d01cb23e03c46ff65ea7d9c5677889e9f"
+    },
+    {
+      "packaged_sha256": "73f1fba6cb4d6cf8acb4259aae96890bdc35c56aa2620adbe51ee1b51bfddb32",
+      "path": "native.py",
+      "upstream_sha256": "35093f37cd9101005a5800ba6120df9575caaf952279de15baa88caf807fe6fb"
+    },
+    {
+      "packaged_sha256": "1001f30a6adf7abe80f1a9d75d731dc0a8d9c8e32a77df3068479d7da6024551",
+      "path": "optimizer.py",
+      "upstream_sha256": "f7bb4a6d5c76a622324e7bc979be36a5739a09e4c7874b02ec26c5d634b33c9c",
+      "sw05_upstream_sha256": "f7bb4a6d5c76a622324e7bc979be36a5739a09e4c7874b02ec26c5d634b33c9c"
+    },
+    {
+      "backendend_adaptation": "accumulation / recoverable native state; upstream hash retained",
+      "packaged_sha256": "c0d787d1bf89893404e36ab66615418f9a0649453c1db56fad02b244ce450f4f",
+      "path": "package.py",
+      "previous_packaged_sha256": "588f0b48e0ebb42ddb30da547ee1cc28678e2621df8565ee6d14dcccae755099",
+      "upstream_sha256": "8af78a12d194c4d6cffc6b7286da28fa788e69e1fc03c9b65261b4f3f20fe023"
+    },
+    {
+      "packaged_sha256": "93df638467d07e7980e04f032357fa35e497f52256d654bd414da0f0db2b27a9",
+      "path": "reference.py",
+      "upstream_sha256": "93df638467d07e7980e04f032357fa35e497f52256d654bd414da0f0db2b27a9"
+    },
+    {
+      "packaged_sha256": "d024a051526dc51a668a8741ef93abd84953f45e05772fc6c15e8f4b61d6c574",
+      "path": "research_loader.py",
+      "upstream_sha256": "e8d912c9117e0a6c8f46f17ad3a21fe5d1ec93e187bce407f63173beb3ba3cef"
+    },
+    {
+      "backendend_adaptation": "accumulation / recoverable native state; upstream hash retained",
+      "packaged_sha256": "78024960e52fbd441a96e4e1e83127f6ca41932438de05679e9538c492eccad4",
+      "path": "session.py",
+      "previous_packaged_sha256": "6c3f511530ec2021ca9f22b099b96029efb809eb59959768cdec4b1ad54b6079",
+      "round2_adaptation": "R1 P1: live MLX sentinel RNG seed/readback and guarded publication/rollback",
+      "round2_previous_packaged_sha256": "c6c3fc7449d0957e1fbd53a2e9c6625e903f99137ade9912141db8e7164c9d38",
+      "upstream_sha256": "9bc248d4762eeaac433e9c5a26f0e5f05c6db6f93292fdb42604fe674732432e",
+      "sw05_upstream_sha256": "33983a9f48c3f5b66b2181d764bee932130987390c9093be67b7553bef594112"
+    },
+    {
+      "packaged_sha256": "2b9632eba3646efbe387711fb4568c9604d085df951f0c48ae27ec297eba51da",
+      "path": "smoke.py",
+      "upstream_sha256": "6d3c53b80d1392bfad4d5309d26c50498900c1352db096c495e94918e4fe1867"
+    },
+    {
+      "packaged_sha256": "647dbb4205369d831e3939872eb92562797244205b6a2bd89a4208944a1b2a34",
+      "path": "state.py",
+      "upstream_sha256": "647dbb4205369d831e3939872eb92562797244205b6a2bd89a4208944a1b2a34"
+    }
+  ],
+  "upstream_merge": "ff5f8ed5cbfa8f1aa4101798e06f064b68db23ad Merge fleet-finish lane mlxprep2; review: /opt/parallax/mesh/_reports/fin/mlxprep2.review_r1.md"
+}

@@ -1,0 +1,1597 @@
+{
+ "generated_at_commit": "589306942c5679429feef6ed209d2afa6b27a06a",
+ "regenerate": "copy tests/data/grants_default_parity_scenario.py into a checkout of that commit and run: python -m tests.data.grants_default_parity_scenario <work dir> <out.json>",
+ "scenario": "grants default path",
+ "steps": [
+  {
+   "keys": 22,
+   "run_object": "f0094417d191dd2dce75776e23dd660ba17852ebc6f63f3061e564d4bc224c5f",
+   "state": "fcd8286a977e4fe5d1d0cfaf4f854831d13caea3662e6ce527d29d4c8b166ad4",
+   "step": "genesis"
+  },
+  {
+   "body": {
+    "aggregate_seq": 1,
+    "clock_seq": 1,
+    "issued_clock": 16384,
+    "range_id": "608c04824cb9d00b0c6ddd5874fcc9de",
+    "served": 16384,
+    "shard": 0,
+    "v": 1
+   },
+   "keys": 29,
+   "range": {
+    "charged_young": false,
+    "clock_seq": 1,
+    "incarnation": 1,
+    "issued_clock": 16384,
+    "part_count": 2,
+    "participant_id": "7909d5c2fa282152ae83e68ab99fed54462cf43687df5998c454930728c1bf5d",
+    "quota_generation": 1,
+    "range_id": "608c04824cb9d00b0c6ddd5874fcc9de",
+    "remaining_tokens": 16384,
+    "request_seq": 0,
+    "reserved_completion_slots": 4,
+    "state": "OUTSTANDING",
+    "term": 1,
+    "tile_parts_cid": {
+     "hex": "01551220477afb44023f30346922d0aba7171a64d9564e42c2d4c01a8c2f0b26a36b5f4d"
+    },
+    "token_count": 16384,
+    "v": 1,
+    "visit_interval": {
+     "block_indices": [
+      26,
+      10
+     ],
+     "epoch": 0,
+     "kind": "canon_range",
+     "manifest_digest": "227744a461d87f3cb5e0f6cf2b30b6ed691fe3abf196b66e1d4ede02e730f6f3",
+     "manifest_merkle_root": "a2f75f831970ea1f1d3756a68698aebee5c14594bc8a533d11ed4dc2d2c7ea89",
+     "manifest_revision": 0,
+     "member": "m0",
+     "part_tokens": [
+      8192,
+      8192
+     ],
+     "rank_end": 2,
+     "rank_start": 0
+    }
+   },
+   "state": "b165ed73decc4fda2a1b046b89cd26d968764867df2873ab4ae27cecbd856de8",
+   "status": "OK",
+   "step": "issue m0 seq0"
+  },
+  {
+   "body": {
+    "aggregate_seq": 2,
+    "clock_seq": 2,
+    "issued_clock": 32768,
+    "range_id": "dbc24772ebab2c368fde0845d24a1ce5",
+    "served": 32768,
+    "shard": 0,
+    "v": 1
+   },
+   "keys": 36,
+   "range": {
+    "charged_young": false,
+    "clock_seq": 2,
+    "incarnation": 1,
+    "issued_clock": 32768,
+    "part_count": 2,
+    "participant_id": "9e71581c81b184084ffc284bd6e50745aff4faf3bc00762ad01b52038c93642a",
+    "quota_generation": 1,
+    "range_id": "dbc24772ebab2c368fde0845d24a1ce5",
+    "remaining_tokens": 16384,
+    "request_seq": 0,
+    "reserved_completion_slots": 4,
+    "state": "OUTSTANDING",
+    "term": 1,
+    "tile_parts_cid": {
+     "hex": "01551220f3f103385de4459fcf3803b4fe720d7e5a86658d54866be5ae892f046ae77364"
+    },
+    "token_count": 16384,
+    "v": 1,
+    "visit_interval": {
+     "block_indices": [
+      5,
+      32
+     ],
+     "epoch": 0,
+     "kind": "canon_range",
+     "manifest_digest": "227744a461d87f3cb5e0f6cf2b30b6ed691fe3abf196b66e1d4ede02e730f6f3",
+     "manifest_merkle_root": "a2f75f831970ea1f1d3756a68698aebee5c14594bc8a533d11ed4dc2d2c7ea89",
+     "manifest_revision": 0,
+     "member": "m1",
+     "part_tokens": [
+      8192,
+      8192
+     ],
+     "rank_end": 2,
+     "rank_start": 0
+    }
+   },
+   "state": "6cbd57c7e325b86c3f155f123b72857d7807bee45b6ae9a565544164bc641460",
+   "status": "OK",
+   "step": "issue m1 seq0"
+  },
+  {
+   "body": {
+    "aggregate_seq": 3,
+    "clock_seq": 3,
+    "issued_clock": 49152,
+    "range_id": "2afdbe79d4b122b3e70b6dd0ca9253b4",
+    "served": 49152,
+    "shard": 0,
+    "v": 1
+   },
+   "keys": 43,
+   "range": {
+    "charged_young": false,
+    "clock_seq": 3,
+    "incarnation": 1,
+    "issued_clock": 49152,
+    "part_count": 2,
+    "participant_id": "f935e52591f0ca334141cb08ee9b8d2819aa0fb2738f63b0c9632de5289a952a",
+    "quota_generation": 1,
+    "range_id": "2afdbe79d4b122b3e70b6dd0ca9253b4",
+    "remaining_tokens": 16384,
+    "request_seq": 0,
+    "reserved_completion_slots": 4,
+    "state": "OUTSTANDING",
+    "term": 1,
+    "tile_parts_cid": {
+     "hex": "015512208169819869189fa8a63c7c2e3d0a93d1ab0443d40067ce927209b7d4d7824343"
+    },
+    "token_count": 16384,
+    "v": 1,
+    "visit_interval": {
+     "block_indices": [
+      20,
+      21
+     ],
+     "epoch": 0,
+     "kind": "canon_range",
+     "manifest_digest": "227744a461d87f3cb5e0f6cf2b30b6ed691fe3abf196b66e1d4ede02e730f6f3",
+     "manifest_merkle_root": "a2f75f831970ea1f1d3756a68698aebee5c14594bc8a533d11ed4dc2d2c7ea89",
+     "manifest_revision": 0,
+     "member": "m0",
+     "part_tokens": [
+      8192,
+      8192
+     ],
+     "rank_end": 4,
+     "rank_start": 2
+    }
+   },
+   "state": "a83fd6b6f2d4df8cfd4c7fe3368b98a5350630830983ed438d73dc64a53a1ae5",
+   "status": "OK",
+   "step": "issue m2 seq0"
+  },
+  {
+   "body": {
+    "aggregate_seq": 4,
+    "clock_seq": 4,
+    "issued_clock": 65536,
+    "range_id": "fbbb3b917963742c4ff4c8645b4aa0f5",
+    "served": 65536,
+    "shard": 0,
+    "v": 1
+   },
+   "keys": 46,
+   "range": {
+    "charged_young": false,
+    "clock_seq": 4,
+    "incarnation": 1,
+    "issued_clock": 65536,
+    "part_count": 2,
+    "participant_id": "7909d5c2fa282152ae83e68ab99fed54462cf43687df5998c454930728c1bf5d",
+    "quota_generation": 1,
+    "range_id": "fbbb3b917963742c4ff4c8645b4aa0f5",
+    "remaining_tokens": 16384,
+    "request_seq": 1,
+    "reserved_completion_slots": 4,
+    "state": "OUTSTANDING",
+    "term": 1,
+    "tile_parts_cid": {
+     "hex": "0155122069ff311b4970276be9cd20c7afb59b02e21677a19fd3a9692db6c71f2252dc2d"
+    },
+    "token_count": 16384,
+    "v": 1,
+    "visit_interval": {
+     "block_indices": [
+      26,
+      37
+     ],
+     "epoch": 0,
+     "kind": "canon_range",
+     "manifest_digest": "227744a461d87f3cb5e0f6cf2b30b6ed691fe3abf196b66e1d4ede02e730f6f3",
+     "manifest_merkle_root": "a2f75f831970ea1f1d3756a68698aebee5c14594bc8a533d11ed4dc2d2c7ea89",
+     "manifest_revision": 0,
+     "member": "m1",
+     "part_tokens": [
+      8192,
+      8192
+     ],
+     "rank_end": 4,
+     "rank_start": 2
+    }
+   },
+   "state": "78da3e639b26ea70b9825c80a043f75ba5ca74c87ea2c8394d7cbc96affbe337",
+   "status": "OK",
+   "step": "issue m0 seq1"
+  },
+  {
+   "body": {
+    "aggregate_seq": 1,
+    "clock_seq": 1,
+    "issued_clock": 16384,
+    "range_id": "608c04824cb9d00b0c6ddd5874fcc9de",
+    "served": 16384,
+    "shard": 0,
+    "v": 1
+   },
+   "keys": 46,
+   "range": {
+    "charged_young": false,
+    "clock_seq": 1,
+    "incarnation": 1,
+    "issued_clock": 16384,
+    "part_count": 2,
+    "participant_id": "7909d5c2fa282152ae83e68ab99fed54462cf43687df5998c454930728c1bf5d",
+    "quota_generation": 1,
+    "range_id": "608c04824cb9d00b0c6ddd5874fcc9de",
+    "remaining_tokens": 16384,
+    "request_seq": 0,
+    "reserved_completion_slots": 4,
+    "state": "OUTSTANDING",
+    "term": 1,
+    "tile_parts_cid": {
+     "hex": "01551220477afb44023f30346922d0aba7171a64d9564e42c2d4c01a8c2f0b26a36b5f4d"
+    },
+    "token_count": 16384,
+    "v": 1,
+    "visit_interval": {
+     "block_indices": [
+      26,
+      10
+     ],
+     "epoch": 0,
+     "kind": "canon_range",
+     "manifest_digest": "227744a461d87f3cb5e0f6cf2b30b6ed691fe3abf196b66e1d4ede02e730f6f3",
+     "manifest_merkle_root": "a2f75f831970ea1f1d3756a68698aebee5c14594bc8a533d11ed4dc2d2c7ea89",
+     "manifest_revision": 0,
+     "member": "m0",
+     "part_tokens": [
+      8192,
+      8192
+     ],
+     "rank_end": 2,
+     "rank_start": 0
+    }
+   },
+   "state": "78da3e639b26ea70b9825c80a043f75ba5ca74c87ea2c8394d7cbc96affbe337",
+   "status": "IDEMPOTENT_REPLAY",
+   "step": "issue m0 seq0 replay"
+  },
+  {
+   "keys": 46,
+   "state": "78da3e639b26ea70b9825c80a043f75ba5ca74c87ea2c8394d7cbc96affbe337",
+   "status": "REFUSED_LEAD",
+   "step": "issue m0 seq3 gap"
+  },
+  {
+   "keys": 46,
+   "state": "78da3e639b26ea70b9825c80a043f75ba5ca74c87ea2c8394d7cbc96affbe337",
+   "status": "REFUSED_AUTH",
+   "step": "issue m0 wrong incarnation"
+  },
+  {
+   "keys": 46,
+   "state": "78da3e639b26ea70b9825c80a043f75ba5ca74c87ea2c8394d7cbc96affbe337",
+   "status": "REFUSED_AUTH",
+   "step": "issue unknown member"
+  },
+  {
+   "counters": {
+    "abandoned": 0,
+    "active_range_counts": 4,
+    "allocation_cursor": 8,
+    "clock_seq": 4,
+    "completed": 0,
+    "index_cid": {
+     "hex": "01551220c34c53ca6d7b70a62b6cd61bf3fca029811d3cf3eb33ad9f7129fb0c53ec36b3"
+    },
+    "outstanding": 65536,
+    "quota": 98304,
+    "served": 65536,
+    "term": 5,
+    "v": 1,
+    "young_outstanding": 0,
+    "young_quota": 98304
+   },
+   "keys": 46,
+   "state": "78da3e639b26ea70b9825c80a043f75ba5ca74c87ea2c8394d7cbc96affbe337",
+   "step": "counters after issues"
+  },
+  {
+   "keys": 48,
+   "state": "51258bf058fc68757ede73e3b32687c7a79456b1384291d3eb34dd1dde744dc3",
+   "status": "OK",
+   "step": "complete m0 r0 p0"
+  },
+  {
+   "keys": 48,
+   "state": "51258bf058fc68757ede73e3b32687c7a79456b1384291d3eb34dd1dde744dc3",
+   "status": "IDEMPOTENT_REPLAY",
+   "step": "complete m0 r0 p0 replay"
+  },
+  {
+   "keys": 48,
+   "state": "51258bf058fc68757ede73e3b32687c7a79456b1384291d3eb34dd1dde744dc3",
+   "status": "PAYLOAD_FORK",
+   "step": "complete m0 r0 p0 fork"
+  },
+  {
+   "keys": 48,
+   "state": "51258bf058fc68757ede73e3b32687c7a79456b1384291d3eb34dd1dde744dc3",
+   "status": "REFUSED_AUTH",
+   "step": "complete m1 on m0 range"
+  },
+  {
+   "keys": 49,
+   "state": "b0c87612ef821407f5cd489f11cecd89a31f7ad8632a18ec23d5fe436650227e",
+   "status": "OK",
+   "step": "complete_many m0 r0 #0"
+  },
+  {
+   "keys": 49,
+   "state": "b0c87612ef821407f5cd489f11cecd89a31f7ad8632a18ec23d5fe436650227e",
+   "status": "IDEMPOTENT_REPLAY",
+   "step": "complete m0 r0 p1 replay after close"
+  },
+  {
+   "keys": 52,
+   "state": "64aa8214cfb143243786e87de7fb4c719fb98ddb1f871874199dccf2e0b304ba",
+   "status": "OK",
+   "step": "complete_many m1 r1 #0"
+  },
+  {
+   "keys": 52,
+   "state": "64aa8214cfb143243786e87de7fb4c719fb98ddb1f871874199dccf2e0b304ba",
+   "status": "OK",
+   "step": "complete_many m1 r1 #1"
+  },
+  {
+   "calls": [
+    [
+     "retention"
+    ],
+    [
+     "archive",
+     0,
+     0
+    ],
+    [
+     "retention"
+    ],
+    [
+     "archive",
+     1,
+     0
+    ],
+    [
+     "retention"
+    ]
+   ],
+   "keys": 53,
+   "outcomes": [
+    [
+     "OK",
+     "OK"
+    ],
+    [
+     "OK",
+     "OK"
+    ]
+   ],
+   "pending": [],
+   "state": "a67df76ce694990a57c9c83bea46057e7160efa13cb50264b1714c40c7ace0ac",
+   "step": "maintain #0"
+  },
+  {
+   "calls": [
+    [
+     "retention"
+    ]
+   ],
+   "keys": 53,
+   "outcomes": [
+    [
+     "OK",
+     "NOOP"
+    ]
+   ],
+   "pending": [],
+   "state": "a67df76ce694990a57c9c83bea46057e7160efa13cb50264b1714c40c7ace0ac",
+   "step": "maintain #1"
+  },
+  {
+   "calls": [
+    [
+     "retention"
+    ]
+   ],
+   "keys": 53,
+   "outcomes": [
+    [
+     "OK",
+     "NOOP"
+    ]
+   ],
+   "pending": [],
+   "state": "a67df76ce694990a57c9c83bea46057e7160efa13cb50264b1714c40c7ace0ac",
+   "step": "maintain #2"
+  },
+  {
+   "keys": 57,
+   "result": "OK",
+   "state": "e8ee34f6d14cff1adc6b771ec55e2ea33d8cd2574c1933e1922f052052efaade",
+   "status": "OK",
+   "step": "aggregate"
+  },
+  {
+   "body": {
+    "aggregate_seq": 1,
+    "clock_seq": 1,
+    "issued_clock": 16384,
+    "range_id": "608c04824cb9d00b0c6ddd5874fcc9de",
+    "served": 16384,
+    "shard": 0,
+    "v": 1
+   },
+   "keys": 57,
+   "range": {
+    "charged_young": false,
+    "clock_seq": 1,
+    "incarnation": 1,
+    "issued_clock": 16384,
+    "part_count": 2,
+    "participant_id": "7909d5c2fa282152ae83e68ab99fed54462cf43687df5998c454930728c1bf5d",
+    "quota_generation": 1,
+    "range_id": "608c04824cb9d00b0c6ddd5874fcc9de",
+    "remaining_tokens": 16384,
+    "request_seq": 0,
+    "reserved_completion_slots": 4,
+    "state": "OUTSTANDING",
+    "term": 1,
+    "tile_parts_cid": {
+     "hex": "01551220477afb44023f30346922d0aba7171a64d9564e42c2d4c01a8c2f0b26a36b5f4d"
+    },
+    "token_count": 16384,
+    "v": 1,
+    "visit_interval": {
+     "block_indices": [
+      26,
+      10
+     ],
+     "epoch": 0,
+     "kind": "canon_range",
+     "manifest_digest": "227744a461d87f3cb5e0f6cf2b30b6ed691fe3abf196b66e1d4ede02e730f6f3",
+     "manifest_merkle_root": "a2f75f831970ea1f1d3756a68698aebee5c14594bc8a533d11ed4dc2d2c7ea89",
+     "manifest_revision": 0,
+     "member": "m0",
+     "part_tokens": [
+      8192,
+      8192
+     ],
+     "rank_end": 2,
+     "rank_start": 0
+    }
+   },
+   "state": "e8ee34f6d14cff1adc6b771ec55e2ea33d8cd2574c1933e1922f052052efaade",
+   "status": "IDEMPOTENT_REPLAY",
+   "step": "issue m0 seq0 replay after archival"
+  },
+  {
+   "keys": 57,
+   "state": "e8ee34f6d14cff1adc6b771ec55e2ea33d8cd2574c1933e1922f052052efaade",
+   "status": "IDEMPOTENT_REPLAY",
+   "step": "complete m0 r0 p0 replay after archival"
+  },
+  {
+   "keys": 58,
+   "state": "b91797a60356ab444323306676830b9172e2490a84ba20af40e05aa681097758",
+   "status": "REFUSED_AUTH",
+   "step": "issue m2 fenced"
+  },
+  {
+   "keys": 63,
+   "result": "OK",
+   "state": "6ab9769ef64b859ee40291d18f40d8129e7dae75e98f592e2175a4ea7102fac4",
+   "status": "OK",
+   "step": "settle m2"
+  },
+  {
+   "body": {
+    "aggregate_seq": 10,
+    "clock_seq": 10,
+    "issued_clock": 65536,
+    "range_id": "5905107a38cda68993b3e24302ef55a0",
+    "served": 65536,
+    "shard": 0,
+    "v": 1
+   },
+   "keys": 70,
+   "range": {
+    "charged_young": false,
+    "clock_seq": 10,
+    "incarnation": 1,
+    "issued_clock": 65536,
+    "part_count": 2,
+    "participant_id": "d8a4951247af1fcafe3ecfedcadfcc90e6d0caa7a46512a5255e5fb40cecc014",
+    "quota_generation": 1,
+    "range_id": "5905107a38cda68993b3e24302ef55a0",
+    "remaining_tokens": 16384,
+    "request_seq": 0,
+    "reserved_completion_slots": 4,
+    "state": "OUTSTANDING",
+    "term": 1,
+    "tile_parts_cid": {
+     "hex": "015512208169819869189fa8a63c7c2e3d0a93d1ab0443d40067ce927209b7d4d7824343"
+    },
+    "token_count": 16384,
+    "v": 1,
+    "visit_interval": {
+     "block_indices": [
+      20,
+      21
+     ],
+     "epoch": 0,
+     "kind": "canon_range",
+     "manifest_digest": "227744a461d87f3cb5e0f6cf2b30b6ed691fe3abf196b66e1d4ede02e730f6f3",
+     "manifest_merkle_root": "a2f75f831970ea1f1d3756a68698aebee5c14594bc8a533d11ed4dc2d2c7ea89",
+     "manifest_revision": 0,
+     "member": "m0",
+     "part_tokens": [
+      8192,
+      8192
+     ],
+     "rank_end": 4,
+     "rank_start": 2
+    }
+   },
+   "state": "da9449e90273872b7f4c94765f371a4d781e5809fdd9ca7878ac4ed9c30bd20e",
+   "status": "OK",
+   "step": "issue m3 seq0 after settle"
+  },
+  {
+   "keys": 72,
+   "result": "OK",
+   "state": "c921ca9639ed222f9589725368bf4caf0e842c5a76b9821ff4ee86ecc066cca5",
+   "status": "OK",
+   "step": "report corrupt m3 p0"
+  },
+  {
+   "keys": 73,
+   "state": "f5d4988be61f3986103549fa24f41aca8b7bc33bc40129218a4266324cc973bb",
+   "status": "OK",
+   "step": "complete m3 p1"
+  },
+  {
+   "body": {
+    "aggregate_seq": 13,
+    "clock_seq": 13,
+    "issued_clock": 81920,
+    "range_id": "b7da15043fdbc06280a1e2ee028313e3",
+    "served": 81920,
+    "shard": 0,
+    "v": 1
+   },
+   "keys": 76,
+   "range": {
+    "charged_young": false,
+    "clock_seq": 13,
+    "incarnation": 1,
+    "issued_clock": 81920,
+    "part_count": 2,
+    "participant_id": "9e71581c81b184084ffc284bd6e50745aff4faf3bc00762ad01b52038c93642a",
+    "quota_generation": 1,
+    "range_id": "b7da15043fdbc06280a1e2ee028313e3",
+    "remaining_tokens": 16384,
+    "request_seq": 1,
+    "reserved_completion_slots": 4,
+    "state": "OUTSTANDING",
+    "term": 1,
+    "tile_parts_cid": {
+     "hex": "015512202471e06e052f6110a64db525afb29ca51bd543ac358ab65c0a6eee6811be23a9"
+    },
+    "token_count": 16384,
+    "v": 1,
+    "visit_interval": {
+     "block_indices": [
+      17,
+      38
+     ],
+     "epoch": 0,
+     "kind": "canon_range",
+     "manifest_digest": "227744a461d87f3cb5e0f6cf2b30b6ed691fe3abf196b66e1d4ede02e730f6f3",
+     "manifest_merkle_root": "a2f75f831970ea1f1d3756a68698aebee5c14594bc8a533d11ed4dc2d2c7ea89",
+     "manifest_revision": 0,
+     "member": "m0",
+     "part_tokens": [
+      8192,
+      8192
+     ],
+     "rank_end": 6,
+     "rank_start": 4
+    }
+   },
+   "state": "8ead97c06db165831b6935910f7dd0502dd7b5a886bf231d3afab82ef6aee5b3",
+   "status": "OK",
+   "step": "issue m1 seq1 towards the lead cap"
+  },
+  {
+   "body": {
+    "aggregate_seq": 14,
+    "clock_seq": 14,
+    "issued_clock": 98304,
+    "range_id": "d8106bc3d3c83d4b51263c17c26e7046",
+    "served": 98304,
+    "shard": 0,
+    "v": 1
+   },
+   "keys": 79,
+   "range": {
+    "charged_young": false,
+    "clock_seq": 14,
+    "incarnation": 1,
+    "issued_clock": 98304,
+    "part_count": 2,
+    "participant_id": "9e71581c81b184084ffc284bd6e50745aff4faf3bc00762ad01b52038c93642a",
+    "quota_generation": 1,
+    "range_id": "d8106bc3d3c83d4b51263c17c26e7046",
+    "remaining_tokens": 16384,
+    "request_seq": 2,
+    "reserved_completion_slots": 4,
+    "state": "OUTSTANDING",
+    "term": 1,
+    "tile_parts_cid": {
+     "hex": "01551220a64ea7451f5c391e802cafa86f3d2b867e300cec19c1dbdd33b034e91f9f3024"
+    },
+    "token_count": 16384,
+    "v": 1,
+    "visit_interval": {
+     "block_indices": [
+      14,
+      3
+     ],
+     "epoch": 0,
+     "kind": "canon_range",
+     "manifest_digest": "227744a461d87f3cb5e0f6cf2b30b6ed691fe3abf196b66e1d4ede02e730f6f3",
+     "manifest_merkle_root": "a2f75f831970ea1f1d3756a68698aebee5c14594bc8a533d11ed4dc2d2c7ea89",
+     "manifest_revision": 0,
+     "member": "m1",
+     "part_tokens": [
+      8192,
+      8192
+     ],
+     "rank_end": 6,
+     "rank_start": 4
+    }
+   },
+   "state": "1d125f6894f4a1e6d20770ad8744e7a298d293f04cb3b1e1280d0a9a8623be06",
+   "status": "OK",
+   "step": "issue m1 seq2 towards the lead cap"
+  },
+  {
+   "keys": 79,
+   "state": "1d125f6894f4a1e6d20770ad8744e7a298d293f04cb3b1e1280d0a9a8623be06",
+   "status": "REFUSED_LEAD",
+   "step": "issue m1 seq3 towards the lead cap"
+  },
+  {
+   "calls": [
+    [
+     "retention"
+    ],
+    [
+     "archive",
+     3,
+     0
+    ],
+    [
+     "retention"
+    ],
+    [
+     "archive",
+     2,
+     0
+    ],
+    [
+     "retention"
+    ]
+   ],
+   "keys": 82,
+   "outcomes": [
+    [
+     "OK",
+     "OK"
+    ],
+    [
+     "OK",
+     "OK"
+    ]
+   ],
+   "pending": [],
+   "state": "5f6f8fa044ba24cf6f213d511e1c080349419b45f8c3cf0087b284e2724b9f5c",
+   "step": "maintain late #0"
+  },
+  {
+   "calls": [
+    [
+     "retention"
+    ]
+   ],
+   "keys": 82,
+   "outcomes": [
+    [
+     "OK",
+     "NOOP"
+    ]
+   ],
+   "pending": [],
+   "state": "5f6f8fa044ba24cf6f213d511e1c080349419b45f8c3cf0087b284e2724b9f5c",
+   "step": "maintain late #1"
+  },
+  {
+   "keys": 85,
+   "state": "5596c60619709566a4637b1cbdcc3d3b8df20eb67868cf3cdd014bf6a21ac35f",
+   "status": "OK",
+   "step": "complete m0 seq1"
+  },
+  {
+   "body": {
+    "aggregate_seq": 16,
+    "clock_seq": 16,
+    "issued_clock": 114688,
+    "range_id": "36d1637d480b96bd2ac76ea57874b5a8",
+    "served": 114688,
+    "shard": 0,
+    "v": 1
+   },
+   "keys": 88,
+   "range": {
+    "charged_young": false,
+    "clock_seq": 16,
+    "incarnation": 1,
+    "issued_clock": 114688,
+    "part_count": 2,
+    "participant_id": "d8a4951247af1fcafe3ecfedcadfcc90e6d0caa7a46512a5255e5fb40cecc014",
+    "quota_generation": 1,
+    "range_id": "36d1637d480b96bd2ac76ea57874b5a8",
+    "remaining_tokens": 16384,
+    "request_seq": 1,
+    "reserved_completion_slots": 4,
+    "state": "OUTSTANDING",
+    "term": 1,
+    "tile_parts_cid": {
+     "hex": "015512208c15f36040a57806695d369aeffc1f77bad30a1435c0a6a3ed307115e431a580"
+    },
+    "token_count": 16384,
+    "v": 1,
+    "visit_interval": {
+     "block_indices": [
+      1,
+      45
+     ],
+     "epoch": 0,
+     "kind": "canon_range",
+     "manifest_digest": "227744a461d87f3cb5e0f6cf2b30b6ed691fe3abf196b66e1d4ede02e730f6f3",
+     "manifest_merkle_root": "a2f75f831970ea1f1d3756a68698aebee5c14594bc8a533d11ed4dc2d2c7ea89",
+     "manifest_revision": 0,
+     "member": "m0",
+     "part_tokens": [
+      8192,
+      8192
+     ],
+     "rank_end": 8,
+     "rank_start": 6
+    }
+   },
+   "state": "137ea53b32686de858163c782b4e545c7b1fa7fb8e33f031d338804c7726cb02",
+   "status": "OK",
+   "step": "backlog m3 seq1: issue"
+  },
+  {
+   "keys": 91,
+   "state": "4bc3f04a03814d20cf008ea8b734db4c2fc00dabe583a80b905891d63813e92a",
+   "status": "OK",
+   "statuses": [
+    "OK",
+    "OK"
+   ],
+   "step": "backlog m3 seq1: complete"
+  },
+  {
+   "body": {
+    "aggregate_seq": 18,
+    "clock_seq": 18,
+    "issued_clock": 131072,
+    "range_id": "6c78cb4883e8758c61a1c9b3d362ef87",
+    "served": 131072,
+    "shard": 0,
+    "v": 1
+   },
+   "keys": 94,
+   "range": {
+    "charged_young": false,
+    "clock_seq": 18,
+    "incarnation": 1,
+    "issued_clock": 131072,
+    "part_count": 2,
+    "participant_id": "d8a4951247af1fcafe3ecfedcadfcc90e6d0caa7a46512a5255e5fb40cecc014",
+    "quota_generation": 1,
+    "range_id": "6c78cb4883e8758c61a1c9b3d362ef87",
+    "remaining_tokens": 16384,
+    "request_seq": 2,
+    "reserved_completion_slots": 4,
+    "state": "OUTSTANDING",
+    "term": 1,
+    "tile_parts_cid": {
+     "hex": "01551220c5965b1a4df1f6ac5879df6ae43c4ba4126118027e029e0c86cbc99fdb03c458"
+    },
+    "token_count": 16384,
+    "v": 1,
+    "visit_interval": {
+     "block_indices": [
+      38,
+      15
+     ],
+     "epoch": 0,
+     "kind": "canon_range",
+     "manifest_digest": "227744a461d87f3cb5e0f6cf2b30b6ed691fe3abf196b66e1d4ede02e730f6f3",
+     "manifest_merkle_root": "a2f75f831970ea1f1d3756a68698aebee5c14594bc8a533d11ed4dc2d2c7ea89",
+     "manifest_revision": 0,
+     "member": "m1",
+     "part_tokens": [
+      8192,
+      8192
+     ],
+     "rank_end": 8,
+     "rank_start": 6
+    }
+   },
+   "state": "65f01e6199a274338813dc7330189e5a8146de300b294faf8944c952890ab4cf",
+   "status": "OK",
+   "step": "backlog m3 seq2: issue"
+  },
+  {
+   "keys": 97,
+   "state": "4c538bbb20560e9b2642464c7f9e47adf22f3945df6da9dd4ae356466cdf0084",
+   "status": "OK",
+   "statuses": [
+    "OK",
+    "OK"
+   ],
+   "step": "backlog m3 seq2: complete"
+  },
+  {
+   "body": {
+    "aggregate_seq": 20,
+    "clock_seq": 20,
+    "issued_clock": 147456,
+    "range_id": "45e4ea55657bda8ccb61813e0c807a13",
+    "served": 147456,
+    "shard": 0,
+    "v": 1
+   },
+   "keys": 100,
+   "range": {
+    "charged_young": false,
+    "clock_seq": 20,
+    "incarnation": 1,
+    "issued_clock": 147456,
+    "part_count": 2,
+    "participant_id": "d8a4951247af1fcafe3ecfedcadfcc90e6d0caa7a46512a5255e5fb40cecc014",
+    "quota_generation": 1,
+    "range_id": "45e4ea55657bda8ccb61813e0c807a13",
+    "remaining_tokens": 16384,
+    "request_seq": 3,
+    "reserved_completion_slots": 4,
+    "state": "OUTSTANDING",
+    "term": 1,
+    "tile_parts_cid": {
+     "hex": "01551220c89e703e7c6be491cc25259548ef58869acd8a65f6926822ad0f23e02256f658"
+    },
+    "token_count": 16384,
+    "v": 1,
+    "visit_interval": {
+     "block_indices": [
+      22,
+      6
+     ],
+     "epoch": 0,
+     "kind": "canon_range",
+     "manifest_digest": "227744a461d87f3cb5e0f6cf2b30b6ed691fe3abf196b66e1d4ede02e730f6f3",
+     "manifest_merkle_root": "a2f75f831970ea1f1d3756a68698aebee5c14594bc8a533d11ed4dc2d2c7ea89",
+     "manifest_revision": 0,
+     "member": "m0",
+     "part_tokens": [
+      8192,
+      8192
+     ],
+     "rank_end": 10,
+     "rank_start": 8
+    }
+   },
+   "state": "ed157b72dfe2fbe42b7131ddd027d57adfaf67fb73f62daae9a7e032472be324",
+   "status": "OK",
+   "step": "backlog m3 seq3: issue"
+  },
+  {
+   "keys": 103,
+   "state": "43939dc257ac5f69e4696606349ac078a512a579449262f9f445fbe8a8415b8f",
+   "status": "OK",
+   "statuses": [
+    "OK",
+    "OK"
+   ],
+   "step": "backlog m3 seq3: complete"
+  },
+  {
+   "body": {
+    "aggregate_seq": 22,
+    "clock_seq": 22,
+    "issued_clock": 163840,
+    "range_id": "4fca58af0cb41097d8c1c41a63b22ea8",
+    "served": 163840,
+    "shard": 0,
+    "v": 1
+   },
+   "keys": 106,
+   "range": {
+    "charged_young": false,
+    "clock_seq": 22,
+    "incarnation": 1,
+    "issued_clock": 163840,
+    "part_count": 2,
+    "participant_id": "d8a4951247af1fcafe3ecfedcadfcc90e6d0caa7a46512a5255e5fb40cecc014",
+    "quota_generation": 1,
+    "range_id": "4fca58af0cb41097d8c1c41a63b22ea8",
+    "remaining_tokens": 16384,
+    "request_seq": 4,
+    "reserved_completion_slots": 4,
+    "state": "OUTSTANDING",
+    "term": 1,
+    "tile_parts_cid": {
+     "hex": "01551220f4c09f26e920f1dfef220507e9c176c93362f2b2cd07b9b0aa3f2333a54802b6"
+    },
+    "token_count": 16384,
+    "v": 1,
+    "visit_interval": {
+     "block_indices": [
+      29,
+      6
+     ],
+     "epoch": 0,
+     "kind": "canon_range",
+     "manifest_digest": "227744a461d87f3cb5e0f6cf2b30b6ed691fe3abf196b66e1d4ede02e730f6f3",
+     "manifest_merkle_root": "a2f75f831970ea1f1d3756a68698aebee5c14594bc8a533d11ed4dc2d2c7ea89",
+     "manifest_revision": 0,
+     "member": "m1",
+     "part_tokens": [
+      8192,
+      8192
+     ],
+     "rank_end": 10,
+     "rank_start": 8
+    }
+   },
+   "state": "d411d41fdf0e77f295ba4521bc77929727ed0ad336913d1a1ac44cb7c4fb1641",
+   "status": "OK",
+   "step": "backlog m3 seq4: issue"
+  },
+  {
+   "keys": 109,
+   "state": "bb04681c17e31d97eea0165fbd50bd62755ee0f270fe6dfd46a0aeefec52ec39",
+   "status": "OK",
+   "statuses": [
+    "OK",
+    "OK"
+   ],
+   "step": "backlog m3 seq4: complete"
+  },
+  {
+   "body": {
+    "aggregate_seq": 24,
+    "clock_seq": 24,
+    "issued_clock": 180224,
+    "range_id": "ba5d41898585393460c6c73277dd7f04",
+    "served": 180224,
+    "shard": 0,
+    "v": 1
+   },
+   "keys": 112,
+   "range": {
+    "charged_young": false,
+    "clock_seq": 24,
+    "incarnation": 1,
+    "issued_clock": 180224,
+    "part_count": 2,
+    "participant_id": "d8a4951247af1fcafe3ecfedcadfcc90e6d0caa7a46512a5255e5fb40cecc014",
+    "quota_generation": 1,
+    "range_id": "ba5d41898585393460c6c73277dd7f04",
+    "remaining_tokens": 16384,
+    "request_seq": 5,
+    "reserved_completion_slots": 4,
+    "state": "OUTSTANDING",
+    "term": 1,
+    "tile_parts_cid": {
+     "hex": "015512202efb6c5b46b36a7f9999b689eddf73c6c228bc7f4a50d6778d986939b33cbb68"
+    },
+    "token_count": 16384,
+    "v": 1,
+    "visit_interval": {
+     "block_indices": [
+      24,
+      27
+     ],
+     "epoch": 0,
+     "kind": "canon_range",
+     "manifest_digest": "227744a461d87f3cb5e0f6cf2b30b6ed691fe3abf196b66e1d4ede02e730f6f3",
+     "manifest_merkle_root": "a2f75f831970ea1f1d3756a68698aebee5c14594bc8a533d11ed4dc2d2c7ea89",
+     "manifest_revision": 0,
+     "member": "m0",
+     "part_tokens": [
+      8192,
+      8192
+     ],
+     "rank_end": 12,
+     "rank_start": 10
+    }
+   },
+   "state": "a7a1205dac20896566a8cecda540c022a37f794fcbbed5165ebf589b041c6f3b",
+   "status": "OK",
+   "step": "backlog m3 seq5: issue"
+  },
+  {
+   "keys": 115,
+   "state": "07356068ee1d26706b80c3fd09425a11f37afdf68688b45086d238b7251f23e1",
+   "status": "OK",
+   "statuses": [
+    "OK",
+    "OK"
+   ],
+   "step": "backlog m3 seq5: complete"
+  },
+  {
+   "body": {
+    "aggregate_seq": 26,
+    "clock_seq": 26,
+    "issued_clock": 196608,
+    "range_id": "a9df3da8d2cefedd74a7cd3c3b0e30b7",
+    "served": 196608,
+    "shard": 0,
+    "v": 1
+   },
+   "keys": 118,
+   "range": {
+    "charged_young": false,
+    "clock_seq": 26,
+    "incarnation": 1,
+    "issued_clock": 196608,
+    "part_count": 2,
+    "participant_id": "d8a4951247af1fcafe3ecfedcadfcc90e6d0caa7a46512a5255e5fb40cecc014",
+    "quota_generation": 1,
+    "range_id": "a9df3da8d2cefedd74a7cd3c3b0e30b7",
+    "remaining_tokens": 16384,
+    "request_seq": 6,
+    "reserved_completion_slots": 4,
+    "state": "OUTSTANDING",
+    "term": 1,
+    "tile_parts_cid": {
+     "hex": "01551220836dae451f050fc7ebb0b3a6658b51fee0528495d80d3e0a4cccfc1c1125e48f"
+    },
+    "token_count": 16384,
+    "v": 1,
+    "visit_interval": {
+     "block_indices": [
+      1,
+      43
+     ],
+     "epoch": 0,
+     "kind": "canon_range",
+     "manifest_digest": "227744a461d87f3cb5e0f6cf2b30b6ed691fe3abf196b66e1d4ede02e730f6f3",
+     "manifest_merkle_root": "a2f75f831970ea1f1d3756a68698aebee5c14594bc8a533d11ed4dc2d2c7ea89",
+     "manifest_revision": 0,
+     "member": "m1",
+     "part_tokens": [
+      8192,
+      8192
+     ],
+     "rank_end": 12,
+     "rank_start": 10
+    }
+   },
+   "state": "c79632e887ac9c530cbdf816478ca56ebe1d23472ec6a768cf6bcedf7d826827",
+   "status": "OK",
+   "step": "backlog m3 seq6: issue"
+  },
+  {
+   "keys": 121,
+   "state": "05716ab63efb2472cd9063fb86d2fd250c23c80594e62c06072102053ad180f9",
+   "status": "OK",
+   "statuses": [
+    "OK",
+    "OK"
+   ],
+   "step": "backlog m3 seq6: complete"
+  },
+  {
+   "body": {
+    "aggregate_seq": 28,
+    "clock_seq": 28,
+    "issued_clock": 212992,
+    "range_id": "e0722180efb347061185e1a131c3fa4d",
+    "served": 212992,
+    "shard": 0,
+    "v": 1
+   },
+   "keys": 124,
+   "range": {
+    "charged_young": false,
+    "clock_seq": 28,
+    "incarnation": 1,
+    "issued_clock": 212992,
+    "part_count": 2,
+    "participant_id": "7909d5c2fa282152ae83e68ab99fed54462cf43687df5998c454930728c1bf5d",
+    "quota_generation": 1,
+    "range_id": "e0722180efb347061185e1a131c3fa4d",
+    "remaining_tokens": 16384,
+    "request_seq": 2,
+    "reserved_completion_slots": 4,
+    "state": "OUTSTANDING",
+    "term": 1,
+    "tile_parts_cid": {
+     "hex": "01551220ba6d3d05b0fe5287012d561993c19b1664af6e6e94f6e2aa409c213a7a22b3f6"
+    },
+    "token_count": 16384,
+    "v": 1,
+    "visit_interval": {
+     "block_indices": [
+      2,
+      46
+     ],
+     "epoch": 0,
+     "kind": "canon_range",
+     "manifest_digest": "227744a461d87f3cb5e0f6cf2b30b6ed691fe3abf196b66e1d4ede02e730f6f3",
+     "manifest_merkle_root": "a2f75f831970ea1f1d3756a68698aebee5c14594bc8a533d11ed4dc2d2c7ea89",
+     "manifest_revision": 0,
+     "member": "m0",
+     "part_tokens": [
+      8192,
+      8192
+     ],
+     "rank_end": 14,
+     "rank_start": 12
+    }
+   },
+   "state": "15d02868a8e0777d3d71c27d525b5a2a99f04af25f6b7747919051ade4bada2c",
+   "status": "OK",
+   "step": "backlog m0 seq2: issue"
+  },
+  {
+   "keys": 127,
+   "state": "fca42e28647277d1e1e4d92614b54c6aee705c92da015fab0bd6aa40fd4aa02b",
+   "status": "OK",
+   "statuses": [
+    "OK",
+    "OK"
+   ],
+   "step": "backlog m0 seq2: complete"
+  },
+  {
+   "keys": 127,
+   "pending": [
+    [
+     0,
+     2
+    ],
+    [
+     3,
+     6
+    ]
+   ],
+   "state": "fca42e28647277d1e1e4d92614b54c6aee705c92da015fab0bd6aa40fd4aa02b",
+   "step": "maintenance snapshot"
+  },
+  {
+   "keys": 127,
+   "state": "fca42e28647277d1e1e4d92614b54c6aee705c92da015fab0bd6aa40fd4aa02b",
+   "status": "REFUSED_LEAD",
+   "step": "after snapshot m1 seq3: issue"
+  },
+  {
+   "body": {
+    "aggregate_seq": 30,
+    "clock_seq": 30,
+    "issued_clock": 229376,
+    "range_id": "61d225b4f5e4277dd9d480907c1610c6",
+    "served": 229376,
+    "shard": 0,
+    "v": 1
+   },
+   "keys": 130,
+   "range": {
+    "charged_young": false,
+    "clock_seq": 30,
+    "incarnation": 1,
+    "issued_clock": 229376,
+    "part_count": 2,
+    "participant_id": "7909d5c2fa282152ae83e68ab99fed54462cf43687df5998c454930728c1bf5d",
+    "quota_generation": 1,
+    "range_id": "61d225b4f5e4277dd9d480907c1610c6",
+    "remaining_tokens": 16384,
+    "request_seq": 3,
+    "reserved_completion_slots": 4,
+    "state": "OUTSTANDING",
+    "term": 1,
+    "tile_parts_cid": {
+     "hex": "015512204d91641070a587bbf5f199b27685bfaff154800ce2536a4e1cf886490a847fe3"
+    },
+    "token_count": 16384,
+    "v": 1,
+    "visit_interval": {
+     "block_indices": [
+      19,
+      12
+     ],
+     "epoch": 0,
+     "kind": "canon_range",
+     "manifest_digest": "227744a461d87f3cb5e0f6cf2b30b6ed691fe3abf196b66e1d4ede02e730f6f3",
+     "manifest_merkle_root": "a2f75f831970ea1f1d3756a68698aebee5c14594bc8a533d11ed4dc2d2c7ea89",
+     "manifest_revision": 0,
+     "member": "m1",
+     "part_tokens": [
+      8192,
+      8192
+     ],
+     "rank_end": 14,
+     "rank_start": 12
+    }
+   },
+   "state": "df807ae3e7aaee1a13184cb518352f4a802b8cc75c131072a6d84fc1864c179f",
+   "status": "OK",
+   "step": "after snapshot m0 seq3: issue"
+  },
+  {
+   "keys": 133,
+   "state": "8321ad2051a3de863183867e18b9c558378cddbd2d320c24bf1ae289ac1c15b7",
+   "status": "OK",
+   "statuses": [
+    "OK",
+    "OK"
+   ],
+   "step": "after snapshot m0 seq3: complete"
+  },
+  {
+   "keys": 133,
+   "pending": [
+    [
+     0,
+     3
+    ],
+    [
+     3,
+     6
+    ]
+   ],
+   "state": "8321ad2051a3de863183867e18b9c558378cddbd2d320c24bf1ae289ac1c15b7",
+   "step": "maintenance snapshot after more work"
+  },
+  {
+   "calls": [
+    [
+     "retention"
+    ],
+    [
+     "archive",
+     0,
+     1
+    ],
+    [
+     "retention"
+    ],
+    [
+     "archive",
+     3,
+     1
+    ],
+    [
+     "retention"
+    ],
+    [
+     "archive",
+     0,
+     2
+    ],
+    [
+     "retention"
+    ],
+    [
+     "archive",
+     3,
+     2
+    ],
+    [
+     "retention"
+    ],
+    [
+     "archive",
+     0,
+     3
+    ],
+    [
+     "retention"
+    ],
+    [
+     "archive",
+     3,
+     3
+    ],
+    [
+     "retention"
+    ],
+    [
+     "archive",
+     3,
+     4
+    ],
+    [
+     "retention"
+    ],
+    [
+     "archive",
+     3,
+     5
+    ],
+    [
+     "retention"
+    ],
+    [
+     "archive",
+     3,
+     6
+    ],
+    [
+     "retention"
+    ]
+   ],
+   "keys": 133,
+   "outcomes": [
+    [
+     "OK",
+     "OK"
+    ],
+    [
+     "OK",
+     "OK"
+    ],
+    [
+     "OK",
+     "OK"
+    ],
+    [
+     "OK",
+     "OK"
+    ],
+    [
+     "OK",
+     "OK"
+    ],
+    [
+     "OK",
+     "OK"
+    ],
+    [
+     "OK",
+     "OK"
+    ],
+    [
+     "OK",
+     "OK"
+    ],
+    [
+     "OK",
+     "OK"
+    ]
+   ],
+   "pending": [],
+   "state": "2c74015d0447b86d97d9eb2003a7e40cdea9d91edad2bf235829294fb6e567e8",
+   "step": "maintain backlog #0"
+  },
+  {
+   "calls": [
+    [
+     "retention"
+    ]
+   ],
+   "keys": 133,
+   "outcomes": [
+    [
+     "OK",
+     "NOOP"
+    ]
+   ],
+   "pending": [],
+   "state": "2c74015d0447b86d97d9eb2003a7e40cdea9d91edad2bf235829294fb6e567e8",
+   "step": "maintain backlog #1"
+  },
+  {
+   "calls": [
+    [
+     "retention"
+    ]
+   ],
+   "keys": 133,
+   "outcomes": [
+    [
+     "OK",
+     "NOOP"
+    ]
+   ],
+   "pending": [],
+   "state": "2c74015d0447b86d97d9eb2003a7e40cdea9d91edad2bf235829294fb6e567e8",
+   "step": "maintain backlog #2"
+  },
+  {
+   "counters": {
+    "abandoned": 8192,
+    "active_range_counts": 2,
+    "allocation_cursor": 30,
+    "clock_seq": 31,
+    "completed": 188416,
+    "index_cid": {
+     "hex": "015512202de78c31874852bcb50250f0a006e874580cd22662791db4da0b4973277e72eb"
+    },
+    "outstanding": 32768,
+    "quota": 98304,
+    "served": 229376,
+    "term": 32,
+    "v": 1,
+    "young_outstanding": 0,
+    "young_quota": 98304
+   },
+   "keys": 133,
+   "state": "2c74015d0447b86d97d9eb2003a7e40cdea9d91edad2bf235829294fb6e567e8",
+   "step": "counters final"
+  },
+  {
+   "keys": 136,
+   "reply": {
+    "aggregate_seq": 32,
+    "clock_seq": 32,
+    "issued_clock": 245760,
+    "range_id": "9716ef9b1fb23f442128134de219218c",
+    "served": 245760,
+    "shard": 0,
+    "v": 1
+   },
+   "retry_after_ms": 0,
+   "state": "ffd0a78fc3d15408ef17d2199890d911e96e93ddfb1c0f147bf040a8d6c10594",
+   "status": "OK",
+   "step": "handler Issue m0 seq4"
+  },
+  {
+   "keys": 136,
+   "reply": {
+    "aggregate_seq": 32,
+    "clock_seq": 32,
+    "issued_clock": 245760,
+    "range_id": "9716ef9b1fb23f442128134de219218c",
+    "served": 245760,
+    "shard": 0,
+    "v": 1
+   },
+   "retry_after_ms": 0,
+   "state": "ffd0a78fc3d15408ef17d2199890d911e96e93ddfb1c0f147bf040a8d6c10594",
+   "status": "IDEMPOTENT_REPLAY",
+   "step": "handler Issue m0 seq4 replay"
+  },
+  {
+   "keys": 136,
+   "reply": null,
+   "retry_after_ms": 0,
+   "state": "ffd0a78fc3d15408ef17d2199890d911e96e93ddfb1c0f147bf040a8d6c10594",
+   "status": "REFUSED_BINDING",
+   "step": "handler Issue wrong caller"
+  },
+  {
+   "keys": 138,
+   "reply": null,
+   "retry_after_ms": 0,
+   "state": "77bf01833c8be5814fcaae2a1d814c40b109d720cba986ba8bff694eb25b14cb",
+   "status": "OK",
+   "step": "handler Complete m0 p0"
+  },
+  {
+   "keys": 139,
+   "reply": null,
+   "retry_after_ms": 0,
+   "state": "3f98844c115d9d49d97583ea2020667eb8d8459aa5e43157f76ebe25982b36bb",
+   "status": "OK",
+   "step": "handler Complete m0 p1"
+  },
+  {
+   "keys": 139,
+   "reply": null,
+   "retry_after_ms": 0,
+   "state": "3f98844c115d9d49d97583ea2020667eb8d8459aa5e43157f76ebe25982b36bb",
+   "status": "IDEMPOTENT_REPLAY",
+   "step": "handler Complete m0 p0 replay"
+  },
+  {
+   "keys": 139,
+   "reply": null,
+   "retry_after_ms": 0,
+   "state": "3f98844c115d9d49d97583ea2020667eb8d8459aa5e43157f76ebe25982b36bb",
+   "status": "PAYLOAD_FORK",
+   "step": "handler Complete m0 p0 fork"
+  },
+  {
+   "keys": 139,
+   "reply": null,
+   "retry_after_ms": 0,
+   "state": "3f98844c115d9d49d97583ea2020667eb8d8459aa5e43157f76ebe25982b36bb",
+   "status": "REFUSED_STATE",
+   "step": "handler Abandon without fence"
+  },
+  {
+   "keys": 139,
+   "reply": null,
+   "retry_after_ms": 0,
+   "state": "3f98844c115d9d49d97583ea2020667eb8d8459aa5e43157f76ebe25982b36bb",
+   "status": "IDEMPOTENT_REPLAY",
+   "step": "handler Abandon settled member"
+  },
+  {
+   "keys": 142,
+   "reply": {
+    "aggregate_seq": 35,
+    "clock_seq": 35,
+    "issued_clock": 262144,
+    "range_id": "4e1df15053b0a597679b6c444ba96f9a",
+    "served": 262144,
+    "shard": 0,
+    "v": 1
+   },
+   "retry_after_ms": 0,
+   "state": "dcb8c0ad9130403ae176e7efe0897cf3e1575e0abe27b7fea1892f2d864d1d86",
+   "status": "OK",
+   "step": "handler Issue m3 seq7"
+  },
+  {
+   "counters": {
+    "abandoned": 8192,
+    "active_range_counts": 3,
+    "allocation_cursor": 34,
+    "clock_seq": 35,
+    "completed": 204800,
+    "index_cid": {
+     "hex": "015512201923d95c8b96d07ed757e106192f1048ac8639fee665efe2e745d828d43388c5"
+    },
+    "outstanding": 49152,
+    "quota": 98304,
+    "served": 262144,
+    "term": 36,
+    "v": 1,
+    "young_outstanding": 0,
+    "young_quota": 98304
+   },
+   "keys": 142,
+   "state": "dcb8c0ad9130403ae176e7efe0897cf3e1575e0abe27b7fea1892f2d864d1d86",
+   "step": "end"
+  }
+ ]
+}

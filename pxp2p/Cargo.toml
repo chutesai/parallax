@@ -1,0 +1,44 @@
+[package]
+name = "pxp2p"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+libp2p = { version = "0.56", features = [
+    "tokio", "tcp", "quic", "dns", "noise", "yamux", "kad",
+    "identify", "request-response", "gossipsub", "macros",
+    "autonat", "dcutr", "relay", "ping", "cbor",
+] }
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+blake2 = "0.10"
+hex = "0.4"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+axum = "0.7"
+bytes = "1"
+libc = "0.2"
+serde_bytes = "0.11"
+prost = "0.13"
+
+ed25519-dalek = "2"
+sha2 = "0.10"
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+# sha2 0.10 enables ARM SHA-256 instructions through this opt-in feature.
+# The crate detects CPU support and retains its original software fallback.
+# Every full payload still goes through the same SHA-256/CID comparisons.
+sha2 = { version = "0.10", features = ["asm"] }
+
+[dev-dependencies]
+sha2 = "0.10"
+
+[[test]]
+name = "r0_discovery_responder"
+path = "../tests/dyn/r0/discovery_responder.rs"

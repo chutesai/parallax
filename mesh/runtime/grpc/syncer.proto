@@ -1,0 +1,315 @@
+syntax = "proto3";
+package mesh.syncer;
+
+service SyncerService {
+  rpc StartupBarrier(StartupRequest) returns (StartupResponse);
+  rpc RegisterPublication(RegisterPublicationRequest) returns (RegisterPublicationResponse);
+  rpc PollManifestLog(PollManifestLogRequest) returns (PollManifestLogResponse);
+  rpc PrepareSemanticTransaction(PrepareSemanticTransactionRequest) returns (PrepareSemanticTransactionResponse);
+  rpc QuerySemanticTransaction(QuerySemanticTransactionRequest) returns (QuerySemanticTransactionResponse);
+  rpc AbortSemanticTransaction(AbortSemanticTransactionRequest) returns (AbortSemanticTransactionResponse);
+  rpc CommitSemanticTransaction(CommitSemanticTransactionRequest) returns (CommitSemanticTransactionResponse);
+  rpc RdaDiloco(RdaDilocoRequest) returns (RdaDilocoResponse);
+  rpc RouterSync(RouterSyncRequest) returns (RouterSyncResponse);
+  rpc KlDiagnostic(KlDiagnosticRequest) returns (KlDiagnosticResponse);
+  rpc StepBarrier(StepBarrierRequest) returns (StepBarrierResponse);
+  rpc CheckpointBarrier(CheckpointBarrierRequest) returns (CheckpointBarrierResponse);
+  rpc SubscribeHalt(HaltSubscription) returns (stream HaltNotification);
+  rpc LatentSync(LatentSyncRequest) returns (LatentSyncResponse);
+  rpc CommitBarrier(CommitBarrierRequest) returns (CommitBarrierResponse);
+  rpc SurrogateExchange(SurrogateExchangeRequest) returns (SurrogateExchangeResponse);
+}
+
+enum SemanticTransactionState {
+  SEMANTIC_TRANSACTION_STATE_UNSPECIFIED = 0;
+  SEMANTIC_TRANSACTION_STATE_PREPARED = 1;
+  SEMANTIC_TRANSACTION_STATE_COMMITTED = 2;
+  SEMANTIC_TRANSACTION_STATE_REJECTED = 3;
+  SEMANTIC_TRANSACTION_STATE_FENCED = 4;
+  SEMANTIC_TRANSACTION_STATE_ABORTED = 5;
+}
+
+message ManifestRecord {
+  uint64 epoch = 1;
+  uint32 owner_composer_id = 2;
+  string publication_id = 3;
+  string content_digest = 4;
+  string metadata_digest = 5;
+  string payload_uri = 6;
+  bytes metadata_json = 7;
+  string previous_digest = 8;
+  string manifest_digest = 9;
+  uint64 registered_at_unix_ms = 10;
+  string publication_wave_id = 11;
+  uint64 publication_wave_epoch = 12;
+  uint64 recovery_generation = 13;
+}
+
+message RegisterPublicationRequest {
+  uint32 composer_id = 1;
+  string publication_id = 2;
+  string content_digest = 3;
+  string metadata_digest = 4;
+  string payload_uri = 5;
+  bytes metadata_json = 6;
+}
+message RegisterPublicationResponse {
+  bool accepted = 1;
+  bool idempotent = 2;
+  ManifestRecord record = 3;
+  uint64 head_epoch = 4;
+  string head_digest = 5;
+  string error = 6;
+}
+
+message PollManifestLogRequest {
+  uint32 composer_id = 1;
+  uint64 after_epoch = 2;
+  uint32 limit = 3;
+  uint64 recovery_generation = 4;
+}
+message PollManifestLogResponse {
+  repeated ManifestRecord records = 1;
+  uint64 head_epoch = 2;
+  string head_digest = 3;
+  string error = 4;
+}
+
+message PrepareSemanticTransactionRequest {
+  uint32 composer_id = 1;
+  string tx_id = 2;
+  uint64 manifest_epoch = 3;
+  string manifest_digest = 4;
+  uint64 router_version = 5;
+  uint64 latent_version = 6;
+  uint64 ownership_epoch = 7;
+  bytes estimator_manifest_metadata = 8;
+  string estimator_manifest_digest = 9;
+  uint64 token_count = 10;
+  string router_contribution_digest = 11;
+  string expert_event_digest = 12;
+  string credit_manifest_digest = 13;
+  uint64 recovery_generation = 14;
+}
+message PrepareSemanticTransactionResponse {
+  bool accepted = 1;
+  bool idempotent = 2;
+  bool fenced = 3;
+  SemanticTransactionState state = 4;
+  string receipt = 5;
+  uint64 manifest_age = 6;
+  double age_weight = 7;
+  string result_digest = 8;  // server-derived semantic commit digest
+  string error = 9;
+  bool router_accepted = 10;
+  string router_result_digest = 11;
+  uint64 router_step = 12;
+  string request_digest = 13;
+  string credit_manifest_digest = 14;
+  string estimator_policy_digest = 15;
+  string surrogate_version_vector_digest = 16;
+  uint64 manifest_wave_epoch = 17;
+  uint64 head_wave_epoch = 18;
+}
+
+message SemanticTransactionStatus {
+  SemanticTransactionState state = 1;
+  uint32 composer_id = 2;
+  string tx_id = 3;
+  string receipt = 4;
+  PrepareSemanticTransactionRequest request = 5;
+  string request_digest = 6;
+  uint64 manifest_age = 7;
+  double age_weight = 8;
+  bool router_accepted = 9;
+  string router_result_digest = 10;
+  uint64 router_step = 11;
+  string commit_digest = 12;
+  uint64 prepared_at_unix_ms = 13;
+  uint64 router_accepted_at_unix_ms = 14;
+  uint64 committed_at_unix_ms = 15;
+  uint64 aborted_at_unix_ms = 16;
+  uint64 manifest_wave_epoch = 17;
+  uint64 prepared_head_wave_epoch = 18;
+  string estimator_policy_digest = 19;
+  string credit_manifest_digest = 20;
+  string surrogate_version_vector_digest = 21;
+}
+
+message QuerySemanticTransactionRequest {
+  uint32 composer_id = 1;
+  string tx_id = 2;
+  string receipt = 3;
+}
+message QuerySemanticTransactionResponse {
+  bool found = 1;
+  bool fenced = 2;
+  SemanticTransactionStatus transaction = 3;
+  string error = 4;
+}
+
+message AbortSemanticTransactionRequest {
+  uint32 composer_id = 1;
+  string tx_id = 2;
+  string receipt = 3;
+}
+message AbortSemanticTransactionResponse {
+  bool accepted = 1;
+  bool idempotent = 2;
+  bool fenced = 3;
+  SemanticTransactionStatus transaction = 4;
+  string error = 5;
+}
+
+message CommitSemanticTransactionRequest {
+  uint32 composer_id = 1;
+  string tx_id = 2;
+  string receipt = 3;
+  string result_digest = 4;  // must equal the server-derived semantic commit digest
+}
+message CommitSemanticTransactionResponse {
+  bool accepted = 1;
+  bool idempotent = 2;
+  bool fenced = 3;
+  SemanticTransactionState state = 4;
+  string receipt = 5;
+  string result_digest = 6;  // server-derived semantic commit digest
+  string error = 7;
+}
+
+message StartupRequest {
+  uint32 composer_id = 1;
+  uint32 phase = 2;        // 1=READY, 2=param confirmation
+  uint64 n_params = 3;
+  uint64 n_elements = 4;
+}
+message StartupResponse {
+  bool go = 1;
+  string error = 2;
+  bool halted = 3;
+  string halt_reason = 4;
+  string session_id = 5;  // Syncer session token (changes on restart)
+}
+
+message RdaDilocoRequest {
+  uint32 composer_id = 1;
+  uint32 channel_id = 2;
+  uint32 fragment_id = 3;
+  uint32 round_id = 4;        // monotonic per-channel round counter
+  float warmup_fraction = 5;
+  bytes pseudo_gradients = 6;  // int8 _params_to_int8_bytes format
+  string tx_id = 7;            // empty preserves legacy collective semantics
+  uint64 manifest_epoch = 8;
+  string manifest_digest = 9;
+  uint64 token_count = 10;
+  double age_weight = 11;
+}
+message RdaDilocoResponse {
+  bytes merged_reference = 1;  // bf16 _params_to_bytes format
+  bool is_fallback = 2;
+  bool halted = 3;
+  string halt_reason = 4;
+}
+
+message RouterSyncRequest {
+  uint32 composer_id = 1;
+  uint64 step = 2;
+  bytes router_params = 3;
+  string tx_id = 4;            // empty preserves legacy collective semantics
+  uint64 manifest_epoch = 5;
+  string manifest_digest = 6;
+  uint64 token_count = 7;
+  double age_weight = 8;
+  uint64 router_version = 9;
+  uint64 latent_version = 10;
+  uint64 ownership_epoch = 11;
+  string estimator_policy_digest = 12;
+  string credit_manifest_digest = 13;
+  string surrogate_version_vector_digest = 14;
+}
+message RouterSyncResponse {
+  bytes averaged_params = 1;
+  bool halted = 2;
+  string halt_reason = 3;
+  bool semantic_accepted = 4;
+  string semantic_result_digest = 5;
+  string semantic_error = 6;
+  string semantic_commit_digest = 7;
+}
+
+message KlDiagnosticRequest {
+  uint32 composer_id = 1;
+  uint64 step = 2;
+  bytes distributions_json = 3;
+}
+message KlDiagnosticResponse {
+  bytes metrics_json = 1;
+  bool halted = 2;
+  string halt_reason = 3;
+}
+
+message StepBarrierRequest {
+  uint32 composer_id = 1;
+  uint64 step = 2;
+}
+message StepBarrierResponse {
+  bool go = 1;
+  bool halted = 2;
+  string halt_reason = 3;
+}
+
+message CheckpointBarrierRequest {
+  uint32 composer_id = 1;
+  uint64 step = 2;
+}
+message CheckpointBarrierResponse {
+  bool success = 1;
+  bool halted = 2;
+  string halt_reason = 3;
+}
+
+message LatentSyncRequest {
+  uint32 composer_id = 1;
+  uint32 round_id = 2;
+  bool is_init = 3;            // first call: send full params for averaging
+  bytes delta_bytes = 4;       // int8-encoded deltas (or full params if is_init)
+}
+message LatentSyncResponse {
+  bytes result_bytes = 1;      // averaged result (init) or reference + avg_delta
+  bytes aggregate_delta = 2;   // aggregate delta for commit tracking
+  bool is_init = 3;
+  bool halted = 4;
+  string halt_reason = 5;
+}
+
+message CommitBarrierRequest {
+  uint32 composer_id = 1;
+  string channel = 2;
+  uint32 round_id = 3;
+  uint64 commit_step = 4;
+}
+message CommitBarrierResponse {
+  bool go = 1;                 // true = all peers agree, commit; false = carry
+  bool halted = 2;
+  string halt_reason = 3;
+}
+
+message SurrogateExchangeRequest {
+  uint32 composer_id = 1;
+  uint32 shard_id = 2;
+  uint32 round_id = 3;
+  bytes shard_data = 4;        // this composer's surrogate shard bytes
+}
+message SurrogateExchangeResponse {
+  repeated bytes peer_shards = 1;  // N-1 peer shard bytes
+  repeated uint32 peer_ids = 2;    // corresponding composer IDs
+  bool halted = 3;
+  string halt_reason = 4;
+}
+
+message HaltSubscription {
+  uint32 composer_id = 1;
+}
+message HaltNotification {
+  string reason = 1;
+}

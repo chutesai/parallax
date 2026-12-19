@@ -1,0 +1,105 @@
+{
+  "shape": "fine3_p12_e64_k6_f14080",
+  "production_eligible": true,
+  "execution_profile": "production",
+  "allowed_capacity_classes": [
+    "m5max-128",
+    "spark-gb10-128"
+  ],
+  "rank_count": 1,
+  "optimized_recipe": true,
+  "ordered_reductions": false,
+  "native_owner_layout": "native-owner-grid-v2",
+  "max_nodes": 1000,
+  "trunk_authority": "legacy_home",
+  "legacy_trunk_home": {
+    "successor_profile": "eight-bee-successor-v4",
+    "n_homes": 3,
+    "n_fragments": 24,
+    "router_family": true,
+    "gdn2_scalar_sync": "trunk_avg",
+    "expert_lane": true,
+    "auth_mode": "fleet_ed25519",
+    "install_mode": "safe_point_journaled",
+    "checkpoint_every_steps": 0,
+    "checkpoint_every_tokens": 14400000,
+    "checkpoint_every_seconds": 7200,
+    "checkpoint_min_free_gib": 60,
+    "small_fleet_cohort": true,
+    "run_epoch": 0,
+    "max_tokens_per_step": 16384
+  },
+  "geometry": {
+    "layers": 12,
+    "experts": 64,
+    "B": 128,
+    "slots": 768
+  },
+  "state_paging": {
+    "v": 4,
+    "format": "native-block-state-v1",
+    "max_state_bytes": 8589934592,
+    "page_bytes": 524288
+  },
+  "native_faa_paging": {
+    "v": 1,
+    "mode": "canonical-faa-pages-v1",
+    "page_bytes": 524288,
+    "max_state_bytes": 269484032
+  },
+  "native_departure": {
+    "v": 2,
+    "mode": "original-native-drain-source-clock-v2"
+  },
+  "m_min": 1,
+  "reserve": 1,
+  "corpus": {
+    "seq_len": 4096,
+    "tile_tokens": 65536,
+    "part_tokens": 65536,
+    "shard_tokens_per_node": 4194304
+  },
+  "canon": {
+    "stage": "S1",
+    "stage_tokens": 2537000000000,
+    "blocks_per_grant": 4,
+    "eval_every_steps": 1000,
+    "eval_windows_per_node": 8,
+    "corrupt_quarantine_threshold": 2
+  },
+  "timing": {
+    "T_hb": 10000,
+    "T_hb_max": 30000,
+    "T_rank": 7200000,
+    "T_coll": 7200000,
+    "session_ttl": 7500000,
+    "T_reconnect": 30000,
+    "T_ready": 7500000,
+    "T_open_max": 7800000,
+    "T_observe": 120000
+  },
+  "limits": {
+    "rpc_query_deadline_ms": 540000,
+    "rpc_submit_deadline_ms": 540000
+  },
+  "credential_validity": {
+    "v": 1,
+    "cert_ttl_ms": 15552000000,
+    "role_ttl_ms": 2592000000,
+    "qualification_ttl_ms": 2592000000,
+    "join_token_ttl_ms": 2592000000,
+    "nas_exporter_ttl_ms": 2592000000
+  },
+  "join_cert_max_lifetime_ms": 2592000000,
+  "production_lr_schedule": {
+    "_comment": "OWNER DECISION: production token ladder below carries the prior run's 900B-token schedule assuming ~20M fleet tokens/step (32x 8-GPU boxes, ~20B+ tokens/day). At a 2-Spark fleet rate (~0.35B tokens/day), 19.66B warmup_tokens would take ~57 days and 400B ladder boundary ~3 years; set warmup_tokens and ladder_boundaries for the target fleet token rate before production launch.",
+    "v": 1,
+    "warmup_tokens": 19660800000,
+    "ladder_boundaries": [400000000000, 700000000000],
+    "rung_lrs": ["0.0006", "0.0003", "0.00015"],
+    "group_peak_lrs": {
+      "base": "0.0006"
+    },
+    "join_ramp_steps": 0
+  }
+}

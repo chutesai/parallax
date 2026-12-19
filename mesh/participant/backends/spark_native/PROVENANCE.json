@@ -1,0 +1,1237 @@
+{
+  "adapted_main_files": [
+    {
+      "destination": "README.md",
+      "packaged_sha256": "ca2eea3dafa183229fcf20fe6b728cda9c47b6c43ea6d5597f30881a0d367791",
+      "source": "mesh/backends/spark_gb10/README.md",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "4b1aeff5c083ff6e1b2d0312a5f135e6626f6fc0175e02e2c24663521d88d61e"
+    },
+    {
+      "destination": "__init__.py",
+      "packaged_sha256": "acee933248166a8ee32017b57883bb2f6b9e5accf736448d5cf034a73dab86f0",
+      "source": "mesh/backends/spark_gb10/__init__.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "acee933248166a8ee32017b57883bb2f6b9e5accf736448d5cf034a73dab86f0"
+    },
+    {
+      "backendend_adaptation": "explicit toolchain diagnostics / accumulation / restore discard; original source hash retained",
+      "destination": "backend.py",
+      "packaged_sha256": "08ecd3300eb00c8fbc3b84d77745769ca5ad4cd123991a51f56a81dea032b7c0",
+      "previous_packaged_sha256": "e5dad420bc71608dcd9209181c18a77e9cb540b9801ea9014a27ecfccf185066",
+      "source": "mesh/backends/spark_gb10/backend.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "c42fe313b686c664a21528be29350d5d3f9d002994a2a542df9e2c0e612eaf30"
+    },
+    {
+      "backendend_adaptation": "explicit toolchain diagnostics / accumulation / restore discard; original source hash retained",
+      "destination": "checkpoint.py",
+      "packaged_sha256": "58b8a4aedd5576f6aeb0fb72196d449a0287189d15adff0213d599cfbb656c15",
+      "previous_packaged_sha256": "ca84cc86e6e22602a0702a1316dc4cac600b7244adfa26943ce05a80a0378a1f",
+      "source": "mesh/backends/spark_gb10/checkpoint.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "ca84cc86e6e22602a0702a1316dc4cac600b7244adfa26943ce05a80a0378a1f"
+    },
+    {
+      "destination": "documents.py",
+      "packaged_sha256": "dc19070d421020750f61bc52dd53fc5d0a8c152dd5be04d3953e3582b500032f",
+      "source": "mesh/backends/spark_gb10/documents.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "dc19070d421020750f61bc52dd53fc5d0a8c152dd5be04d3953e3582b500032f"
+    },
+    {
+      "destination": "fine3.json",
+      "packaged_sha256": "a39695c691875c2a12fa9c13843be7713a402aae270054b221269f4e50fcf4e0",
+      "source": "mesh/backends/spark_gb10/fine3.json",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "a39695c691875c2a12fa9c13843be7713a402aae270054b221269f4e50fcf4e0"
+    },
+    {
+      "destination": "graph/__init__.py",
+      "packaged_sha256": "1058c13ac691bd6650580b770e02d65e765004e31c1007550103fc3f7dbecd12",
+      "source": "mesh/backends/spark_gb10/graph/__init__.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "1058c13ac691bd6650580b770e02d65e765004e31c1007550103fc3f7dbecd12"
+    },
+    {
+      "destination": "graph/_mamba3_stub.py",
+      "packaged_sha256": "b4bb5566edd1df1e0893f9fd56cac17aaf7e339119b5aba50e0466874893c486",
+      "source": "mesh/backends/spark_gb10/graph/_mamba3_stub.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "81dc532f95822357531d04464fe1615dec5648c22c5da815ecfaca3ca556c4c4"
+    },
+    {
+      "destination": "graph/_mamba_stub.py",
+      "packaged_sha256": "704afb1b5f0b83e125e765719cf5ce5346c8f28ed0d3d98207b818a509458ee2",
+      "source": "mesh/backends/spark_gb10/graph/_mamba_stub.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "6732b2ba4faeeb216ed6470530f0ed60e8ef0adb4f2f23bc4a64b678e850931d"
+    },
+    {
+      "destination": "graph/atlas_memory.py",
+      "packaged_sha256": "b50f93a6d70445d64daa457e297a156b691c3bcbcff64839231ba5d8084f6d5f",
+      "source": "mesh/backends/spark_gb10/graph/atlas_memory.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "b9e395b8635bd967411ca8edf8b15ff1a9d4918498be86c4ef5643245284541f"
+    },
+    {
+      "destination": "graph/attention.py",
+      "packaged_sha256": "fe13fcf50b187eda4d2f0331ae642cd30cb606f31653f2de4315ae51185d10a6",
+      "source": "mesh/backends/spark_gb10/graph/attention.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "9496df32894dfaed03b4c09cd05d0384c6ddb06bd2753c78603f05a407ac53e4"
+    },
+    {
+      "destination": "graph/block_attn_res.py",
+      "packaged_sha256": "38f2e9c3e1a9579d03930958b055762a415168059f40fba6ce10b9c23052d572",
+      "source": "mesh/backends/spark_gb10/graph/block_attn_res.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "13792b142857e35d30d379efd95f9161cc335c208c5fe90bc2a0ca0736dd00d9"
+    },
+    {
+      "destination": "graph/config.py",
+      "packaged_sha256": "6e0981c5bcbc92de7aa5b093a6eb225afd4356a1c580244db676d15acd3012fb",
+      "source": "mesh/backends/spark_gb10/graph/config.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "7d90704adda28d3dc2cc2d7774d930892732b629efe9a531b246afa084fe0bb6"
+    },
+    {
+      "destination": "graph/cpu_adamw_replay.py",
+      "packaged_sha256": "40b62bfa0aab548846fe0622916fb88ad1f8ee25a681129db312d60e3d841cdf",
+      "source": "mesh/backends/spark_gb10/graph/cpu_adamw_replay.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "40b62bfa0aab548846fe0622916fb88ad1f8ee25a681129db312d60e3d841cdf"
+    },
+    {
+      "destination": "graph/cutlass_grouped_expert.py",
+      "packaged_sha256": "d80fcdbf522f8465f2c79273bf1cb54fbd4091e363228f58422bbcc946fa56ef",
+      "source": "mesh/backends/spark_gb10/graph/cutlass_grouped_expert.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "a5741afe1e033e068de4c239612fce6783cd2791eef62be3c75add06133f7b3b"
+    },
+    {
+      "destination": "graph/cutlass_grouped_expert_lora.py",
+      "packaged_sha256": "650c708233e904587a1a93e319e7fa8ea4f60e5d588691be05e7fac959424ce6",
+      "source": "mesh/backends/spark_gb10/graph/cutlass_grouped_expert_lora.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "81f626a4e67f41706b3d988d900be2f7693e19b737df7ae50566107c7009b405"
+    },
+    {
+      "destination": "graph/deepseek_v4_streamed.py",
+      "packaged_sha256": "f61c1f893ec9b2a56c588a05264bfc9d8564a07eec4b5434a7c1d7ccd55ae97a",
+      "source": "mesh/backends/spark_gb10/graph/deepseek_v4_streamed.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "f61c1f893ec9b2a56c588a05264bfc9d8564a07eec4b5434a7c1d7ccd55ae97a"
+    },
+    {
+      "destination": "graph/deepseek_v4_tilelang.py",
+      "packaged_sha256": "125de32efcfaae589783f2175fd70fbe42c8b1b880bb2b6ff5b1e63139242ac2",
+      "source": "mesh/backends/spark_gb10/graph/deepseek_v4_tilelang.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "125de32efcfaae589783f2175fd70fbe42c8b1b880bb2b6ff5b1e63139242ac2"
+    },
+    {
+      "destination": "graph/dense_ffn.py",
+      "packaged_sha256": "273173e47ecde1e19c48fc96cb49f46cc84633422122342b412764ce69ac4fcc",
+      "source": "mesh/backends/spark_gb10/graph/dense_ffn.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "39a6b9e5ecd05bc912288a4c8bb9706eb6f23a796cd76a77fc304b5363258250"
+    },
+    {
+      "destination": "graph/doc_context.py",
+      "packaged_sha256": "36cade9c41abc7180f7dbc0e148f7f96a32791c58534ddb997d3bbdd2f76531a",
+      "source": "mesh/backends/spark_gb10/graph/doc_context.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "26ce28a24fbf0020a3646283605e230a7644c438d5f42b907ed5e39785a95856"
+    },
+    {
+      "destination": "graph/eda.py",
+      "packaged_sha256": "661ac227f662cd32b6b0725ad652d91e114c785c09c214cf0f968b13dabd5a10",
+      "source": "mesh/backends/spark_gb10/graph/eda.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "0dec01ba74f22dce011f127292a2a9355b2a6e1ccf6b9765157168a16fe30b78"
+    },
+    {
+      "destination": "graph/eda_docmask.py",
+      "packaged_sha256": "a2fbb0c239a34852ed5154af41a94848f0d705e17afe8b52850adc8bdf780615",
+      "source": "mesh/backends/spark_gb10/graph/eda_docmask.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "0227df14518227b8c41f36dcce149858dd85c2030d26804968f4828d7ab89098"
+    },
+    {
+      "destination": "graph/eda_kernels.py",
+      "packaged_sha256": "2c7949b44dab2a76055d9319639986cd215f46e550a085502f7d196bcc8edf22",
+      "source": "mesh/backends/spark_gb10/graph/eda_kernels.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "360a61317640037d023c9442a4fcd2c1721abba88b300d30589b9d5e45964364"
+    },
+    {
+      "destination": "graph/eda_native244.py",
+      "packaged_sha256": "f1f6c762cabb68f9db7b583d54cdc822bccb17e8ff4a556f7ce055b4255869c3",
+      "source": "mesh/backends/spark_gb10/graph/eda_native244.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "74a868b7d669f5b5207397f58894a4775d8ed34f71457a3acef2850aa2c1a91e"
+    },
+    {
+      "destination": "graph/expert.py",
+      "packaged_sha256": "07e541a5ded1ccb76ef4f9638144aab5954ba7f5814a68231901bf624d49f845",
+      "source": "mesh/backends/spark_gb10/graph/expert.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "07e541a5ded1ccb76ef4f9638144aab5954ba7f5814a68231901bf624d49f845"
+    },
+    {
+      "destination": "graph/expert_fragmentation.py",
+      "packaged_sha256": "1aeab4ecd3032689b43e7f1d3e116de8a1e1d3259906a2cc5aa66f245fa2246a",
+      "source": "mesh/backends/spark_gb10/graph/expert_fragmentation.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "1aeab4ecd3032689b43e7f1d3e116de8a1e1d3259906a2cc5aa66f245fa2246a"
+    },
+    {
+      "destination": "graph/fused_coordquant.py",
+      "packaged_sha256": "d516cf067d65c0b89d5a62ff5d8e5ef34295458bd98e1d7dcb0c846003b504a1",
+      "source": "mesh/backends/spark_gb10/graph/fused_coordquant.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "2059494a38ed799ce0806308e14271eb4e2f81c4ffff00b08ada6708fe52aa32"
+    },
+    {
+      "destination": "graph/gdn2.py",
+      "packaged_sha256": "50dc9d7ef4ccb1fbfd8fbf1da6f7195e43021dd0d16777c3d6c31b6655945e7b",
+      "source": "mesh/backends/spark_gb10/graph/gdn2.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "37042cf870d58f6a7b55dd5bc58604c190fc4d8658837dbf8183b5d049d80f2f"
+    },
+    {
+      "destination": "graph/hybrid.py",
+      "packaged_sha256": "8b4e06981ed92d14052e74d2730d5c7542c0187f9151f0a26ba2efa6757d2970",
+      "source": "mesh/backends/spark_gb10/graph/hybrid.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "7eba821b1ae7804aa90e03c8c2ffcf8933979780bcbdcdce40d2c340e7f90bcb"
+    },
+    {
+      "destination": "graph/int8_expert.py",
+      "packaged_sha256": "2cefe53fc81ccac0a6670cf2cc12c3ac39e343f503c9d5742836db4eac4578f6",
+      "source": "mesh/backends/spark_gb10/graph/int8_expert.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "2cefe53fc81ccac0a6670cf2cc12c3ac39e343f503c9d5742836db4eac4578f6"
+    },
+    {
+      "destination": "graph/m2rnn.py",
+      "packaged_sha256": "0a7de09024358b7948cc3fffffd1a5ab79f60a863d4fd42c0946aa6c163cba57",
+      "source": "mesh/backends/spark_gb10/graph/m2rnn.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "9daea86c2d5e298260a564a60bb80987d8ef4c4ec824a05cb0a2dc20b325d978"
+    },
+    {
+      "destination": "graph/mamba2.py",
+      "packaged_sha256": "ddb084aed584e2843a8036a6039d0da9cf8fe19d5cff322e3b009253aa1b02eb",
+      "source": "mesh/backends/spark_gb10/graph/mamba2.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "cdcde2a476d4c2906af0d83a2038a0edc519041bf90b93926f0a166f26d95a29"
+    },
+    {
+      "destination": "graph/mamba3.py",
+      "packaged_sha256": "2636496289fa88b7bc5dad7cf68746047a24ef12e02d6671345cc19e8138ae87",
+      "source": "mesh/backends/spark_gb10/graph/mamba3.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "beab4ccd1c291f5d31e7546d89ccbadf35710106ba5bc56b1b7c6b417dbe0b6f"
+    },
+    {
+      "destination": "graph/mhc.py",
+      "packaged_sha256": "1eccf08f7cfdcfae1a7c0b36a9906d713d3cfe2c76b2f16d349fac12891777ee",
+      "source": "mesh/backends/spark_gb10/graph/mhc.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "81fcd68f5b9ea9651cd7b5252567225a6f48fac805fe80f0906df4e60352ee47"
+    },
+    {
+      "destination": "graph/mingru.py",
+      "packaged_sha256": "7dff7e756977fd57c41a8e5c208ff211493c8d7423fe5ac303ff9f618fb75740",
+      "source": "mesh/backends/spark_gb10/graph/mingru.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "a60e36a94c2a44ef4749b1ec1d566a72b1f71bd763c712b7da3c253b924900fd"
+    },
+    {
+      "destination": "graph/moe.py",
+      "packaged_sha256": "d343d3b4a50cf9a69656f35060846646e88cf63dc12e50ad02c64e1e801faddb",
+      "source": "mesh/backends/spark_gb10/graph/moe.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "58b0d386b6e17bac49be75b4f1fbdbc83c6ea3cd71bca7890069c81d8286d4be"
+    },
+    {
+      "destination": "graph/moe_deepgemm.py",
+      "packaged_sha256": "4f436d8a404580f77fd6a9f1508b9da67baa2f83c75799be28a460536de2537f",
+      "source": "mesh/backends/spark_gb10/graph/moe_deepgemm.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "d117462c0b3203b10ba78ccd16b6fe162cba1dd23a0818a2b5aac662904e96c8"
+    },
+    {
+      "destination": "graph/moe_grouped.py",
+      "packaged_sha256": "ad4635c5fd54ea61c99121d3f2c4a86e9fbab044412f59f3683b695826e2d6f4",
+      "source": "mesh/backends/spark_gb10/graph/moe_grouped.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "5d51c7874ef398f34c11d9ef97dad8b2762a88d9ba90d15796913692dd7be436"
+    },
+    {
+      "destination": "graph/mtp.py",
+      "packaged_sha256": "d0e41f1a5fc36184062dd9525a88e0364ff50ea85d91dfa04af098a1cccaa963",
+      "source": "mesh/backends/spark_gb10/graph/mtp.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "d0bb7b2a3770467e8cee481dff93430825568e96ddc438f3cb1ba131c6149cae"
+    },
+    {
+      "destination": "graph/norm_gain.py",
+      "packaged_sha256": "b59f045edc9f71e72a395f558c5b0d853cdda5a56126105127b0205092279346",
+      "source": "mesh/backends/spark_gb10/graph/norm_gain.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "219e2068082b0426f679ce673d9141a23773ff805729bd8920fc4d344d7d804d"
+    },
+    {
+      "destination": "graph/packed_ternary.py",
+      "packaged_sha256": "6f293f1b41cf5d90c88c419c3e3a689d4fc6ab512ee9e8275a75850adaf107ee",
+      "source": "mesh/backends/spark_gb10/graph/packed_ternary.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "a14701f7103be41f1104dd6878a55f5ad9b16ccb12b25737969f90ab239f7136"
+    },
+    {
+      "destination": "graph/parallax_evolution.py",
+      "packaged_sha256": "ee4b35da4f190cfe867df240a49d7a80986df344c1a64e40be161f0fefdaabdb",
+      "source": "mesh/backends/spark_gb10/graph/parallax_evolution.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "ee4b35da4f190cfe867df240a49d7a80986df344c1a64e40be161f0fefdaabdb"
+    },
+    {
+      "destination": "graph/recompute_guard.py",
+      "packaged_sha256": "581e3553f78f165d410c748f81fb8903916bbde24df16900cdd7977cd254d738",
+      "source": "mesh/backends/spark_gb10/graph/recompute_guard.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "581e3553f78f165d410c748f81fb8903916bbde24df16900cdd7977cd254d738"
+    },
+    {
+      "destination": "graph/router.py",
+      "packaged_sha256": "84feb205649fdaaae422ed79d2b08a7668b1534777e8ddb364990f6874ababd3",
+      "source": "mesh/backends/spark_gb10/graph/router.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "84feb205649fdaaae422ed79d2b08a7668b1534777e8ddb364990f6874ababd3"
+    },
+    {
+      "changes": [
+        "Scanner commit 2c16a978a9053b972fa4ab10b38c00c41085bf82 rewrites only the cuSPARSELt version docstring to avoid a false IPv4 literal; executable AST unchanged. Original source and previous packaged hashes retained."
+      ],
+      "destination": "graph/sparse_fp4_expert.py",
+      "packaged_sha256": "602d9abd31aba6d1baeb63216261843cc4a84f27e25828dc6f1219d21ac08035",
+      "previous_packaged_sha256": "49d9bc3692f466ae5f347e99571fd81283299d46ff0fc235f4a41828f1bde961",
+      "source": "mesh/backends/spark_gb10/graph/sparse_fp4_expert.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "49d9bc3692f466ae5f347e99571fd81283299d46ff0fc235f4a41828f1bde961"
+    },
+    {
+      "destination": "graph/ternary_expert.py",
+      "packaged_sha256": "4815b62c0abef106d72bcc4b5584de6588da0977a2b593e8e3331b431b208b54",
+      "source": "mesh/backends/spark_gb10/graph/ternary_expert.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "7b0034d9f7bdd62fc684a73c46e3d40bb05fd784ba0749ff97cb41e1012ce057"
+    },
+    {
+      "destination": "graph/trainable_packed_ternary.py",
+      "packaged_sha256": "9e00f4300cb89ac61cfe9e7867b3960bfba3242ea96def22a3e618fe3514cfaa",
+      "source": "mesh/backends/spark_gb10/graph/trainable_packed_ternary.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "c0be7a4da9ae778ecbb0cad4541b6520c75f7441005036a410d96225538c5bec"
+    },
+    {
+      "destination": "graph/triton_block_attn_res.py",
+      "packaged_sha256": "6a42449949aa4b0f0f85d764a79cdf086712a2b7e971ce05c8d8e05c989beea8",
+      "source": "mesh/backends/spark_gb10/graph/triton_block_attn_res.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "6a42449949aa4b0f0f85d764a79cdf086712a2b7e971ce05c8d8e05c989beea8"
+    },
+    {
+      "destination": "graph/triton_fp8.py",
+      "packaged_sha256": "4439c1eea30e691d179bf84de25eaa217adebf980618b8d773174681ce5f8a4e",
+      "source": "mesh/backends/spark_gb10/graph/triton_fp8.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "4439c1eea30e691d179bf84de25eaa217adebf980618b8d773174681ce5f8a4e"
+    },
+    {
+      "destination": "graph/triton_moe_dw.py",
+      "packaged_sha256": "fa0f1209f509484f69a364a1268b5308455279f1a5b86023f8179eae964082dd",
+      "source": "mesh/backends/spark_gb10/graph/triton_moe_dw.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "fa0f1209f509484f69a364a1268b5308455279f1a5b86023f8179eae964082dd"
+    },
+    {
+      "destination": "graph/triton_moe_routing.py",
+      "packaged_sha256": "c1f38c5f3c650c86ad55fd70ea968e495dabc8e02fba1cd76a22e425744b8c9f",
+      "source": "mesh/backends/spark_gb10/graph/triton_moe_routing.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "c1f38c5f3c650c86ad55fd70ea968e495dabc8e02fba1cd76a22e425744b8c9f"
+    },
+    {
+      "destination": "graph/triton_surrogate.py",
+      "packaged_sha256": "83fbe5ad7ac4adff5627b7d0dee9f94593ee2ec5f1b4ae8da5ab479065ea26f0",
+      "source": "mesh/backends/spark_gb10/graph/triton_surrogate.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "83fbe5ad7ac4adff5627b7d0dee9f94593ee2ec5f1b4ae8da5ab479065ea26f0"
+    },
+    {
+      "destination": "graph/triton_ternary.py",
+      "packaged_sha256": "bc1886b804256059a43a6fbccbff5c477e267c3bcf67a3c025863d8c2682911e",
+      "source": "mesh/backends/spark_gb10/graph/triton_ternary.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "36d519c9a59b85246a45681c836c9db87d770bebc49408492390600c218df276"
+    },
+    {
+      "destination": "graph/triton_ternary_native.py",
+      "packaged_sha256": "24c1043abdb540fd5cdca2a449fdd5939cc298c26c96c9d2a07c431c8b282a6d",
+      "source": "mesh/backends/spark_gb10/graph/triton_ternary_native.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "d7ff08b1acb5228cf482c111d737ed9c339a670cceb04fb21e51fc9b2f8f8455"
+    },
+    {
+      "destination": "learner/__init__.py",
+      "packaged_sha256": "d1bda08ae01cbd88e3ad49767df42c143c1c6feaab5ceb94673d5a21a64a5b9f",
+      "source": "mesh/backends/spark_gb10/learner/__init__.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "d1bda08ae01cbd88e3ad49767df42c143c1c6feaab5ceb94673d5a21a64a5b9f"
+    },
+    {
+      "destination": "learner/fine3_runtime.py",
+      "packaged_sha256": "f2ceee910582572e717b6503a66e15213e3d1c57ad8b9beb9a51eff29b8be5e8",
+      "source": "mesh/backends/spark_gb10/learner/fine3_runtime.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "8b774e366fda4a5c994b1c57a70c1f69b0fa197ce6fe3bd69a21552a5a1b990a"
+    },
+    {
+      "destination": "learner/packed.py",
+      "packaged_sha256": "309c1cd0efc48949aa36753dd2e099f70b3f98889b23fc7b8e03ba0b398bcb65",
+      "source": "mesh/backends/spark_gb10/learner/packed.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "309c1cd0efc48949aa36753dd2e099f70b3f98889b23fc7b8e03ba0b398bcb65"
+    },
+    {
+      "destination": "learner/routing_kernels.py",
+      "packaged_sha256": "f151e91d748f0a47b706fd84f9a20b567a17d8f381523752367b424f540103bf",
+      "source": "mesh/backends/spark_gb10/learner/routing_kernels.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "f151e91d748f0a47b706fd84f9a20b567a17d8f381523752367b424f540103bf"
+    },
+    {
+      "destination": "msa.py",
+      "packaged_sha256": "e657a12b19b6e00c90c143be99286e10475ca302d4d5a4353723e59722d57deb",
+      "source": "mesh/backends/spark_gb10/msa.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "e657a12b19b6e00c90c143be99286e10475ca302d4d5a4353723e59722d57deb"
+    },
+    {
+      "destination": "native/__init__.py",
+      "packaged_sha256": "1058c13ac691bd6650580b770e02d65e765004e31c1007550103fc3f7dbecd12",
+      "source": "mesh/backends/spark_gb10/native/__init__.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "1058c13ac691bd6650580b770e02d65e765004e31c1007550103fc3f7dbecd12"
+    },
+    {
+      "destination": "native/beta_wgrad.py",
+      "packaged_sha256": "0db8d8a38e93fc04b93ed1641636b50009c1eeeacb96dd5676086445c34a2df5",
+      "source": "mesh/backends/spark_gb10/native/beta_wgrad.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "0db8d8a38e93fc04b93ed1641636b50009c1eeeacb96dd5676086445c34a2df5"
+    },
+    {
+      "destination": "native/bucketed.py",
+      "packaged_sha256": "a1bcf764bb653d55ebb5824c52fc74b1a9c01d136f50b1145846d11c573df254",
+      "source": "mesh/backends/spark_gb10/native/bucketed.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "a1bcf764bb653d55ebb5824c52fc74b1a9c01d136f50b1145846d11c573df254"
+    },
+    {
+      "backendend_adaptation": "explicit toolchain diagnostics / accumulation / restore discard; original source hash retained",
+      "destination": "native/cached_head.py",
+      "packaged_sha256": "9e08126c3dad5c5532cf06a86475a2a9f754a73055f3118932abe23d266b4f0a",
+      "previous_packaged_sha256": "dca3cbeeac7339960d2af18b2837c214c25b1cd91873c0be3bbb91914dae4df3",
+      "source": "mesh/backends/spark_gb10/native/cached_head.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "dca3cbeeac7339960d2af18b2837c214c25b1cd91873c0be3bbb91914dae4df3"
+    },
+    {
+      "destination": "native/chunk_kda.py",
+      "packaged_sha256": "6996bab8243bafa00b130cc0cb492a9e5cd1e376c6d4c228329db7007ac8d328",
+      "source": "mesh/backends/spark_gb10/native/chunk_kda.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "6996bab8243bafa00b130cc0cb492a9e5cd1e376c6d4c228329db7007ac8d328"
+    },
+    {
+      "destination": "native/compact.py",
+      "packaged_sha256": "309cd413e04c672e32d2aef73eb4aded6224d55e86f03846f7a04996571d17eb",
+      "source": "mesh/backends/spark_gb10/native/compact.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "309cd413e04c672e32d2aef73eb4aded6224d55e86f03846f7a04996571d17eb"
+    },
+    {
+      "destination": "native/compact_block.py",
+      "packaged_sha256": "24d1cae528f89dec702ef36e4d24e45890d40adb16be6c981c32a316eb49b1da",
+      "source": "mesh/backends/spark_gb10/native/compact_block.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "24d1cae528f89dec702ef36e4d24e45890d40adb16be6c981c32a316eb49b1da"
+    },
+    {
+      "destination": "native/compact_bucket.py",
+      "packaged_sha256": "28144550be721b6c6ec8927cb8fa9884bebc5ed778d84ff94ac61f61c60c8775",
+      "source": "mesh/backends/spark_gb10/native/compact_bucket.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "28144550be721b6c6ec8927cb8fa9884bebc5ed778d84ff94ac61f61c60c8775"
+    },
+    {
+      "destination": "native/compact_f11.py",
+      "packaged_sha256": "aadb31a6da4bb5eb542843d577484d14db0e9087312291ccd026b7da16701044",
+      "source": "mesh/backends/spark_gb10/native/compact_f11.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "aadb31a6da4bb5eb542843d577484d14db0e9087312291ccd026b7da16701044"
+    },
+    {
+      "destination": "native/consumer.cu",
+      "packaged_sha256": "126d330555d42fe7e336871b195b962779fc0351f250a80c0188c5055ab82882",
+      "source": "mesh/backends/spark_gb10/native/consumer.cu",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "126d330555d42fe7e336871b195b962779fc0351f250a80c0188c5055ab82882"
+    },
+    {
+      "backendend_adaptation": "explicit toolchain diagnostics / accumulation / restore discard; original source hash retained",
+      "destination": "native/consumer_backend.py",
+      "packaged_sha256": "7495ad505378c2bfe5035308f7d8f6859ff71915230ed63ce44d6ec9209de733",
+      "previous_packaged_sha256": "0fc39b25e5800a4bb22882ee5f395b9549c17ebccfa9c672a23c4f6427ba962b",
+      "source": "mesh/backends/spark_gb10/native/consumer_backend.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "0fc39b25e5800a4bb22882ee5f395b9549c17ebccfa9c672a23c4f6427ba962b"
+    },
+    {
+      "destination": "native/csrc/dense_batched.cu",
+      "packaged_sha256": "cd2a038efd087b9e485ed7988f7822d3634bd9ec06ba879ba46fad0c31242c82",
+      "source": "mesh/backends/spark_gb10/native/csrc/dense_batched.cu",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "cd2a038efd087b9e485ed7988f7822d3634bd9ec06ba879ba46fad0c31242c82"
+    },
+    {
+      "destination": "native/csrc/device_backward.cu",
+      "packaged_sha256": "3e7df6e1874983a5ca06938555e73b8ac77392e0d72829feacf3667c8234d719",
+      "source": "mesh/backends/spark_gb10/native/csrc/device_backward.cu",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "3e7df6e1874983a5ca06938555e73b8ac77392e0d72829feacf3667c8234d719"
+    },
+    {
+      "destination": "native/csrc/lt_dx384.cu",
+      "packaged_sha256": "37b5486a22d790ec36610723cafbd4616771710ee3153f936a4a605963e44bc6",
+      "source": "mesh/backends/spark_gb10/native/csrc/lt_dx384.cu",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "37b5486a22d790ec36610723cafbd4616771710ee3153f936a4a605963e44bc6"
+    },
+    {
+      "destination": "native/csrc/sparse_fp4_expert_block_fast_sr.cu",
+      "packaged_sha256": "0f71742789d623146ef5e51e5404df429347700528d44f3f33fad3cc704dc324",
+      "source": "mesh/backends/spark_gb10/native/csrc/sparse_fp4_expert_block_fast_sr.cu",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "0f71742789d623146ef5e51e5404df429347700528d44f3f33fad3cc704dc324"
+    },
+    {
+      "backendend_adaptation": "explicit toolchain diagnostics / accumulation / restore discard; original source hash retained",
+      "destination": "native/dense_batched.py",
+      "packaged_sha256": "753cbbbd76d42ccd3fd102dbcd9f40ff1a49d34a6150caadd2775f86ef3d965e",
+      "previous_packaged_sha256": "03161cb6de2f6a98055d333f81f02864374fe39e00822b7d0125226b18f95308",
+      "source": "mesh/backends/spark_gb10/native/dense_batched.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "03161cb6de2f6a98055d333f81f02864374fe39e00822b7d0125226b18f95308"
+    },
+    {
+      "backendend_adaptation": "explicit toolchain diagnostics / accumulation / restore discard; original source hash retained",
+      "destination": "native/device_backward.py",
+      "packaged_sha256": "70e4d188c4e585608ef28f08ec5bc911fc5f7c56e9b60e417d1b9558e72a21e3",
+      "previous_packaged_sha256": "5a521a652fad623f4d47e1a712c2a0dfb5c8810e6a4e480d6f0c8616cb2e7812",
+      "source": "mesh/backends/spark_gb10/native/device_backward.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "5a521a652fad623f4d47e1a712c2a0dfb5c8810e6a4e480d6f0c8616cb2e7812"
+    },
+    {
+      "destination": "native/fp4_backend.py",
+      "packaged_sha256": "37190249cb2043e79016777c2326526c14152dd99e504f6df60cc1625399e043",
+      "source": "mesh/backends/spark_gb10/native/fp4_backend.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "37190249cb2043e79016777c2326526c14152dd99e504f6df60cc1625399e043"
+    },
+    {
+      "backendend_adaptation": "explicit toolchain diagnostics / accumulation / restore discard; original source hash retained",
+      "destination": "native/fp4_expert_block_fast_sr.py",
+      "packaged_sha256": "bd52510d2bfaf6c52fd32b04b70009d190bf52bf1cb8bd4e1d2f9e95e2fa7ac4",
+      "previous_packaged_sha256": "285379de092f245319790475b6887d93130c28313a3bb2a5394b758ae9757978",
+      "source": "mesh/backends/spark_gb10/native/fp4_expert_block_fast_sr.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "285379de092f245319790475b6887d93130c28313a3bb2a5394b758ae9757978"
+    },
+    {
+      "destination": "native/fused.py",
+      "packaged_sha256": "1055d3ceaf5ce6e60d1cfcadf5f5ded016798a474af13a3bb969d2ec0d0e3d78",
+      "source": "mesh/backends/spark_gb10/native/fused.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "1055d3ceaf5ce6e60d1cfcadf5f5ded016798a474af13a3bb969d2ec0d0e3d78"
+    },
+    {
+      "destination": "native/fused_ce.py",
+      "packaged_sha256": "0c4d0304679942a81285b3ec97d5e7630c5ad07208f8f09261534024362d2e1c",
+      "source": "mesh/backends/spark_gb10/native/fused_ce.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "0c4d0304679942a81285b3ec97d5e7630c5ad07208f8f09261534024362d2e1c"
+    },
+    {
+      "destination": "native/fused_expand.py",
+      "packaged_sha256": "f6e60b2d0541e595b27af8875cc1f80280f8a93ca29f7d286483ebe0835a3307",
+      "source": "mesh/backends/spark_gb10/native/fused_expand.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "f6e60b2d0541e595b27af8875cc1f80280f8a93ca29f7d286483ebe0835a3307"
+    },
+    {
+      "destination": "native/fused_expand_v2.py",
+      "packaged_sha256": "1c9e4f7edcd1bc3b42b283109241be4418ea1be3cebe232fa9c3f0a4c8007005",
+      "source": "mesh/backends/spark_gb10/native/fused_expand_v2.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "1c9e4f7edcd1bc3b42b283109241be4418ea1be3cebe232fa9c3f0a4c8007005"
+    },
+    {
+      "destination": "native/cutlass_overrides/cutlass/gemm/collective/sm120_blockscaled_mma_tma.hpp",
+      "packaged_sha256": "20ce48eecafb182077c30efa9636e86f6f5e92095f02675f8fec94d368125ac3",
+      "source": "mesh/backends/spark_gb10/native/include/cutlass/gemm/collective/sm120_blockscaled_mma_tma.hpp",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "61d1ab04fc3eadc8266789f5a94537c5527c79870fb658a78f6961f2a81153fb"
+    },
+    {
+      "destination": "native/layer.py",
+      "packaged_sha256": "309c1cd0efc48949aa36753dd2e099f70b3f98889b23fc7b8e03ba0b398bcb65",
+      "source": "mesh/backends/spark_gb10/native/layer.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "309c1cd0efc48949aa36753dd2e099f70b3f98889b23fc7b8e03ba0b398bcb65"
+    },
+    {
+      "destination": "native/msa_selector.py",
+      "packaged_sha256": "44a489d32cbaec8c5302d274429bcb1dc1ae7a5c345fea9cd206b51b1d21e993",
+      "source": "mesh/backends/spark_gb10/native/msa_selector.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "44a489d32cbaec8c5302d274429bcb1dc1ae7a5c345fea9cd206b51b1d21e993"
+    },
+    {
+      "destination": "native/packed_forward.py",
+      "packaged_sha256": "d57a54983b2fcec4b6fdfb03f126f4f3b5bacbbe6e4f7cf1b01a54ba55921702",
+      "source": "mesh/backends/spark_gb10/native/packed_forward.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "d57a54983b2fcec4b6fdfb03f126f4f3b5bacbbe6e4f7cf1b01a54ba55921702"
+    },
+    {
+      "destination": "native/pointer_routing.py",
+      "packaged_sha256": "1a3670343898db92f2ed3b4704d28699fe1fb7d4a469992557f10aba64b4373a",
+      "source": "mesh/backends/spark_gb10/native/pointer_routing.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "1a3670343898db92f2ed3b4704d28699fe1fb7d4a469992557f10aba64b4373a"
+    },
+    {
+      "destination": "native/qstat.py",
+      "packaged_sha256": "88b8a7a5b8bd5dc8b80107066a739255991b50133ff18e3786b0f2331f86c71e",
+      "source": "mesh/backends/spark_gb10/native/qstat.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "88b8a7a5b8bd5dc8b80107066a739255991b50133ff18e3786b0f2331f86c71e"
+    },
+    {
+      "destination": "native/routing_kernels.py",
+      "packaged_sha256": "f151e91d748f0a47b706fd84f9a20b567a17d8f381523752367b424f540103bf",
+      "source": "mesh/backends/spark_gb10/native/routing_kernels.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "f151e91d748f0a47b706fd84f9a20b567a17d8f381523752367b424f540103bf"
+    },
+    {
+      "destination": "native/sparse_batched.cu",
+      "packaged_sha256": "086780c480bd4f86f2d1c44a37dbd773271f1bb724ab56f5448738208ffacb0f",
+      "source": "mesh/backends/spark_gb10/native/sparse_batched.cu",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "086780c480bd4f86f2d1c44a37dbd773271f1bb724ab56f5448738208ffacb0f"
+    },
+    {
+      "backendend_adaptation": "explicit toolchain diagnostics / accumulation / restore discard; original source hash retained",
+      "destination": "native/sparse_batched.py",
+      "packaged_sha256": "8d0761481bc3d18714a58f02ea49fee0aacb5a5eb3f2637396a134451f794f22",
+      "previous_packaged_sha256": "b11ce23a521205cc82e662243670357449ca21a1fbcacea7d685c52a800cbe66",
+      "source": "mesh/backends/spark_gb10/native/sparse_batched.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "b11ce23a521205cc82e662243670357449ca21a1fbcacea7d685c52a800cbe66"
+    },
+    {
+      "destination": "numerics.py",
+      "packaged_sha256": "e838e95b8d1e2a23f6407f4d176845b91465aed5a52091ef4f982f57b13321a3",
+      "source": "mesh/backends/spark_gb10/numerics.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "e838e95b8d1e2a23f6407f4d176845b91465aed5a52091ef4f982f57b13321a3"
+    },
+    {
+      "destination": "package.py",
+      "packaged_sha256": "d594686db2ac7c4bdacc8e7a36ded9a49a3e710422e5996f711c0bb5eed0a660",
+      "source": "mesh/backends/spark_gb10/package.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "012e21b145f1ace9079c5e97c5b0ef5bad72b1710d74961780131583fe5ebd45"
+    },
+    {
+      "destination": "packed.py",
+      "packaged_sha256": "9c34eb1920dd5df2861419096f320fcbf8c9bbaac7578459fc69c4cbb915fa5e",
+      "source": "mesh/backends/spark_gb10/packed.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "9c34eb1920dd5df2861419096f320fcbf8c9bbaac7578459fc69c4cbb915fa5e"
+    },
+    {
+      "destination": "tensors.py",
+      "packaged_sha256": "2f06c9c2cad949d1ea55aaf2e514a2b359e4919f40b8a9488b1fb724a1af3236",
+      "source": "mesh/backends/spark_gb10/tensors.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "2f06c9c2cad949d1ea55aaf2e514a2b359e4919f40b8a9488b1fb724a1af3236"
+    },
+    {
+      "backendend_adaptation": "explicit toolchain diagnostics / accumulation / restore discard; original source hash retained",
+      "destination": "tuned.py",
+      "packaged_sha256": "52a4b9904133deb2d39397294cf605b4c5c9fe48dfdce785e0933f9e398cba10",
+      "previous_packaged_sha256": "a8a8e3d3b4eea888d11476d64138636c5292f068f099257ea72b08466e884529",
+      "source": "mesh/backends/spark_gb10/tuned.py",
+      "source_ref": "aa7421eff270165b69bec041c1434440a51c805d",
+      "source_sha256": "a8a8e3d3b4eea888d11476d64138636c5292f068f099257ea72b08466e884529"
+    }
+  ],
+  "base_sha": "aa7421eff270165b69bec041c1434440a51c805d",
+  "candidate": {
+    "destination": "fine3.json",
+    "packaged_sha256": "a39695c691875c2a12fa9c13843be7713a402aae270054b221269f4e50fcf4e0",
+    "source": "integration/candidates.json",
+    "source_sha256": "ab71ec3f2283fa9ea8477b7d9f129cfbb2c9c40247f8b16442ddbe07c4256b09"
+  },
+  "commit": "dfa733801ca946773e95139c23f57ffcec80668a",
+  "files": [
+    {
+      "destination": "learner/fine3_runtime.py",
+      "packaged_sha256": "f2ceee910582572e717b6503a66e15213e3d1c57ad8b9beb9a51eff29b8be5e8",
+      "source": "integration/fine3_runtime.py",
+      "source_sha256": "8b774e366fda4a5c994b1c57a70c1f69b0fa197ce6fe3bd69a21552a5a1b990a"
+    },
+    {
+      "destination": "learner/packed.py",
+      "packaged_sha256": "309c1cd0efc48949aa36753dd2e099f70b3f98889b23fc7b8e03ba0b398bcb65",
+      "source": "packed/layer.py",
+      "source_sha256": "1e973dfabceda1533e102e384e38aeeca0e0e06319eb442d9049c021a02cc61e"
+    },
+    {
+      "destination": "learner/routing_kernels.py",
+      "packaged_sha256": "f151e91d748f0a47b706fd84f9a20b567a17d8f381523752367b424f540103bf",
+      "source": "packed/routing_kernels.py",
+      "source_sha256": "f151e91d748f0a47b706fd84f9a20b567a17d8f381523752367b424f540103bf"
+    },
+    {
+      "destination": "graph/_mamba3_stub.py",
+      "packaged_sha256": "b4bb5566edd1df1e0893f9fd56cac17aaf7e339119b5aba50e0466874893c486",
+      "source": "integration/frozen_mesh/mesh/model/_mamba3_stub.py",
+      "source_sha256": "1142e055cf350682399a28b5748459c778f237b210719a1209d12a358931640d"
+    },
+    {
+      "destination": "graph/_mamba_stub.py",
+      "packaged_sha256": "704afb1b5f0b83e125e765719cf5ce5346c8f28ed0d3d98207b818a509458ee2",
+      "source": "integration/frozen_mesh/mesh/model/_mamba_stub.py",
+      "source_sha256": "97914c22eb2570c8a01ddde0e54530443f7577b79f5a51940d23447fcfa150fe"
+    },
+    {
+      "destination": "graph/atlas_memory.py",
+      "packaged_sha256": "b50f93a6d70445d64daa457e297a156b691c3bcbcff64839231ba5d8084f6d5f",
+      "source": "integration/frozen_mesh/mesh/model/atlas_memory.py",
+      "source_sha256": "e39922f383f2cb4b94cb7eecf03cc83d4c22d361c78d40f70bcb6e36b6cff333"
+    },
+    {
+      "destination": "graph/attention.py",
+      "packaged_sha256": "fe13fcf50b187eda4d2f0331ae642cd30cb606f31653f2de4315ae51185d10a6",
+      "source": "integration/frozen_mesh/mesh/model/attention.py",
+      "source_sha256": "8e011adc85a97196eeb0f2c5020043a7561f554a7284709aa3c5480866f53397"
+    },
+    {
+      "destination": "graph/block_attn_res.py",
+      "packaged_sha256": "38f2e9c3e1a9579d03930958b055762a415168059f40fba6ce10b9c23052d572",
+      "source": "integration/frozen_mesh/mesh/model/block_attn_res.py",
+      "source_sha256": "3d3d3cf1e9d1585ec41247ab85b5772941496e12f9cbd8c5ede8bc8aa24951c7"
+    },
+    {
+      "destination": "graph/config.py",
+      "packaged_sha256": "6e0981c5bcbc92de7aa5b093a6eb225afd4356a1c580244db676d15acd3012fb",
+      "source": "integration/frozen_mesh/mesh/model/config.py",
+      "source_sha256": "755a066f4d90a070b03a3a9d7316eda1471ad08de7029c5110d1ba43e297c4a4"
+    },
+    {
+      "destination": "graph/cpu_adamw_replay.py",
+      "packaged_sha256": "40b62bfa0aab548846fe0622916fb88ad1f8ee25a681129db312d60e3d841cdf",
+      "source": "integration/frozen_mesh/mesh/model/cpu_adamw_replay.py",
+      "source_sha256": "40b62bfa0aab548846fe0622916fb88ad1f8ee25a681129db312d60e3d841cdf"
+    },
+    {
+      "destination": "graph/cutlass_grouped_expert.py",
+      "packaged_sha256": "d80fcdbf522f8465f2c79273bf1cb54fbd4091e363228f58422bbcc946fa56ef",
+      "source": "integration/frozen_mesh/mesh/model/cutlass_grouped_expert.py",
+      "source_sha256": "27ece78f6ae5b2918dcf46d8839f81534b26f0d591998be78923ede523fd0b9a"
+    },
+    {
+      "destination": "graph/cutlass_grouped_expert_lora.py",
+      "packaged_sha256": "650c708233e904587a1a93e319e7fa8ea4f60e5d588691be05e7fac959424ce6",
+      "source": "integration/frozen_mesh/mesh/model/cutlass_grouped_expert_lora.py",
+      "source_sha256": "7363cd85e202a61ed23880457c8a8699eca8e27649b8bf946b1d22902772eae9"
+    },
+    {
+      "destination": "graph/deepseek_v4_streamed.py",
+      "packaged_sha256": "f61c1f893ec9b2a56c588a05264bfc9d8564a07eec4b5434a7c1d7ccd55ae97a",
+      "source": "integration/frozen_mesh/mesh/model/deepseek_v4_streamed.py",
+      "source_sha256": "f61c1f893ec9b2a56c588a05264bfc9d8564a07eec4b5434a7c1d7ccd55ae97a"
+    },
+    {
+      "destination": "graph/deepseek_v4_tilelang.py",
+      "packaged_sha256": "125de32efcfaae589783f2175fd70fbe42c8b1b880bb2b6ff5b1e63139242ac2",
+      "source": "integration/frozen_mesh/mesh/model/deepseek_v4_tilelang.py",
+      "source_sha256": "125de32efcfaae589783f2175fd70fbe42c8b1b880bb2b6ff5b1e63139242ac2"
+    },
+    {
+      "destination": "graph/dense_ffn.py",
+      "packaged_sha256": "273173e47ecde1e19c48fc96cb49f46cc84633422122342b412764ce69ac4fcc",
+      "source": "integration/frozen_mesh/mesh/model/dense_ffn.py",
+      "source_sha256": "028c564222533708722a61bf98e48d1066b7f868291bda2e4a727e21950101e1"
+    },
+    {
+      "destination": "graph/doc_context.py",
+      "packaged_sha256": "36cade9c41abc7180f7dbc0e148f7f96a32791c58534ddb997d3bbdd2f76531a",
+      "source": "integration/frozen_mesh/mesh/model/doc_context.py",
+      "source_sha256": "2e744ed013d640dcc391705e5f2e834f1a44e6b4f2f3cd972e78ab59f891fd1e"
+    },
+    {
+      "destination": "graph/eda.py",
+      "packaged_sha256": "661ac227f662cd32b6b0725ad652d91e114c785c09c214cf0f968b13dabd5a10",
+      "source": "integration/frozen_mesh/mesh/model/eda.py",
+      "source_sha256": "b63c63ef2bb096c8a6424f9f70b779a1134b384c24b5d20baa744571b61553c1"
+    },
+    {
+      "destination": "graph/eda_docmask.py",
+      "packaged_sha256": "a2fbb0c239a34852ed5154af41a94848f0d705e17afe8b52850adc8bdf780615",
+      "source": "integration/frozen_mesh/mesh/model/eda_docmask.py",
+      "source_sha256": "a3b6d53ed6710d0cb9bac17e20c3ab96bf6cedca067a117c483141721248dbf2"
+    },
+    {
+      "destination": "graph/eda_kernels.py",
+      "packaged_sha256": "2c7949b44dab2a76055d9319639986cd215f46e550a085502f7d196bcc8edf22",
+      "source": "integration/frozen_mesh/mesh/model/eda_kernels.py",
+      "source_sha256": "ac46288bae350ce98e086732a8d5ee114fb284657f9127f5aef4039cbd748c7e"
+    },
+    {
+      "destination": "graph/eda_native244.py",
+      "packaged_sha256": "f1f6c762cabb68f9db7b583d54cdc822bccb17e8ff4a556f7ce055b4255869c3",
+      "source": "integration/frozen_mesh/mesh/model/eda_native244.py",
+      "source_sha256": "f2848bd5e386509c548d724fe537b7d3158d44783e85ff9f8b273ea88eeedf7f"
+    },
+    {
+      "destination": "graph/expert.py",
+      "packaged_sha256": "07e541a5ded1ccb76ef4f9638144aab5954ba7f5814a68231901bf624d49f845",
+      "source": "integration/frozen_mesh/mesh/model/expert.py",
+      "source_sha256": "07e541a5ded1ccb76ef4f9638144aab5954ba7f5814a68231901bf624d49f845"
+    },
+    {
+      "destination": "graph/expert_fragmentation.py",
+      "packaged_sha256": "1aeab4ecd3032689b43e7f1d3e116de8a1e1d3259906a2cc5aa66f245fa2246a",
+      "source": "integration/frozen_mesh/mesh/model/expert_fragmentation.py",
+      "source_sha256": "1aeab4ecd3032689b43e7f1d3e116de8a1e1d3259906a2cc5aa66f245fa2246a"
+    },
+    {
+      "destination": "graph/fused_coordquant.py",
+      "packaged_sha256": "d516cf067d65c0b89d5a62ff5d8e5ef34295458bd98e1d7dcb0c846003b504a1",
+      "source": "integration/frozen_mesh/mesh/model/fused_coordquant.py",
+      "source_sha256": "a4234c451749d1d10a24bc67ffd82e1754d6be3464e55c844bd7a5b19b429b68"
+    },
+    {
+      "destination": "graph/gdn2.py",
+      "packaged_sha256": "50dc9d7ef4ccb1fbfd8fbf1da6f7195e43021dd0d16777c3d6c31b6655945e7b",
+      "source": "integration/frozen_mesh/mesh/model/gdn2.py",
+      "source_sha256": "37042cf870d58f6a7b55dd5bc58604c190fc4d8658837dbf8183b5d049d80f2f"
+    },
+    {
+      "destination": "graph/hybrid.py",
+      "packaged_sha256": "8b4e06981ed92d14052e74d2730d5c7542c0187f9151f0a26ba2efa6757d2970",
+      "source": "integration/frozen_mesh/mesh/model/hybrid.py",
+      "source_sha256": "d6fedf54238deb34c8052226ff5d8240e243252077bee5f34418d08541d79d28"
+    },
+    {
+      "destination": "graph/int8_expert.py",
+      "packaged_sha256": "2cefe53fc81ccac0a6670cf2cc12c3ac39e343f503c9d5742836db4eac4578f6",
+      "source": "integration/frozen_mesh/mesh/model/int8_expert.py",
+      "source_sha256": "2cefe53fc81ccac0a6670cf2cc12c3ac39e343f503c9d5742836db4eac4578f6"
+    },
+    {
+      "destination": "graph/m2rnn.py",
+      "packaged_sha256": "0a7de09024358b7948cc3fffffd1a5ab79f60a863d4fd42c0946aa6c163cba57",
+      "source": "integration/frozen_mesh/mesh/model/m2rnn.py",
+      "source_sha256": "9daea86c2d5e298260a564a60bb80987d8ef4c4ec824a05cb0a2dc20b325d978"
+    },
+    {
+      "destination": "graph/mamba2.py",
+      "packaged_sha256": "ddb084aed584e2843a8036a6039d0da9cf8fe19d5cff322e3b009253aa1b02eb",
+      "source": "integration/frozen_mesh/mesh/model/mamba2.py",
+      "source_sha256": "35c0a10c95107e7b5f93135f78c6256c09b975888ff289a89babb6b38a843ada"
+    },
+    {
+      "destination": "graph/mamba3.py",
+      "packaged_sha256": "2636496289fa88b7bc5dad7cf68746047a24ef12e02d6671345cc19e8138ae87",
+      "source": "integration/frozen_mesh/mesh/model/mamba3.py",
+      "source_sha256": "3dae2c4844552629212db70c52a9071d3fc5ae52ddd340212b4c5aa7ca95c42a"
+    },
+    {
+      "destination": "graph/mhc.py",
+      "packaged_sha256": "1eccf08f7cfdcfae1a7c0b36a9906d713d3cfe2c76b2f16d349fac12891777ee",
+      "source": "integration/frozen_mesh/mesh/model/mhc.py",
+      "source_sha256": "35875dccb6f0d736a2c0c1dc6f4c02dd9f4b84ec52025aa006087d537390355f"
+    },
+    {
+      "destination": "graph/mingru.py",
+      "packaged_sha256": "7dff7e756977fd57c41a8e5c208ff211493c8d7423fe5ac303ff9f618fb75740",
+      "source": "integration/frozen_mesh/mesh/model/mingru.py",
+      "source_sha256": "134ec6b7ebacd8c873163dadeed9e4950920aa7296b634c7ed198069a83a9675"
+    },
+    {
+      "destination": "graph/moe.py",
+      "packaged_sha256": "d343d3b4a50cf9a69656f35060846646e88cf63dc12e50ad02c64e1e801faddb",
+      "source": "integration/frozen_mesh/mesh/model/moe.py",
+      "source_sha256": "4565fa52e1bdab0f3c7f60bfa3017bcfbbd188994387e08653f181c578e4c798"
+    },
+    {
+      "destination": "graph/moe_deepgemm.py",
+      "packaged_sha256": "4f436d8a404580f77fd6a9f1508b9da67baa2f83c75799be28a460536de2537f",
+      "source": "integration/frozen_mesh/mesh/model/moe_deepgemm.py",
+      "source_sha256": "240216e0584fe418c9932387a96a39e73337a3f5cd655cbc01f3b5aa90c31308"
+    },
+    {
+      "destination": "graph/moe_grouped.py",
+      "packaged_sha256": "ad4635c5fd54ea61c99121d3f2c4a86e9fbab044412f59f3683b695826e2d6f4",
+      "source": "integration/frozen_mesh/mesh/model/moe_grouped.py",
+      "source_sha256": "e994c38a93f221bde7c897394120ebe92a4381f890e13324cf50db76d8bf5e25"
+    },
+    {
+      "destination": "graph/mtp.py",
+      "packaged_sha256": "d0e41f1a5fc36184062dd9525a88e0364ff50ea85d91dfa04af098a1cccaa963",
+      "source": "integration/frozen_mesh/mesh/model/mtp.py",
+      "source_sha256": "2bc4bd0dafe520b67c06cfca70a2e9721c460f5a45f0c296a095ca4f04d0b6e2"
+    },
+    {
+      "destination": "graph/norm_gain.py",
+      "packaged_sha256": "b59f045edc9f71e72a395f558c5b0d853cdda5a56126105127b0205092279346",
+      "source": "integration/frozen_mesh/mesh/model/norm_gain.py",
+      "source_sha256": "ceebdd99faee0aa01fa0113784b0ec61b2b5c50a83ddcd8f9ee7926edc740ef8"
+    },
+    {
+      "destination": "graph/packed_ternary.py",
+      "packaged_sha256": "6f293f1b41cf5d90c88c419c3e3a689d4fc6ab512ee9e8275a75850adaf107ee",
+      "source": "integration/frozen_mesh/mesh/model/packed_ternary.py",
+      "source_sha256": "12aabf3fcb9aec2828bbce37981e1565307f5d0264680ba2b3ec3742bb888abf"
+    },
+    {
+      "destination": "graph/parallax_evolution.py",
+      "packaged_sha256": "ee4b35da4f190cfe867df240a49d7a80986df344c1a64e40be161f0fefdaabdb",
+      "source": "integration/frozen_mesh/mesh/model/parallax_evolution.py",
+      "source_sha256": "ee4b35da4f190cfe867df240a49d7a80986df344c1a64e40be161f0fefdaabdb"
+    },
+    {
+      "destination": "graph/recompute_guard.py",
+      "packaged_sha256": "581e3553f78f165d410c748f81fb8903916bbde24df16900cdd7977cd254d738",
+      "source": "integration/frozen_mesh/mesh/model/recompute_guard.py",
+      "source_sha256": "581e3553f78f165d410c748f81fb8903916bbde24df16900cdd7977cd254d738"
+    },
+    {
+      "destination": "graph/router.py",
+      "packaged_sha256": "84feb205649fdaaae422ed79d2b08a7668b1534777e8ddb364990f6874ababd3",
+      "source": "integration/frozen_mesh/mesh/model/router.py",
+      "source_sha256": "84feb205649fdaaae422ed79d2b08a7668b1534777e8ddb364990f6874ababd3"
+    },
+    {
+      "changes": [
+        "Scanner commit 2c16a978a9053b972fa4ab10b38c00c41085bf82 rewrites only the cuSPARSELt version docstring to avoid a false IPv4 literal; executable AST unchanged. Original source and previous packaged hashes retained."
+      ],
+      "destination": "graph/sparse_fp4_expert.py",
+      "packaged_sha256": "602d9abd31aba6d1baeb63216261843cc4a84f27e25828dc6f1219d21ac08035",
+      "previous_packaged_sha256": "49d9bc3692f466ae5f347e99571fd81283299d46ff0fc235f4a41828f1bde961",
+      "source": "integration/frozen_mesh/mesh/model/sparse_fp4_expert.py",
+      "source_sha256": "49d9bc3692f466ae5f347e99571fd81283299d46ff0fc235f4a41828f1bde961"
+    },
+    {
+      "destination": "graph/ternary_expert.py",
+      "packaged_sha256": "4815b62c0abef106d72bcc4b5584de6588da0977a2b593e8e3331b431b208b54",
+      "source": "integration/frozen_mesh/mesh/model/ternary_expert.py",
+      "source_sha256": "57a691daecdc0db67bc10cb0d674ccaf7d1e55e19e8918a841ad726adaad2e09"
+    },
+    {
+      "destination": "graph/trainable_packed_ternary.py",
+      "packaged_sha256": "9e00f4300cb89ac61cfe9e7867b3960bfba3242ea96def22a3e618fe3514cfaa",
+      "source": "integration/frozen_mesh/mesh/model/trainable_packed_ternary.py",
+      "source_sha256": "06de97673b69c231acbf17e557869653658c4f6cd4332307c5ba84fe19f1efda"
+    },
+    {
+      "destination": "graph/triton_block_attn_res.py",
+      "packaged_sha256": "6a42449949aa4b0f0f85d764a79cdf086712a2b7e971ce05c8d8e05c989beea8",
+      "source": "integration/frozen_mesh/mesh/model/triton_block_attn_res.py",
+      "source_sha256": "6a42449949aa4b0f0f85d764a79cdf086712a2b7e971ce05c8d8e05c989beea8"
+    },
+    {
+      "destination": "graph/triton_fp8.py",
+      "packaged_sha256": "4439c1eea30e691d179bf84de25eaa217adebf980618b8d773174681ce5f8a4e",
+      "source": "integration/frozen_mesh/mesh/model/triton_fp8.py",
+      "source_sha256": "4439c1eea30e691d179bf84de25eaa217adebf980618b8d773174681ce5f8a4e"
+    },
+    {
+      "destination": "graph/triton_moe_dw.py",
+      "packaged_sha256": "fa0f1209f509484f69a364a1268b5308455279f1a5b86023f8179eae964082dd",
+      "source": "integration/frozen_mesh/mesh/model/triton_moe_dw.py",
+      "source_sha256": "fa0f1209f509484f69a364a1268b5308455279f1a5b86023f8179eae964082dd"
+    },
+    {
+      "destination": "graph/triton_moe_routing.py",
+      "packaged_sha256": "c1f38c5f3c650c86ad55fd70ea968e495dabc8e02fba1cd76a22e425744b8c9f",
+      "source": "integration/frozen_mesh/mesh/model/triton_moe_routing.py",
+      "source_sha256": "c1f38c5f3c650c86ad55fd70ea968e495dabc8e02fba1cd76a22e425744b8c9f"
+    },
+    {
+      "destination": "graph/triton_surrogate.py",
+      "packaged_sha256": "83fbe5ad7ac4adff5627b7d0dee9f94593ee2ec5f1b4ae8da5ab479065ea26f0",
+      "source": "integration/frozen_mesh/mesh/model/triton_surrogate.py",
+      "source_sha256": "83fbe5ad7ac4adff5627b7d0dee9f94593ee2ec5f1b4ae8da5ab479065ea26f0"
+    },
+    {
+      "destination": "graph/triton_ternary.py",
+      "packaged_sha256": "bc1886b804256059a43a6fbccbff5c477e267c3bcf67a3c025863d8c2682911e",
+      "source": "integration/frozen_mesh/mesh/model/triton_ternary.py",
+      "source_sha256": "e4b2b49e25bf70a1b57978037744384e4982bdcdef34f6d3b13b0eada73ca0f4"
+    },
+    {
+      "destination": "graph/triton_ternary_native.py",
+      "packaged_sha256": "24c1043abdb540fd5cdca2a449fdd5939cc298c26c96c9d2a07c431c8b282a6d",
+      "source": "integration/frozen_mesh/mesh/model/triton_ternary_native.py",
+      "source_sha256": "84f28093e1c9a410306c5e5548c23442c543753c573e57e3708a465843e36acc"
+    },
+    {
+      "destination": "native/beta_wgrad.py",
+      "packaged_sha256": "0db8d8a38e93fc04b93ed1641636b50009c1eeeacb96dd5676086445c34a2df5",
+      "source": "beta_wgrad/beta_wgrad.py",
+      "source_sha256": "0db8d8a38e93fc04b93ed1641636b50009c1eeeacb96dd5676086445c34a2df5"
+    },
+    {
+      "destination": "native/bucketed.py",
+      "packaged_sha256": "a1bcf764bb653d55ebb5824c52fc74b1a9c01d136f50b1145846d11c573df254",
+      "source": "packed_v3/bucketed.py",
+      "source_sha256": "8eaa077632b98596ce21e60ff3757f8df1572cdeb02938d423e3a794241cf5fd"
+    },
+    {
+      "backendend_adaptation": "explicit toolchain diagnostics / accumulation / restore discard; original source hash retained",
+      "destination": "native/cached_head.py",
+      "packaged_sha256": "9e08126c3dad5c5532cf06a86475a2a9f754a73055f3118932abe23d266b4f0a",
+      "previous_packaged_sha256": "dca3cbeeac7339960d2af18b2837c214c25b1cd91873c0be3bbb91914dae4df3",
+      "source": "head_cache/cached_head.py",
+      "source_sha256": "dca3cbeeac7339960d2af18b2837c214c25b1cd91873c0be3bbb91914dae4df3"
+    },
+    {
+      "destination": "native/chunk_kda.py",
+      "packaged_sha256": "6996bab8243bafa00b130cc0cb492a9e5cd1e376c6d4c228329db7007ac8d328",
+      "source": "gdn_cast_epilogue/source/chunk_kda.py",
+      "source_sha256": "6996bab8243bafa00b130cc0cb492a9e5cd1e376c6d4c228329db7007ac8d328"
+    },
+    {
+      "destination": "native/compact.py",
+      "packaged_sha256": "309cd413e04c672e32d2aef73eb4aded6224d55e86f03846f7a04996571d17eb",
+      "source": "compact_dgrad/compact.py",
+      "source_sha256": "ba7c106a1a1795ab9186792443230d0d854b830ea13539e3d11bc40f51d156e2"
+    },
+    {
+      "destination": "native/compact_block.py",
+      "packaged_sha256": "24d1cae528f89dec702ef36e4d24e45890d40adb16be6c981c32a316eb49b1da",
+      "source": "checkpoint_compact/compact_block.py",
+      "source_sha256": "1ce74221f60b6922c20c0945c67e45163147b79d1f82118c6cc910eabe984381"
+    },
+    {
+      "destination": "native/compact_bucket.py",
+      "packaged_sha256": "28144550be721b6c6ec8927cb8fa9884bebc5ed778d84ff94ac61f61c60c8775",
+      "source": "compact_bucket/backend.py",
+      "source_sha256": "052c728e6442f2dcd63698be74263beec66285d5fb92184435be4ba7ab1113af"
+    },
+    {
+      "destination": "native/compact_f11.py",
+      "packaged_sha256": "aadb31a6da4bb5eb542843d577484d14db0e9087312291ccd026b7da16701044",
+      "source": "integration/kernels/vendor/compact_f11.py",
+      "source_sha256": "2518f9f78be02f4ebf5e34d4a4c8cbb6a5cff32cc7e4520626ff1c6da782cdb3"
+    },
+    {
+      "destination": "native/consumer.cu",
+      "packaged_sha256": "126d330555d42fe7e336871b195b962779fc0351f250a80c0188c5055ab82882",
+      "source": "compact_dgrad/onchip_consumer/consumer.cu",
+      "source_sha256": "126d330555d42fe7e336871b195b962779fc0351f250a80c0188c5055ab82882"
+    },
+    {
+      "backendend_adaptation": "explicit toolchain diagnostics / accumulation / restore discard; original source hash retained",
+      "destination": "native/consumer_backend.py",
+      "packaged_sha256": "7495ad505378c2bfe5035308f7d8f6859ff71915230ed63ce44d6ec9209de733",
+      "previous_packaged_sha256": "0fc39b25e5800a4bb22882ee5f395b9549c17ebccfa9c672a23c4f6427ba962b",
+      "source": "compact_dgrad/onchip_consumer/consumer_backend.py",
+      "source_sha256": "657e8e517f15da029ffe5c1fda353df02fb618213c6f2bd6380f1c5cefd3af3b"
+    },
+    {
+      "destination": "native/csrc/dense_batched.cu",
+      "packaged_sha256": "cd2a038efd087b9e485ed7988f7822d3634bd9ec06ba879ba46fad0c31242c82",
+      "source": "backward/csrc/dense_batched.cu",
+      "source_sha256": "cd2a038efd087b9e485ed7988f7822d3634bd9ec06ba879ba46fad0c31242c82"
+    },
+    {
+      "destination": "native/csrc/device_backward.cu",
+      "packaged_sha256": "3e7df6e1874983a5ca06938555e73b8ac77392e0d72829feacf3667c8234d719",
+      "source": "backward/csrc/device_backward.cu",
+      "source_sha256": "3e7df6e1874983a5ca06938555e73b8ac77392e0d72829feacf3667c8234d719"
+    },
+    {
+      "destination": "native/csrc/lt_dx384.cu",
+      "packaged_sha256": "37b5486a22d790ec36610723cafbd4616771710ee3153f936a4a605963e44bc6",
+      "source": "head_cache/csrc/lt_dx384.cu",
+      "source_sha256": "37b5486a22d790ec36610723cafbd4616771710ee3153f936a4a605963e44bc6"
+    },
+    {
+      "destination": "native/csrc/sparse_fp4_expert_block_fast_sr.cu",
+      "packaged_sha256": "0f71742789d623146ef5e51e5404df429347700528d44f3f33fad3cc704dc324",
+      "source": "integration/kernels/vendor/csrc/sparse_fp4_expert_block_fast_sr.cu",
+      "source_sha256": "0f71742789d623146ef5e51e5404df429347700528d44f3f33fad3cc704dc324"
+    },
+    {
+      "backendend_adaptation": "explicit toolchain diagnostics / accumulation / restore discard; original source hash retained",
+      "destination": "native/dense_batched.py",
+      "packaged_sha256": "753cbbbd76d42ccd3fd102dbcd9f40ff1a49d34a6150caadd2775f86ef3d965e",
+      "previous_packaged_sha256": "03161cb6de2f6a98055d333f81f02864374fe39e00822b7d0125226b18f95308",
+      "source": "backward/dense_batched.py",
+      "source_sha256": "de2fc8e8f0d61379fb622f6465e21c00d2b7f93af2045c599831a4709e1ec60b"
+    },
+    {
+      "backendend_adaptation": "explicit toolchain diagnostics / accumulation / restore discard; original source hash retained",
+      "destination": "native/device_backward.py",
+      "packaged_sha256": "70e4d188c4e585608ef28f08ec5bc911fc5f7c56e9b60e417d1b9558e72a21e3",
+      "previous_packaged_sha256": "5a521a652fad623f4d47e1a712c2a0dfb5c8810e6a4e480d6f0c8616cb2e7812",
+      "source": "backward/device_backward.py",
+      "source_sha256": "9f55ea07954072880c7725231ac419e56ac41f77474cea4361bc0126499261eb"
+    },
+    {
+      "destination": "native/fp4_backend.py",
+      "packaged_sha256": "37190249cb2043e79016777c2326526c14152dd99e504f6df60cc1625399e043",
+      "source": "packed/fp4_backend.py",
+      "source_sha256": "282dfaebc8f44be0577d94487381907fc2bda7ccb6484eb2f68c658897aec86b"
+    },
+    {
+      "backendend_adaptation": "explicit toolchain diagnostics / accumulation / restore discard; original source hash retained",
+      "destination": "native/fp4_expert_block_fast_sr.py",
+      "packaged_sha256": "bd52510d2bfaf6c52fd32b04b70009d190bf52bf1cb8bd4e1d2f9e95e2fa7ac4",
+      "previous_packaged_sha256": "285379de092f245319790475b6887d93130c28313a3bb2a5394b758ae9757978",
+      "source": "integration/kernels/vendor/fp4_expert_block_fast_sr.py",
+      "source_sha256": "884b8a5efd8089dfdb0672488c8ba968e65eb57558215a19632f3ebbc56eb3cf"
+    },
+    {
+      "destination": "native/fused.py",
+      "packaged_sha256": "1055d3ceaf5ce6e60d1cfcadf5f5ded016798a474af13a3bb969d2ec0d0e3d78",
+      "source": "packed_v2/fused.py",
+      "source_sha256": "d963870f2407a30b47c41613c591c6cdf061c786b0292c8bc2c9eae3525b65fd"
+    },
+    {
+      "destination": "native/fused_ce.py",
+      "packaged_sha256": "0c4d0304679942a81285b3ec97d5e7630c5ad07208f8f09261534024362d2e1c",
+      "source": "trunk_opt/fused_ce.py",
+      "source_sha256": "0c4d0304679942a81285b3ec97d5e7630c5ad07208f8f09261534024362d2e1c"
+    },
+    {
+      "destination": "native/fused_expand.py",
+      "packaged_sha256": "f6e60b2d0541e595b27af8875cc1f80280f8a93ca29f7d286483ebe0835a3307",
+      "source": "adapter_fusion/fused_expand.py",
+      "source_sha256": "f6e60b2d0541e595b27af8875cc1f80280f8a93ca29f7d286483ebe0835a3307"
+    },
+    {
+      "destination": "native/fused_expand_v2.py",
+      "packaged_sha256": "1c9e4f7edcd1bc3b42b283109241be4418ea1be3cebe232fa9c3f0a4c8007005",
+      "source": "adapter_fusion/v2/fused_expand_v2.py",
+      "source_sha256": "1c9e4f7edcd1bc3b42b283109241be4418ea1be3cebe232fa9c3f0a4c8007005"
+    },
+    {
+      "destination": "native/cutlass_overrides/cutlass/gemm/collective/sm120_blockscaled_mma_tma.hpp",
+      "packaged_sha256": "20ce48eecafb182077c30efa9636e86f6f5e92095f02675f8fec94d368125ac3",
+      "source": "compact_dgrad/onchip_consumer/include/cutlass/gemm/collective/sm120_blockscaled_mma_tma.hpp",
+      "source_sha256": "61d1ab04fc3eadc8266789f5a94537c5527c79870fb658a78f6961f2a81153fb"
+    },
+    {
+      "destination": "native/layer.py",
+      "packaged_sha256": "309c1cd0efc48949aa36753dd2e099f70b3f98889b23fc7b8e03ba0b398bcb65",
+      "source": "packed/layer.py",
+      "source_sha256": "1e973dfabceda1533e102e384e38aeeca0e0e06319eb442d9049c021a02cc61e"
+    },
+    {
+      "destination": "native/msa_selector.py",
+      "packaged_sha256": "44a489d32cbaec8c5302d274429bcb1dc1ae7a5c345fea9cd206b51b1d21e993",
+      "source": "msa_selector/selector.py",
+      "source_sha256": "44a489d32cbaec8c5302d274429bcb1dc1ae7a5c345fea9cd206b51b1d21e993"
+    },
+    {
+      "destination": "native/packed_forward.py",
+      "packaged_sha256": "d57a54983b2fcec4b6fdfb03f126f4f3b5bacbbe6e4f7cf1b01a54ba55921702",
+      "source": "forward/packed_forward.py",
+      "source_sha256": "a6abb8ec42f50b912030562a2d734c8ffdc605c09acda768957614bcd9b2ec90"
+    },
+    {
+      "destination": "native/pointer_routing.py",
+      "packaged_sha256": "1a3670343898db92f2ed3b4704d28699fe1fb7d4a469992557f10aba64b4373a",
+      "source": "packed_v4/pointer_routing.py",
+      "source_sha256": "4135f9e64d9ccc3dc9efef9e95564518439f4e86e7860142dfb593460c8f8b0a"
+    },
+    {
+      "destination": "native/qstat.py",
+      "packaged_sha256": "88b8a7a5b8bd5dc8b80107066a739255991b50133ff18e3786b0f2331f86c71e",
+      "source": "msa_qstat/reference/qstat.py",
+      "source_sha256": "88b8a7a5b8bd5dc8b80107066a739255991b50133ff18e3786b0f2331f86c71e"
+    },
+    {
+      "destination": "native/routing_kernels.py",
+      "packaged_sha256": "f151e91d748f0a47b706fd84f9a20b567a17d8f381523752367b424f540103bf",
+      "source": "packed/routing_kernels.py",
+      "source_sha256": "f151e91d748f0a47b706fd84f9a20b567a17d8f381523752367b424f540103bf"
+    },
+    {
+      "destination": "native/sparse_batched.cu",
+      "packaged_sha256": "086780c480bd4f86f2d1c44a37dbd773271f1bb724ab56f5448738208ffacb0f",
+      "source": "forward/sparse_batched.cu",
+      "source_sha256": "086780c480bd4f86f2d1c44a37dbd773271f1bb724ab56f5448738208ffacb0f"
+    },
+    {
+      "backendend_adaptation": "explicit toolchain diagnostics / accumulation / restore discard; original source hash retained",
+      "destination": "native/sparse_batched.py",
+      "packaged_sha256": "8d0761481bc3d18714a58f02ea49fee0aacb5a5eb3f2637396a134451f794f22",
+      "previous_packaged_sha256": "b11ce23a521205cc82e662243670357449ca21a1fbcacea7d685c52a800cbe66",
+      "source": "forward/sparse_batched.py",
+      "source_sha256": "046dc97666b068684ff237857bd5a61dc0e1737e6b37dc8bc4c61621d516f17a"
+    }
+  ],
+  "format": "spark-native-provenance-v1",
+  "license": "Local mesh lineage has no independent top-level license; project distribution clearance remains linuxpkg request. Included FLA source retains MIT and modified CUTLASS header retains BSD-3-Clause notice.",
+  "needed_build_inputs": {
+    "architecture": "12.1a",
+    "cuda": "13.0",
+    "cutlass": "v4.3.6 clean checkout (linuxpkg resolves commit and ships BSD-3-Clause notice)",
+    "fla": "0.5.2 (retain MIT notice)",
+    "gcc": "12.3.0",
+    "python": "3.12",
+    "torch": "2.12.1+cu130",
+    "triton": "3.7.1"
+  },
+  "reconciliation": [
+    "Main committed initializer, FederatedReLoRAAdamW/bridge/coordinator remain authoritative; no AdamW8bit or research initializer.",
+    "Logical ternary codes use main canonical pair8; FP4 is a derived execution cache only.",
+    "Native group1 scalar alpha is applied inside the GEMM epilogue before BF16 rounding. Gated, row-scale and nonunit adapter recipes refuse.",
+    "Frozen candidate geometry validated; all optional external research loaders disabled, no sys.path edits.",
+    "Selected packed reduction order/quantized CUDA dgrad require same-class qualification; no computed CUDA/Metal equality asserted.",
+    "Main AdamW decays inactive warm bank moments; research PerExpertOptimizerViews does not. Preserve main behavior and exact raw inactive-state restore; no optimizer substitution."
+  ],
+  "ref": "best",
+  "runner": {
+    "sha256": "b55af8e4217c057a64c0d6863316a6d6120b7a7e0fc42d63ea66d3e319e5cd18",
+    "source": "integration/runner.py",
+    "use": "selection reference only; independent initialization/optimizer/protocol not imported"
+  },
+  "source_tree": "/opt/parallax/mesh"
+}

@@ -1,0 +1,96 @@
+// Parallax dynamic fleet RPC framing, package mesh.dyn.v1.
+// Normative source: docs/ops/dynamic_fleet/CONTRACTS.md v1-rc1 §B6.5 (schema-owned).
+// WIRE-2 delegated the PublishState/Ack descriptors to E.
+//
+// Protobuf is framing only (B6.1.2). Every signed body travels as canonical CBOR bytes; RpcAuth
+// (Signed<RpcAuth>, B3.5) carries protocol_version, package_digest and payload_digest. The
+// protobuf protocol_version MUST equal the signed field or the frame is BAD_CANONICAL.
+// Normalization and the payload_digest preimage per RPC are B6.5.1.
+//
+// Regenerate: bash scripts/gen_dyn_proto.sh
+syntax = "proto3";
+package mesh.dyn.v1;
+
+import "backbone.proto";
+
+message Rpc {
+  bytes signed_rpc_auth = 1;     // canonical Signed<RpcAuth>, including protocol_version and package_digest
+  uint32 protocol_version = 2;   // MUST equal RpcAuth.protocol_version or the frame is BAD_CANONICAL
+  bytes body = 3;                // canonical CBOR of the request body; empty for Probe
+}
+
+enum RefusalReason {
+  REFUSAL_REASON_UNSPECIFIED = 0;
+  // Relay positively confirmed from linearizable members/0 quorum that the
+  // subject's session is live and unfenced, and only its projected auth lease
+  // is absent. Old peers ignore field 4; omitted field 4 decodes to 0.
+  REFUSAL_REASON_AUTH_LEASE_ABSENT_UNFENCED = 1;
+}
+
+message StatusReply {
+  uint32 status = 1;             // DynStatus (B6.3); unknown values are failures
+  uint64 retry_after_ms = 2;
+  bytes body = 3;                // canonical CBOR reply when status is 0 or 33
+  RefusalReason refusal_reason = 4;
+}
+
+service DynJoin {
+  rpc Join(JoinReq) returns (StatusReply);
+}
+
+message JoinReq {
+  bytes signed_rpc_auth = 1;
+  uint32 protocol_version = 2;
+  bytes join_request = 3;        // Signed<JoinRequest>
+  bytes join_token = 4;          // Signed<JoinToken>
+}
+
+service DynSession {
+  rpc Heartbeat(Rpc) returns (StatusReply);
+  rpc Ready(Rpc) returns (StatusReply);
+  rpc PullView(Rpc) returns (StatusReply);   // body names participant; reply body is Signed<TrainerView>
+}
+
+service DynGrant {
+  rpc Issue(Rpc) returns (StatusReply);
+  rpc Complete(Rpc) returns (StatusReply);  // body is B3.9.5; not an unbound map
+  rpc Abandon(Rpc) returns (StatusReply);
+}
+
+service DynTrunk {
+  rpc Contribute(Rpc) returns (StatusReply);
+  rpc QueryRound(Rpc) returns (StatusReply);
+}
+
+service DynBlob {
+  rpc Put(stream mesh.backbone.Frame) returns (StatusReply);   // backbone.Frame; Header fields 30/31 added by package E
+  // Signed CBOR v2 blob-page-get binds accepted head, descriptor CID, page
+  // index/CID and original expiry. Existing bulk cap and cancellation apply.
+  rpc Get(Rpc) returns (stream mesh.backbone.Frame);
+}
+
+service DynPublication {
+  // WIRE-2: control class, canonical body <= 64 KiB, Rpc frame <= 96 KiB.
+  rpc PublishState(Rpc) returns (StatusReply); // {q, heads, boundary, chunk}
+  rpc Ack(Rpc) returns (StatusReply);          // {block, term, epoch, stream_id, seq}
+}
+
+service DynProbe {
+  rpc Probe(Rpc) returns (StatusReply);          // B4.7; body length 0; envelope is the signed RPC
+}
+
+// FIN-SCHEMAFIX-1: canonical closed CBOR control bodies <=65536 bytes;
+// protocol_version remains 1 and equals Signed<RpcAuth>. Bulk is DynBlob.Get.
+// FIN-SCHEMAEND-1: read-request/read-result CBOR v2 add retained issue/work,
+// request-index, sharded clock and lifecycle selectors. RPC framing stays v1.
+service DynRead {
+  rpc Get(Rpc) returns (StatusReply);
+}
+service DynHandoff {
+  rpc Seal(Rpc) returns (StatusReply);
+  rpc Activate(Rpc) returns (StatusReply);
+}
+service DynFAA {
+  rpc Submit(Rpc) returns (StatusReply);
+  rpc Query(Rpc) returns (StatusReply);
+}

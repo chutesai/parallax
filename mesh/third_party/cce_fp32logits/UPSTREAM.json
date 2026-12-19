@@ -1,0 +1,33 @@
+{
+  "package": "cut_cross_entropy",
+  "version": "25.9.3",
+  "repository": "https://github.com/apple/ml-cross-entropy",
+  "commit": "b7a02791b234e187b524fb1dba6a812d521b203a",
+  "python_sources_sha256": "4b830d49e3a56f2e9f9ab2706f54c3add5c5cc7b0b6b98d951fc18a5210cc97a",
+  "python_source_files": 24,
+  "files": {
+    "cce.py": {
+      "upstream_sha256": "6ddd5a31b9a653a2f0b5ee0560b8de0bfe42d48523d12172c3adeb3c0da75c00",
+      "sha256": "7e24a0abe3ce6983f0e64c67b319d903222dc54db5759c5599a33e116aa9870f",
+      "change": "the two kernel imports name this package; no other change"
+    },
+    "cce_backward.py": {
+      "upstream_sha256": "530f4086c0f8b595708055d3e0575253e7328aaa3fa1fa96427f392468027e52",
+      "sha256": "93b553f7f1acad831fcebd1a057ead87a52341247ab36f6d5e490a9334ca1719",
+      "change": "line 182 logit downcast replaced by a comment"
+    },
+    "cce_lse_forward.py": {
+      "upstream_sha256": "09d53533fa5ac65bc60277a7a6b6a3927cbbe7b0f02e64897cb355fded41eaf2",
+      "sha256": "075bb7be4b56b007f3511e526680f48928d9023d4cd8a41fe600df65807ffffa",
+      "change": "line 90 logit downcast replaced by a comment"
+    },
+    "LICENSE": {
+      "upstream_sha256": "4862c77f9bf843ff8fca191ae1d124a94849105dba5891bc33aa934440732600",
+      "sha256": "4862c77f9bf843ff8fca191ae1d124a94849105dba5891bc33aa934440732600",
+      "change": "verbatim (repository root LICENSE)"
+    }
+  },
+  "not_vendored": {
+    "indexed_dot.py": "its line-78 downcast is in _indexed_neg_dot_forward_kernel, which nothing in 25.9.3 calls: the target logit is stored by the LSE forward kernel"
+  }
+}

@@ -1,0 +1,366 @@
+{
+  "artifacts": {
+    "package": "ABSENT",
+    "pxp2p_bin": "ABSENT",
+    "run_object": "ABSENT",
+    "testenv": "ABSENT"
+  },
+  "autonat": {
+    "candidate": "r0",
+    "witnesses": [
+      "r1",
+      "r2"
+    ]
+  },
+  "bounds": {
+    "host_cpu": "UNSEALED",
+    "host_disk": "UNSEALED",
+    "host_memory": "UNSEALED",
+    "recovery_budget": "UNSEALED",
+    "status": "needs seal",
+    "txn_budget": "UNSEALED"
+  },
+  "bridges": [
+    {
+      "address": [
+        [
+          10,
+          88,
+          60,
+          1
+        ],
+        24
+      ],
+      "cidr": [
+        [
+          10,
+          88,
+          60,
+          0
+        ],
+        24
+      ],
+      "cleanup_id": "br:nq-br-in",
+      "id": "nq-br-in",
+      "namespace": "nq-nat"
+    },
+    {
+      "address": [
+        [
+          192,
+          0,
+          2,
+          10
+        ],
+        24
+      ],
+      "cidr": [
+        [
+          192,
+          0,
+          2,
+          0
+        ],
+        24
+      ],
+      "cleanup_id": "br:nq-br-out",
+      "id": "nq-br-out",
+      "namespace": "nq-nat"
+    }
+  ],
+  "cleanup_order": [
+    "proc",
+    "route",
+    "nat",
+    "veth",
+    "bridge",
+    "namespace"
+  ],
+  "host": {
+    "accelerator": "none",
+    "eligible_host_id": null,
+    "production_host": false,
+    "required_isolation": "netns",
+    "required_os": "linux",
+    "seal": "ABSENT"
+  },
+  "id": "t06-isolated",
+  "loopback_as_nat": false,
+  "namespaces": [
+    {
+      "cleanup_id": "ns:nq-nat",
+      "id": "nq-nat",
+      "role": "nat"
+    },
+    {
+      "cleanup_id": "ns:nq-p0",
+      "id": "nq-p0",
+      "role": "participant"
+    },
+    {
+      "cleanup_id": "ns:nq-p1",
+      "id": "nq-p1",
+      "role": "participant"
+    },
+    {
+      "cleanup_id": "ns:nq-r0",
+      "id": "nq-r0",
+      "role": "relay"
+    },
+    {
+      "cleanup_id": "ns:nq-r1",
+      "id": "nq-r1",
+      "role": "relay"
+    },
+    {
+      "cleanup_id": "ns:nq-r2",
+      "id": "nq-r2",
+      "role": "relay"
+    }
+  ],
+  "nat": {
+    "cleanup_ids": [
+      "nat:rule:nq-snat",
+      "nat:chain:nq_t06",
+      "nat:table:nq_t06"
+    ],
+    "inside_cidr": [
+      [
+        10,
+        88,
+        60,
+        0
+      ],
+      24
+    ],
+    "kind": "shared-snat",
+    "masquerade": [
+      192,
+      0,
+      2,
+      10
+    ],
+    "namespace": "nq-nat",
+    "rules": [
+      {
+        "chain": "postrouting",
+        "cleanup_id": "nat:rule:nq-snat",
+        "expr": {
+          "prefix": 24,
+          "saddr": [
+            10,
+            88,
+            60,
+            0
+          ],
+          "snat": [
+            192,
+            0,
+            2,
+            10
+          ]
+        },
+        "family": "nft",
+        "hook": "postrouting",
+        "table": "nq_t06"
+      }
+    ]
+  },
+  "owner_trust": "policy-bound",
+  "participants": [
+    {
+      "api_port": 4211,
+      "authenticated": true,
+      "cert": "seal/participants/p0/role-cert.cbor",
+      "id": "p0",
+      "inside": [
+        10,
+        88,
+        60,
+        10
+      ],
+      "namespace": "nq-p0",
+      "operator_id": "op-p0",
+      "peer_id_hex": "0024080112201000000000000000000000000000000000000000000000000000000000000000",
+      "role": "participant",
+      "snat_source": [
+        192,
+        0,
+        2,
+        10
+      ],
+      "status_port": 8787
+    },
+    {
+      "api_port": 4212,
+      "authenticated": true,
+      "cert": "seal/participants/p1/role-cert.cbor",
+      "id": "p1",
+      "inside": [
+        10,
+        88,
+        60,
+        11
+      ],
+      "namespace": "nq-p1",
+      "operator_id": "op-p1",
+      "peer_id_hex": "0024080112201100000000000000000000000000000000000000000000000000000000000000",
+      "role": "participant",
+      "snat_source": [
+        192,
+        0,
+        2,
+        10
+      ],
+      "status_port": 8788
+    }
+  ],
+  "production_endpoints": false,
+  "purpose": "test-only",
+  "r5_required": false,
+  "relays": [
+    {
+      "api_port": 14210,
+      "cert": "seal/relays/r0/role-cert.cbor",
+      "id": "r0",
+      "listen": [
+        192,
+        0,
+        2,
+        21
+      ],
+      "namespace": "nq-r0",
+      "operated_by": "us",
+      "operator_id": "op-r0",
+      "peer_id_hex": "0024080112202000000000000000000000000000000000000000000000000000000000000000",
+      "port": 4210,
+      "role": "relay"
+    },
+    {
+      "api_port": 14211,
+      "cert": "seal/relays/r1/role-cert.cbor",
+      "id": "r1",
+      "listen": [
+        192,
+        0,
+        2,
+        22
+      ],
+      "namespace": "nq-r1",
+      "operated_by": "us",
+      "operator_id": "op-r1",
+      "peer_id_hex": "0024080112202100000000000000000000000000000000000000000000000000000000000000",
+      "port": 4210,
+      "role": "relay"
+    },
+    {
+      "api_port": 14212,
+      "cert": "seal/relays/r2/role-cert.cbor",
+      "id": "r2",
+      "listen": [
+        192,
+        0,
+        2,
+        23
+      ],
+      "namespace": "nq-r2",
+      "operated_by": "us",
+      "operator_id": "op-r2",
+      "peer_id_hex": "0024080112202200000000000000000000000000000000000000000000000000000000000000",
+      "port": 4210,
+      "role": "relay"
+    }
+  ],
+  "schema": "dyn-netqual-topology-v1",
+  "ssh": false,
+  "sudo_on_planner": false,
+  "third_party_relays": false,
+  "trust_inferred": false,
+  "veths": [
+    {
+      "address": [
+        [
+          10,
+          88,
+          60,
+          10
+        ],
+        24
+      ],
+      "bridge": "nq-br-in",
+      "cleanup_id": "veth:nq-v-p0",
+      "id": "nq-v-p0",
+      "namespace": "nq-p0",
+      "peer": "nq-p-p0",
+      "peer_namespace": "nq-nat"
+    },
+    {
+      "address": [
+        [
+          10,
+          88,
+          60,
+          11
+        ],
+        24
+      ],
+      "bridge": "nq-br-in",
+      "cleanup_id": "veth:nq-v-p1",
+      "id": "nq-v-p1",
+      "namespace": "nq-p1",
+      "peer": "nq-p-p1",
+      "peer_namespace": "nq-nat"
+    },
+    {
+      "address": [
+        [
+          192,
+          0,
+          2,
+          21
+        ],
+        24
+      ],
+      "bridge": "nq-br-out",
+      "cleanup_id": "veth:nq-v-r0",
+      "id": "nq-v-r0",
+      "namespace": "nq-r0",
+      "peer": "nq-p-r0",
+      "peer_namespace": "nq-nat"
+    },
+    {
+      "address": [
+        [
+          192,
+          0,
+          2,
+          22
+        ],
+        24
+      ],
+      "bridge": "nq-br-out",
+      "cleanup_id": "veth:nq-v-r1",
+      "id": "nq-v-r1",
+      "namespace": "nq-r1",
+      "peer": "nq-p-r1",
+      "peer_namespace": "nq-nat"
+    },
+    {
+      "address": [
+        [
+          192,
+          0,
+          2,
+          23
+        ],
+        24
+      ],
+      "bridge": "nq-br-out",
+      "cleanup_id": "veth:nq-v-r2",
+      "id": "nq-v-r2",
+      "namespace": "nq-r2",
+      "peer": "nq-p-r2",
+      "peer_namespace": "nq-nat"
+    }
+  ]
+}

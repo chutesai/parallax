@@ -1,0 +1,95 @@
+{
+  "shape": "fine3_p2_e8_k2_f1024",
+  "production_eligible": false,
+  "data_source": "tile_exporter",
+  "execution_profile": "production",
+  "allowed_capacity_classes": [
+    "m5max-128",
+    "spark-gb10-128"
+  ],
+  "rank_count": 1,
+  "optimized_recipe": true,
+  "ordered_reductions": false,
+  "native_owner_layout": "native-owner-grid-v2",
+  "max_nodes": 1000,
+  "trunk_authority": "legacy_home",
+  "legacy_trunk_home": {
+    "successor_profile": "eight-bee-successor-v4",
+    "n_homes": 3,
+    "n_fragments": 24,
+    "router_family": true,
+    "gdn2_scalar_sync": "trunk_avg",
+    "expert_lane": true,
+    "auth_mode": "fleet_ed25519",
+    "install_mode": "safe_point_journaled",
+    "checkpoint_every_steps": 40,
+    "checkpoint_min_free_gib": 20,
+    "small_fleet_cohort": true,
+    "run_epoch": 0,
+    "max_tokens_per_step": 16384
+  },
+  "geometry": {
+    "layers": 2,
+    "experts": 8,
+    "B": 2,
+    "slots": 16
+  },
+  "state_paging": {
+    "v": 4,
+    "format": "native-block-state-v1",
+    "max_state_bytes": 536870912,
+    "page_bytes": 524288
+  },
+  "native_faa_paging": {
+    "v": 1,
+    "mode": "canonical-faa-pages-v1",
+    "page_bytes": 524288,
+    "max_state_bytes": 269484032
+  },
+  "native_departure": {
+    "v": 2,
+    "mode": "original-native-drain-source-clock-v2"
+  },
+  "m_min": 1,
+  "reserve": 1,
+  "corpus": {
+    "seq_len": 4096,
+    "tile_tokens": 65536,
+    "part_tokens": 65536,
+    "shard_tokens_per_node": 8388608
+  },
+  "timing": {
+    "T_hb": 10000,
+    "T_hb_max": 30000,
+    "T_rank": 1200000,
+    "T_coll": 1200000,
+    "session_ttl": 1500000,
+    "T_reconnect": 30000,
+    "T_ready": 1500000,
+    "T_open_max": 1800000,
+    "T_observe": 120000
+  },
+  "limits": {
+    "rpc_query_deadline_ms": 120000,
+    "rpc_submit_deadline_ms": 120000
+  },
+  "credential_validity": {
+    "v": 1,
+    "cert_ttl_ms": 86400000,
+    "role_ttl_ms": 86400000,
+    "qualification_ttl_ms": 86400000,
+    "join_token_ttl_ms": 86400000,
+    "nas_exporter_ttl_ms": 86400000
+  },
+  "native_lr_schedule": {
+    "_comment": "Short warm-up for two-Spark acceptance (~2x 1600 tok/s = 3200 tok/s): 1,048,576-token warm-up (~2 grants/Spark) reaches full 6e-4 peak LR well inside a 300-step run so falling loss is meaningful evidence of optimization.",
+    "v": 1,
+    "warmup_tokens": 1048576,
+    "ladder_boundaries": [20000000, 40000000],
+    "rung_lrs": ["0.0006", "0.0003", "0.00015"],
+    "group_peak_lrs": {
+      "base": "0.0006"
+    },
+    "join_ramp_steps": 0
+  }
+}
