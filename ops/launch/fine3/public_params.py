@@ -154,6 +154,9 @@ class PublicParamsServer(_ThreadedHTTPServer):
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(certfile=str(tls_cert_path), keyfile=str(tls_key_path))
+        from mesh.runtime.backbone import pq_kex as _pq_kex
+        # The mode comes from the run object this server just verified and serves.
+        _pq_kex.apply_to_context(ctx, mode=_pq_kex.mode_from_run_object(ro_body), what="public-params server")
         self.socket = ctx.wrap_socket(self.socket, server_side=True)
 
 
@@ -194,8 +197,15 @@ class _PublicParamsHandler(http.server.BaseHTTPRequestHandler):
         self._send(404, b'{"error":"not found"}')
 
 
-def _fetch_one_url(url: str, *, timeout_s: float) -> tuple[bytes, bytes]:
-    """Fetch ``/v1/public-params`` over TLS, returning ``(peer_cert_der, body_bytes)``."""
+def _fetch_one_url(url: str, *, timeout_s: float, observed: dict[str, Any] | None = None) -> tuple[bytes, bytes]:
+    """Fetch ``/v1/public-params`` over TLS, returning ``(peer_cert_der, body_bytes)``.
+
+    This is a FIRST CONTACT: the caller has pins and no run object yet, so it cannot know the
+    sealed ``transport_security.pq_kex``. The connection is made with the library's own offer
+    and its key exchange group is written to ``observed["group"]`` (None when this runtime
+    cannot tell); the caller judges it once the fetched run object is verified. The only bytes
+    this function sends are the TLS handshake and ``GET /v1/public-params`` with a Host header.
+    """
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https":
         raise PublicParamsError(f"public-params URL must use https://, got {url!r}")
@@ -208,9 +218,15 @@ def _fetch_one_url(url: str, *, timeout_s: float) -> tuple[bytes, bytes]:
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
+    from mesh.runtime.backbone import pq_kex as _pq_kex
+    # the process-wide mode when one is installed (a trusted process that re-fetches), and in
+    # every case a context whose connections report their group
+    _pq_kex.observing_context(_pq_kex.apply_to_context(ctx, what=f"public-params fetch from {url}"))
     conn = http.client.HTTPSConnection(host, port, timeout=float(timeout_s), context=ctx)
     try:
         conn.connect()
+        if observed is not None:
+            observed["group"] = _pq_kex.negotiated_group(conn.sock) if conn.sock is not None else None
         peer_der = conn.sock.getpeercert(binary_form=True) if conn.sock is not None else b""
         if not peer_der:
             raise PublicParamsError(f"no TLS peer certificate presented by {url}")
@@ -240,6 +256,10 @@ def fetch_and_verify_public_params(
       3. The TLS peer certificate presented on the wire was directly issued by ``tls_ca_pem``.
       4. ``run-object.cbor`` Ed25519 signature verifies under ``root_pub``.
       5. ``cluster_public.run_id`` and ``cluster_public.run_genesis_id`` match signed ``run-object.cbor``.
+      6. If the verified run object seals ``transport_security.pq_kex=required``: the connection it
+         was fetched on used the hybrid group, else ``REFUSED_PQ_KEX_REQUIRED`` (or
+         ``REFUSED_PQ_KEX_RUNTIME`` when this runtime cannot tell). Nothing fetched is written or
+         returned, and no other relay is tried: a relay of such a run is never classical-only.
     """
     expected_root_pin = str(trust_root_sha256 or "").strip().lower()
     if len(expected_root_pin) != 64:
@@ -253,8 +273,9 @@ def fetch_and_verify_public_params(
         url = str(raw_url or "").strip().rstrip("/")
         if not url:
             continue
+        seen: dict[str, Any] = {}
         try:
-            peer_der, body = _fetch_one_url(url, timeout_s=timeout_s)
+            peer_der, body = _fetch_one_url(url, timeout_s=timeout_s, observed=seen)
         except Exception as exc:
             errors.append(f"{url}: {exc}")
             continue
@@ -296,6 +317,14 @@ def fetch_and_verify_public_params(
         except Exception as exc:
             raise PublicParamsError(f"verification failed for {url}: {exc}") from None
 
+        # First-contact rule: the run object is verified now, so its sealed key exchange mode
+        # is known; the connection that carried it is judged before anything is kept.
+        from mesh.runtime.backbone import pq_kex as _pq_kex
+        try:
+            _pq_kex.first_contact_check(seen.get("group"), ro_body, f"the public-params fetch from {url}")
+        except _pq_kex.PqKexRefused as exc:
+            raise PublicParamsError(str(exc)) from None
+
         if out_trust_dir is not None:
             tdir = Path(out_trust_dir)
             tdir.mkdir(parents=True, exist_ok=True)
@@ -319,6 +348,7 @@ def fetch_and_verify_public_params(
             "tls_ca_sha256": ca_sha,
             "run_object_bytes": ro_bytes,
             "run_object_body": ro_body,
+            "kex_group": seen.get("group"),
         }
 
     raise PublicParamsError(f"all public-params relays failed: {'; '.join(errors)}")

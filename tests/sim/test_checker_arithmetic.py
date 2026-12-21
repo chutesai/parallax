@@ -1,4 +1,4 @@
-"""The independent checker's own arithmetic against the trunk home's, value by value (label lane-check).
+"""The independent checker's own arithmetic against the trunk home's, value by value (label an internal lane).
 
 Two places where the checker computed a number the home also computes, by another route, and got other
 last bits. Neither is a guard decision; both feed what is folded.
@@ -30,7 +30,7 @@ from mesh.runtime.trunk_syncer import merge as M
 from ops.a1 import genesis_manifest as gm
 from scripts import trunk_independent_oracle as KIT
 
-RUN_ID = "fx-check-arithmetic"
+RUN_ID = "check-arithmetic"
 TOKENS = 24 * 4096
 DECODERS = {"simulator": O._decode_csrc_to_sparse_coords, "kit": KIT._decode_csrc_to_sparse_coords}
 NORMS = {"simulator": O._f64_norm, "kit": KIT._f64_norm}

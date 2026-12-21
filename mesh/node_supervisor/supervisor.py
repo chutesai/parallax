@@ -80,6 +80,7 @@ from mesh.node_supervisor.self_check import (
     system_clock_status,
     native_hardware_report,
 )
+from mesh.node_supervisor import phase_says as _phase_says
 from mesh.node_supervisor.status_codes import (
     ConfigError,
     FirstContactError,
@@ -139,6 +140,23 @@ class SupervisorConfig:
     capacity_class: str | None = None
     backend: str | None = None
     bootstrap_fallbacks: tuple[str, ...] = ()
+    # Local to this node, never sealed. How many times in all the sidecar is started in one boot
+    # when it leaves at start with the retryable status: 1 (the default) is the behaviour of
+    # every tree before, nothing is started again and the start ends at its boot deadline, but
+    # the exit is said at once. Above 1 the wait doubles from the back-off, and after the last
+    # start the supervisor exits SIDECAR_EXIT so that a service manager starts it again.
+    sidecar_start_attempts: int = 1
+    sidecar_start_backoff_s: float = 2.0
+    # Opening the rank bridge validates the run once more and then requires that the head held
+    # is still the one it started from. The relays sign a head every few seconds: on a busy host
+    # the head moves first and the start ends HEAD_BELOW_FLOOR. Local to this node: how many times
+    # in all that validation is made when it ends that way. 1 (the default) is the behaviour of
+    # every tree before.
+    rank_bridge_attempts: int = 1
+    # After the boot is accepted every rank process must exist within this time (plus the
+    # stagger between ranks). Otherwise the supervisor exits RANK_FAILED: it never waits
+    # without end with no training process.
+    rank_launch_deadline_s: float = 300.0
 
 
 @dataclass(frozen=True, init=False)
@@ -488,6 +506,122 @@ def _free_port() -> int:
         sock.close()
 
 
+def _sidecar_exit_reason(volume: Path, code: int) -> str:
+    """What the sidecar said when it left: the last ``parallax_exit`` line of its log."""
+    said = "the sidecar printed no exit line"
+    try:
+        lines = (volume / "logs" / "pxp2p.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        lines = []
+    for line in reversed(lines[-200:]):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("event") == "parallax_exit":
+            said = f"status={row.get('status')} detail={str(row.get('detail'))[:200]!r}"
+            break
+    return f"code={code} {said}"
+
+
+def _unrecorded_children(known: set[int]) -> list[int]:
+    """Direct children of this process that no list of ours holds.
+
+    A launch that never returned (a child that stopped between fork and exec) leaves such a
+    process: it is ours, nothing records it, and it would outlive the supervisor.
+    """
+    import shutil
+    try:
+        out = subprocess.check_output([shutil.which("ps") or "/bin/ps", "-ax", "-o", "pid=,ppid="],
+                                      text=True, stderr=subprocess.DEVNULL, timeout=5, close_fds=False)
+    except (subprocess.SubprocessError, OSError):
+        return []
+    mine = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit() and int(parts[1]) == os.getpid():
+            if int(parts[0]) not in known:
+                mine.append(int(parts[0]))
+    return mine
+
+
+def _end_unrecorded_children(known: set[int], log: Callable[[str], None]) -> None:
+    for pid in _unrecorded_children(known):
+        try:
+            os.kill(pid, signal.SIGKILL)
+            log(f"ended unrecorded child pid={pid} (a launch that never returned)")
+        except OSError:
+            pass
+
+
+def _dump_stacks(volume: Path, title: str) -> None:
+    """Every thread's Python stack, appended to logs/supervisor_stacks.log (evidence for a stuck launch)."""
+    import faulthandler
+    try:
+        with (volume / "logs" / "supervisor_stacks.log").open("a", encoding="utf-8") as handle:
+            handle.write(f"=== {title} at {time.time():.3f} ===\n")
+            handle.flush()
+            faulthandler.dump_traceback(file=handle, all_threads=True)
+    except (OSError, ValueError, RuntimeError):
+        pass
+
+
+# Replaced by tests that run the supervisor inside the test process.
+_hard_exit = os._exit
+
+
+def _open_rank_bridge_while_the_head_holds(open_bridge, boot_ctx, result, *, attempts: int, stop, say):
+    """Open the rank bridge; when the node asks for it, again if the head moved meanwhile.
+
+    The bridge's opening validates the authenticated run once more and refuses with
+    HEAD_BELOW_FLOOR when the head it holds at the end is not the head it started from. Each
+    attempt is that whole validation against the head current at its start: nothing is skipped
+    and nothing is carried over. Any other refusal, the last attempt's, and every refusal at the
+    default of one attempt, is raised as before.
+    """
+    attempts = max(1, int(attempts))
+    for attempt in range(1, attempts + 1):
+        try:
+            return open_bridge(boot_ctx, result)
+        except DynError as exc:
+            if exc.status is not DynStatus.HEAD_BELOW_FLOOR or attempt >= attempts or stop.is_set():
+                raise
+            if say is not None:
+                say(f"RANK_BRIDGE_HEAD_MOVED attempt={attempt}/{attempts}: the head moved while the run was "
+                    f"validated again ({exc}); validating again")
+            if stop.wait(0.5):
+                raise
+
+
+def _start_launch_guard(supervisor_pid: int, volume: Path, seconds: float, group_pids: list[int]):
+    """Start mesh/node_supervisor/launch_guard.py (see there). ``None`` when it cannot be started:
+    the supervisor's own bound still holds then."""
+    guard = Path(__file__).with_name("launch_guard.py")
+    try:
+        # absolute executable, close_fds=False, no cwd, no new session: posix_spawn, never fork
+        return subprocess.Popen(
+            [sys.executable, "-I", "-S", str(guard), str(supervisor_pid), str(volume), f"{seconds:.1f}",
+             str(int(SupervisorExit.RANK_FAILED)), *[str(pid) for pid in group_pids]],
+            stdin=subprocess.DEVNULL, close_fds=False)
+    except (OSError, ValueError):
+        return None
+
+
+def _end_launch_guard(box: dict) -> None:
+    guard = box.get("proc")
+    box["proc"] = None
+    if guard is None:
+        return
+    try:
+        guard.terminate()
+        guard.wait(timeout=5)
+    except Exception:
+        try:
+            guard.kill()
+        except Exception:
+            pass
+
+
 def _write_exit(volume: Path, decision: dict, phase: str) -> None:
     if not volume.is_dir():
         return
@@ -497,6 +631,9 @@ def _write_exit(volume: Path, decision: dict, phase: str) -> None:
         "code": decision["code"],
         "phase": phase,
     }
+    if decision.get("named"):
+        # the two exits that used to be waits without end carry their reason in the file as well
+        payload["reason"] = decision.get("reason", "")
     raw = json.dumps(payload).encode("utf-8")
     tmp = volume / "supervisor_exit.json.tmp"
     target = volume / "supervisor_exit.json"
@@ -863,6 +1000,8 @@ def run_supervisor(config: SupervisorConfig, *, dependencies: Dependencies | Non
     capture = None
     stopped_sessions: set[int] = set()
     session_lock = threading.Lock()
+    exited = threading.Event()
+    launch_guard: dict = {"proc": None}
 
     def stop_session_once(session):
         if session is None:
@@ -900,9 +1039,12 @@ def run_supervisor(config: SupervisorConfig, *, dependencies: Dependencies | Non
 
     def on_signal(signum: int, _frame: object) -> None:
         signaled["hit"] = True
+        signaled.setdefault("signum", int(signum))
+        signaled.setdefault("at", time.monotonic())
         stop.set()
         cancel.set()
 
+    narrator = _phase_says.start_for_supervisor(state, lambda: log, config, signaled)  # operations lane: says the phase; reads only
     try:
         digest_text, digest_raw, image_class = _validate(config)
         config.volume.mkdir(parents=True, exist_ok=True)
@@ -1062,63 +1204,93 @@ def run_supervisor(config: SupervisorConfig, *, dependencies: Dependencies | Non
         boot_box: dict = {}
         boot_done = threading.Event()
 
-        def _run_boot() -> None:
+        def _run_boot(box: dict, done: threading.Event) -> None:
             try:
-                boot_box["result"] = deps.boot.boot(boot_ctx)
+                box["result"] = deps.boot.boot(boot_ctx)
                 if cancel.is_set():
-                    session = getattr(boot_box['result'], '_participant_session', None)
+                    session = getattr(box['result'], '_participant_session', None)
                     stop_session_once(session)
             except BaseException as exc:  # noqa: BLE001 — re-raised on the supervisor thread
-                boot_box["exc"] = exc
+                box["exc"] = exc
             finally:
                 # Recorded before the event so the waiter never observes completion
                 # without a timestamp. A timestamp past the deadline is a miss.
-                boot_box["finished_at"] = time.monotonic()
-                boot_done.set()
+                box["finished_at"] = time.monotonic()
+                done.set()
 
-        threading.Thread(target=_run_boot, name="parallax-boot", daemon=True).start()
-        while not boot_done.is_set():
-            if stop.is_set():
-                break
-            if time.monotonic() >= deadline:
-                break
-            if bootstrap_others and _sidecar_first_contact_failed(sidecar, config.volume):
-                # The chosen bootstrap candidate accepted no first contact and the sidecar has exited: the
-                # boot would wait on a dead sidecar until its deadline. Start the sidecar again with the
-                # next candidate, on the same control port (the boot keeps asking there); the deadline
-                # of this start is not moved.
-                bootstrap_passed_over.append(effective_bootstrap)
-                effective_bootstrap = bootstrap_others.pop(0)
-                line = (f"BOOTSTRAP_CANDIDATE_PASSED_OVER {bootstrap_passed_over[-1]} did not answer the sidecar's "
-                        f"first contact; sidecar started again with {effective_bootstrap} "
-                        f"({len(bootstrap_others)} more candidate(s))")
-                if log:
+        threading.Thread(target=_run_boot, args=(boot_box, boot_done), name="parallax-boot", daemon=True).start()
+        # The sidecar is watched while the boot waits for it. One that leaves at start used to
+        # leave the boot asking a dead port until the boot deadline, with nothing said. Now its
+        # exit is said at once (log, stderr, status). Whether it is started again:
+        #  - a run that seals outage.start_relay_majority has its own two rules below (a silent
+        #    candidate is passed over, a first fetch answered "not now" is tried again): they
+        #    come first and are untouched;
+        #  - otherwise only where this node asks for it (sidecar_start_attempts above 1, local,
+        #    never sealed): a bounded number of starts with a growing wait, then SIDECAR_EXIT.
+        #    At the default (1) nothing is started again and the start ends at its boot deadline
+        #    exactly as before.
+        sidecar_starts = 1
+        sidecar_gave_up = ""
+        sidecar_attempts = max(1, int(config.sidecar_start_attempts))
+        def _boot_again_if_it_ended_on_the_dead_sidecar() -> None:
+            nonlocal boot_box, boot_done
+            if boot_done.is_set() and "exc" in boot_box:
+                # the boot ended on the dead sidecar: it runs again against the new one
+                boot_box, boot_done = {}, threading.Event()
+                threading.Thread(target=_run_boot, args=(boot_box, boot_done), name="parallax-boot",
+                                 daemon=True).start()
+
+        # A sidecar that has left before the boot returned is SAID once (log, stderr, status), whoever starts
+        # the next one, and then judged in this order:
+        #  1. sealed outage.start_relay_majority, the chosen candidate did not answer the first contact
+        #     and another candidate is configured: the next candidate (no pause, not counted below);
+        #  2. sealed outage.start_relay_majority, the relay answered the first fetch "not now": the
+        #     same or the next candidate after a short pause, at most FIRST_FETCH_RETRIES times;
+        #  3. every other exit: only where this node asks for it (sidecar_start_attempts above 1, a local
+        #     option that is OFF and that no launcher sets: ruling 1 with design ruling, the restart of
+        #     a dead sidecar is governed by the sealed rules only): a retryable status is started again a
+        #     bounded number of times with a growing wait, then the supervisor exits SIDECAR_EXIT. At the
+        #     default nothing is started again and the start ends at its boot deadline (TIMEOUT), as before.
+        # A boot that ended on a dead sidecar runs again after any restart. The boot deadline is never moved.
+        sidecar_named_pid = None
+        while True:
+            sidecar_code = sidecar.poll()
+            if sidecar_code is not None and "result" not in boot_box and not stop.is_set():
+                if time.monotonic() >= deadline:
+                    break
+                sealed_rule_applies = (
+                    (bool(bootstrap_others) and _sidecar_first_contact_failed(sidecar, config.volume))
+                    or (first_fetch_retries_left > 0 and _sidecar_first_fetch_unavailable(sidecar, config.volume)))
+                said_now = sidecar_named_pid != sidecar.pid
+                if said_now:
+                    # said once for each sidecar that has left, whoever starts the next one
+                    sidecar_named_pid = sidecar.pid
+                    said = _sidecar_exit_reason(config.volume, sidecar_code)
+                    retryable = sidecar_code == int(DynStatus.RETRY_UNAVAILABLE)
+                    again = (not sealed_rule_applies) and retryable and sidecar_starts < sidecar_attempts
+                    wait_s = min(30.0, float(config.sidecar_start_backoff_s) * (2 ** (sidecar_starts - 1)))
+                    wait_s = max(0.0, min(wait_s, deadline - time.monotonic()))
+                    what_next = (
+                        "the sealed start rule decides" if sealed_rule_applies else
+                        f"starting it again in {wait_s:.1f}s" if again else
+                        "not started again (sidecar_start_attempts is 1): this start ends at its boot deadline"
+                        if sidecar_attempts == 1 else
+                        "not retryable" if not retryable else "attempts used up")
+                    line = f"SIDECAR_EXIT_AT_START attempt={sidecar_starts}/{sidecar_attempts} {said} {what_next}"
                     log(line)
-                print(line, file=sys.stderr, flush=True)
-                sidecar.close_log()
-                sidecar = deps.start_sidecar(_sidecar_launch(effective_bootstrap))
-                with procs_lock:
-                    groups.append(_capture_group(sidecar.pid))
-            elif first_fetch_retries_left > 0 and _sidecar_first_fetch_unavailable(sidecar, config.volume):
-                # The relay answered the sidecar's first fetch with "not now" (its head withheld) and the
-                # sidecar, which has no saved state, has exited: the boot would wait on a dead sidecar until
-                # its deadline, as a learner that launched no rank. After a short pause the sidecar is
-                # started again, with the next candidate when there is one (the passed one goes to the end
-                # of the list), on the same control port; the deadline of this start is not moved.
-                now = time.monotonic()
-                if first_fetch_retry_at == 0.0:
-                    first_fetch_retry_at = now + FIRST_FETCH_RETRY_PAUSE_S
-                elif now >= first_fetch_retry_at:
-                    first_fetch_retry_at = 0.0
-                    first_fetch_retries_left -= 1
-                    first_fetch_retried += 1
-                    previous = effective_bootstrap
-                    if bootstrap_others:
-                        bootstrap_others.append(effective_bootstrap)
-                        effective_bootstrap = bootstrap_others.pop(0)
-                    line = (f"FIRST_FETCH_UNAVAILABLE_TRIED_AGAIN {previous} answered the sidecar's first fetch "
-                            f"RETRY_UNAVAILABLE; sidecar started again with {effective_bootstrap} "
-                            f"(attempt {first_fetch_retried + 1}, {first_fetch_retries_left} more)")
+                    print(line, file=sys.stderr, flush=True)
+                    state.add_error(line)
+                    state.update(sidecar_start=dict(attempt=sidecar_starts, attempts=sidecar_attempts,
+                                                    code=sidecar_code, said=said, retrying=again))
+                if bootstrap_others and _sidecar_first_contact_failed(sidecar, config.volume):
+                    # The chosen bootstrap candidate accepted no first contact and the sidecar has exited: the
+                    # boot would wait on a dead sidecar until its deadline. Start the sidecar again with the
+                    # next candidate, on the same control port (the boot keeps asking there).
+                    bootstrap_passed_over.append(effective_bootstrap)
+                    effective_bootstrap = bootstrap_others.pop(0)
+                    line = (f"BOOTSTRAP_CANDIDATE_PASSED_OVER {bootstrap_passed_over[-1]} did not answer the sidecar's "
+                            f"first contact; sidecar started again with {effective_bootstrap} "
+                            f"({len(bootstrap_others)} more candidate(s))")
                     if log:
                         log(line)
                     print(line, file=sys.stderr, flush=True)
@@ -1126,13 +1298,70 @@ def run_supervisor(config: SupervisorConfig, *, dependencies: Dependencies | Non
                     sidecar = deps.start_sidecar(_sidecar_launch(effective_bootstrap))
                     with procs_lock:
                         groups.append(_capture_group(sidecar.pid))
+                    _boot_again_if_it_ended_on_the_dead_sidecar()
+                    continue
+                if first_fetch_retries_left > 0 and _sidecar_first_fetch_unavailable(sidecar, config.volume):
+                    # The relay answered the sidecar's first fetch with "not now" (its head withheld) and the
+                    # sidecar, which has no saved state, has exited. After a short pause the sidecar is
+                    # started again, with the next candidate when there is one (the passed one goes to the end
+                    # of the list), on the same control port.
+                    now = time.monotonic()
+                    if first_fetch_retry_at == 0.0:
+                        first_fetch_retry_at = now + FIRST_FETCH_RETRY_PAUSE_S
+                    elif now >= first_fetch_retry_at:
+                        first_fetch_retry_at = 0.0
+                        first_fetch_retries_left -= 1
+                        first_fetch_retried += 1
+                        previous = effective_bootstrap
+                        if bootstrap_others:
+                            bootstrap_others.append(effective_bootstrap)
+                            effective_bootstrap = bootstrap_others.pop(0)
+                        line = (f"FIRST_FETCH_UNAVAILABLE_TRIED_AGAIN {previous} answered the sidecar's first fetch "
+                                f"RETRY_UNAVAILABLE; sidecar started again with {effective_bootstrap} "
+                                f"(attempt {first_fetch_retried + 1}, {first_fetch_retries_left} more)")
+                        if log:
+                            log(line)
+                        print(line, file=sys.stderr, flush=True)
+                        sidecar.close_log()
+                        sidecar = deps.start_sidecar(_sidecar_launch(effective_bootstrap))
+                        with procs_lock:
+                            groups.append(_capture_group(sidecar.pid))
+                        _boot_again_if_it_ended_on_the_dead_sidecar()
+                        continue
+                    stop.wait(min(0.05, max(0.0, deadline - time.monotonic())))
+                    continue
+                if said_now and not sealed_rule_applies and sidecar_attempts > 1:
+                    # the node's local option (off by default, set by no launcher)
+                    if not again:
+                        sidecar_gave_up = line
+                        break
+                    if stop.wait(wait_s):
+                        break
+                    sidecar.close_log()
+                    sidecar = deps.start_sidecar(_sidecar_launch(effective_bootstrap))
+                    sidecar_starts += 1
+                    with procs_lock:
+                        groups.append(_capture_group(sidecar.pid))
+                    log(f"SIDECAR_STARTED_AGAIN attempt={sidecar_starts}/{sidecar_attempts} pid={sidecar.pid}")
+                    _boot_again_if_it_ended_on_the_dead_sidecar()
+                    continue
+            if boot_done.is_set():
+                break
+            if stop.is_set():
+                break
+            if time.monotonic() >= deadline:
+                break
             remaining = deadline - time.monotonic()
             boot_done.wait(min(0.05, max(0.0, remaining)))
         finished = boot_box.get("finished_at")
         # [DECISION] Completion after deadline_monotonic is TIMEOUT even when the
         # worker has already stored a result. SIGTERM still exits 0. Do not join.
         late = not isinstance(finished, float) or finished > deadline
-        if stop.is_set() or late:
+        if sidecar_gave_up:
+            cancel.set()
+            if decide("sidecar", "SIDECAR_EXIT", int(SupervisorExit.SIDECAR_EXIT), reason=sidecar_gave_up):
+                decision["named"] = True
+        elif stop.is_set() or late:
             cancel.set()
             if stop.is_set():
                 if not decision["set"]:
@@ -1176,6 +1405,61 @@ def run_supervisor(config: SupervisorConfig, *, dependencies: Dependencies | Non
                     "outage.start_relay_majority")
             _accept_boot(result, token, config, clock, image_class, clock_judged=clock_judged,
                          clock_deferred=clock_deferred)
+            launch_limit_s = float(config.rank_launch_deadline_s) + float(config.stagger_s) * max(
+                0, int(config.rank_count) - 1)
+
+            hard_exit_wait_s = max(15.0, 3 * float(config.sigkill_grace_s) + float(config.stagger_s) + 5.0)
+            # A thread stuck while it holds the interpreter lock stops the watching thread below
+            # too. The guard is a process outside: it ends the supervisor when even that fails.
+            launch_guard["proc"] = _start_launch_guard(
+                os.getpid(), config.volume, launch_limit_s + hard_exit_wait_s + 20.0, [sidecar.pid])
+
+            def _watch_launch() -> None:
+                # From the accepted boot until every rank process exists. Everything in between
+                # (backend choice, hardware report, rank bridge, the launch itself) is covered,
+                # whichever thread it runs on.
+                end = time.monotonic() + launch_limit_s
+                while time.monotonic() < end:
+                    if stop.wait(0.2):
+                        return
+                    with procs_lock:
+                        if len(rank_procs) >= int(config.rank_count):
+                            _end_launch_guard(launch_guard)
+                            return
+                with procs_lock:
+                    have = len(rank_procs)
+                reason = (f"no rank launched: {have}/{int(config.rank_count)} rank processes "
+                          f"{launch_limit_s:.0f}s after the boot was accepted "
+                          f"(phase={state.snapshot().get('phase')}, launcher_started={launcher is not None})")
+                _dump_stacks(config.volume, reason)
+                if not decide("rank", "RANK_FAILED", int(SupervisorExit.RANK_FAILED), reason=reason):
+                    return
+                decision["named"] = True
+                for sink in (state.add_error, log, lambda text: print(text, file=sys.stderr, flush=True)):
+                    try:
+                        sink(f"RANK_FAILED: {reason}")
+                    except Exception:
+                        pass
+                # The ordinary exit path runs when the supervisor's own thread is free. One that is
+                # itself stuck cannot run it: end what is recorded and leave with the same status.
+                if exited.wait(hard_exit_wait_s):
+                    return
+                try:
+                    with procs_lock:
+                        pids = [proc.pid for proc in rank_procs]
+                        owned = list(groups)
+                    if sidecar is not None:
+                        pids.append(sidecar.pid)
+                    stop_pids(pids, config.sigkill_grace_s, lambda _line: None, groups=owned)
+                    _end_unrecorded_children(set(pids), log)
+                    log(f"parallax-supervisor-exit class=rank status=RANK_FAILED code={int(SupervisorExit.RANK_FAILED)} "
+                        f"reason={reason} (the supervisor's own thread did not return)")
+                    _write_exit(config.volume, decision, "stopping")
+                finally:
+                    _end_launch_guard(launch_guard)
+                    _hard_exit(int(SupervisorExit.RANK_FAILED))
+
+            threading.Thread(target=_watch_launch, name="parallax-launch-watch", daemon=True).start()
             log(_relay_clock_line(result, clock_deferred))
             policy, ro = (authenticated_target(config, result, image_class, boot_ctx)
                           if config.policy_version == 2 else (_requested_policy(config), None))
@@ -1220,7 +1504,9 @@ def run_supervisor(config: SupervisorConfig, *, dependencies: Dependencies | Non
             private = getattr(identity, 'seed', b'')
             rank_secrets = (*channel.secret_blobs(), token, private)
             if config.policy_version == 2 and deps.open_rank_bridge is not None:
-                bridge = deps.open_rank_bridge(boot_ctx, result)
+                bridge = _open_rank_bridge_while_the_head_holds(
+                    deps.open_rank_bridge, boot_ctx, result, attempts=int(config.rank_bridge_attempts),
+                    stop=stop, say=log)
             elif config.policy_version == 2:
                 raise ConfigError('participant duplex bridge is not mounted')
             departure = _drain_lifecycle(bridge)
@@ -1335,6 +1621,7 @@ def run_supervisor(config: SupervisorConfig, *, dependencies: Dependencies | Non
         # from this finally's own finally.
         phase = "stopping"
         try:
+            _end_launch_guard(launch_guard)
             if signaled["hit"] and not decision["set"]:
                 decide("shutdown", "OK", 0)
             stop.set()
@@ -1343,6 +1630,7 @@ def run_supervisor(config: SupervisorConfig, *, dependencies: Dependencies | Non
                 _benchmark_finish(producer, capture, config.volume, state)
             if launcher is not None:
                 launcher.join(timeout=max(2.0, float(config.stagger_s) + 1.0))
+            launcher_stuck = launcher is not None and launcher.is_alive()
             # Close write ends before signaling ranks so a rank blocked in
             # read observes EOF. A second close from a later path is a no-op.
             if channel is not None:
@@ -1380,6 +1668,12 @@ def run_supervisor(config: SupervisorConfig, *, dependencies: Dependencies | Non
                         state.add_error(text)
                     except Exception:
                         pass
+            if launcher_stuck:
+                # a launch that never returned may have left a child that nothing records
+                try:
+                    _end_unrecorded_children(set(pids), sink)
+                except Exception:
+                    pass
             if sidecar is not None:
                 try:
                     sidecar.close_log()
@@ -1449,6 +1743,7 @@ def run_supervisor(config: SupervisorConfig, *, dependencies: Dependencies | Non
                     signal.signal(signal.SIGPIPE, previous_pipe)
                 except (OSError, ValueError):
                     pass
+            _phase_says.say_exit(narrator, decision, signaled, state, config, log)  # operations lane: the plain line
             if log is not None:
                 try:
                     reason = decision.get("reason") or ""
@@ -1467,6 +1762,7 @@ def run_supervisor(config: SupervisorConfig, *, dependencies: Dependencies | Non
                 _write_exit(config.volume, decision, phase)
             except Exception:
                 pass
+            exited.set()
     return int(decision["code"])
 
 
@@ -1951,10 +2247,14 @@ def _launch_ranks_impl(
             # redacts before anything reaches rankN.log. The fd is not inheritable
             # except by the dup onto the child's 1 and 2.
             env["MESH_STACK_DUMP_FILE"] = str(config.volume / "logs" / f"rank{rank}_stacks.log")
+            # The rank process is exec'd cleanly and opens its own gRPC channels; clear the supervisor's
+            # fork-handler disablement so only the supervisor process runs with it.
+            env.pop("GRPC_ENABLE_FORK_SUPPORT", None)
             log_pipe = RankLog(
                 config.volume / "logs" / f"rank{rank}.log",
                 lambda: rank_secrets or channel.secret_blobs(),
                 on_health=lambda body, _rank=rank: _note_learner_health(state, _rank, body),
+                **_phase_says.rank_log_hooks(state, rank, log),   # operations lane: status entries, plain lines
             )
             proc = subprocess.Popen(
                 list(rank_argv),

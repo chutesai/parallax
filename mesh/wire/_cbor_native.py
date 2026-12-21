@@ -4,13 +4,13 @@ from pathlib import Path
 import sys
 
 
-def container_encoder(max_depth):
+def container_encoder(max_depth,library_name='libmesh_wire_math.dylib'):
     if sys.implementation.name != 'cpython' or sys.version_info < (3,10):
         return None
     gil_enabled=getattr(sys,'_is_gil_enabled',None)
     if gil_enabled is not None and not gil_enabled():
         return None
-    path=Path(__file__).with_name('libmesh_wire_math.dylib')
+    path=Path(__file__).with_name(library_name)  # sealed relay_capacity.native_encoder names its own sibling
     if path.is_symlink() or not path.is_file():
         return None
     try:

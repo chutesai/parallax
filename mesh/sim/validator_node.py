@@ -171,6 +171,30 @@ class _TLSThreadingHTTPServer(http.server.HTTPServer):
             super().server_close()
 
 
+def _attest_service():
+    from mesh.control import attestation_service
+    return attestation_service
+
+
+def _attest_http(handler: Any, call: Any) -> None:
+    """One attestation request (challenge or evidence) of a run that seals attestation; the body may hold
+    a compressed envelope, so its bound is that of the envelope and not the 64 KiB of the other paths."""
+    try:
+        length = int(handler.headers.get("Content-Length", "0") or "0")
+    except ValueError:
+        length = -1
+    if length <= 0 or length > 320 * 1024:
+        handler._send_json(400, {"error": "invalid_content_length"})
+        return
+    try:
+        req = json.loads(handler.rfile.read(length).decode("utf-8"))
+        handler._send_json(200, call(req))
+    except DynError as exc:
+        handler._send_json(403, {"ok": False, "status": exc.status.name, "error": str(exc)})
+    except Exception as exc:  # noqa: BLE001
+        handler._send_json(400, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+
 def _load_run_object(path: Path) -> dict[str, Any]:
     raw = path.read_bytes()
     return S.RUN_OBJECTS.decode(envelope.open_envelope(raw)["body"])
@@ -184,7 +208,7 @@ class ValidatorSignerApp:
     """Holds ONLY ONE validator's Ed25519 seed and signs validated requests."""
 
     def __init__(self, *, validator_id: str, seed: bytes, run_object: dict[str, Any],
-                 link_state_path: Path | None = None) -> None:
+                 link_state_path: Path | None = None, attestation_release_dir: Path | None = None) -> None:
         self.validator_id = str(validator_id)
         self._seed = bytes(seed)
         if len(self._seed) != 32:
@@ -206,6 +230,12 @@ class ValidatorSignerApp:
         self._signed_admit = 0
         self._signed_revoke = 0
         self._refused = 0
+        # sealed attestation only (mesh.control.attestation_service reads these of a signer): this kit
+        # signer has no control store, so it reads signed releases from a directory
+        self.clock = lambda: int(time.time_ns() // 1_000_000)
+        self.store = None
+        self.partition = None
+        self.attestation_release_dir = attestation_release_dir
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
@@ -243,6 +273,9 @@ class ValidatorSignerApp:
                 raise DynError(D.REFUSED_BINDING, "invalid admission ttl")
             from mesh.control import validator_set as _VS
             _VS.check_fresh(self.ro, admitted_ms)        # a rule only when the run seals validator rotation
+            # sealed attestation only: this validator signs the record only with its OWN verdict as the class
+            _attest_service().signer_gate(self, {"participant_id": pid, "attestation_digest": payload.get("attestation_digest")},
+                                          payload, self.clock())
             canonical_bytes = cbor.encode(payload)
             sig = OA.sign_bytes(self._seed, OA.DOMAIN_ADMISSION_RECORD + canonical_bytes)
             with self._lock:
@@ -286,6 +319,8 @@ class _SignerHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         app: ValidatorSignerApp = self.server.app  # type: ignore[attr-defined]
+        if self.path in ("/attest-challenge", "/attest-evidence"):     # sealed attestation only
+            return _attest_http(self, lambda req: _attest_service().signer_http(app, self.path, req))
         if self.path not in ("/sign-admission", "/sign-revocation") and not (
                 self.path == "/sign-validator-set" and getattr(app, "link_signer", None) is not None):
             # A path this process does not serve (the validator set endpoint exists only in a run
@@ -351,12 +386,16 @@ class AdmissionGatewayApp:
         self.store = store
         self.members_partition = S.Partition(self.ro["run_id"], "members")
         self.reader = OA.OpenAdmissionStoreReader(store, self.ro, partition=self.members_partition)
+        # sealed attestation only (mesh.control.attestation_service reads these of a coordinator)
+        self.partition = self.members_partition
+        self.clock = lambda: int(time.time_ns() // 1_000_000)
         self._lock = threading.Lock()
         self._active: dict[str, tuple[str, str, int]] = {}
         self._revoked_pids: set[str] = set()
         self._admitted_total = 0
         self._refused_total = 0
         self._pool = ThreadPoolExecutor(max_workers=max(16, len(self.validator_urls) * 8))
+        self._attestation_digest_of_call = threading.local()
         # Measurement only: where an admission spends its time in this process, summed in milliseconds
         # (reported by /healthz with the counters, so the simulator's final report carries it).
         self._phase_ms: dict[str, float] = {"calls": 0.0, "lock_and_limits": 0.0, "collect_signatures": 0.0,
@@ -389,6 +428,19 @@ class AdmissionGatewayApp:
                 "quorum_threshold": self.threshold,
                 "admit_phase_ms_sums": {k: round(v, 1) for k, v in self._phase_ms.items()},
             }
+
+    def _fanout(self, path: str, payload: Mapping[str, Any], *, force_all: bool = True,
+                **_kw: Any) -> list[tuple[str, dict[str, Any] | None, str | None]]:
+        """Sealed attestation only: the same request to every validator signer over pinned TLS; every
+        answer is returned (the attestation exchange needs each validator's own challenge and verdict)."""
+        def _call(base_url: str) -> tuple[str, dict[str, Any] | None, str | None]:
+            try:
+                _code, doc = pinned_https_json(base_url.rstrip("/") + path, dict(payload),
+                                               tls_sha256=self.validator_tls_sha256, method="POST", timeout_s=20.0)
+                return base_url, doc, None
+            except Exception as exc:  # noqa: BLE001
+                return base_url, None, f"{type(exc).__name__}: {exc}"
+        return [f.result() for f in [self._pool.submit(_call, u) for u in self.validator_urls]]
 
     def _collect_quorum_sigs(self, endpoint_path: str, payload: dict[str, Any]) -> list[dict[str, Any]]:
         payload_b64 = base64.b64encode(cbor.encode(payload)).decode("ascii")
@@ -513,7 +565,9 @@ class AdmissionGatewayApp:
         incarnation_min: int = 1,
         incarnation_max: int = 1000,
         attestation_ref: bytes | None = None,
+        attestation_digest: bytes | None = None,
     ) -> dict[str, Any]:
+        self._attestation_digest_of_call.value = attestation_digest
         pub = bytes(node_pubkey)
         if len(pub) != 32:
             raise DynError(D.RECORD_REJECTED, "node_pubkey must be 32 bytes")
@@ -575,6 +629,16 @@ class AdmissionGatewayApp:
         }
         if attestation_ref:
             payload["attestation_ref"] = bytes(attestation_ref)
+        from mesh.control import attestation as _ATT
+        if _ATT.is_enabled(self.ro):
+            # Sealed attestation: the class in the record is the validators' verdict for the evidence this
+            # request names, never a field of the request.
+            digest = getattr(self._attestation_digest_of_call, "value", None)
+            payload.pop("attestation_ref", None)
+            if isinstance(digest, (bytes, bytearray)) and len(digest) == 32:
+                payload["attestation_digest"] = bytes(digest)
+            payload["attestation_ref"] = _attest_service().record_ref(
+                self, {"participant_id": pid, "attestation_digest": payload.get("attestation_digest")})
 
         _t = self._phase("lock_and_limits", _t)
         sigs = self._collect_quorum_sigs("/sign-admission", payload)
@@ -656,6 +720,9 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(404, {"error": "not_found"})
 
     def do_POST(self) -> None:  # noqa: N802
+        if self.path in ("/attest-challenge", "/attest-evidence"):     # sealed attestation only
+            _app = self.server.app  # type: ignore[attr-defined]
+            return _attest_http(self, lambda req: _attest_service().coordinator_http(_app, self.path, req))
         length = int(self.headers.get("Content-Length", "0") or "0")
         if length <= 0 or length > 65536:
             self._send_json(400, {"error": "invalid_content_length"})
@@ -679,6 +746,8 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
                     incarnation_min=inc_min,
                     incarnation_max=inc_max,
                     attestation_ref=att,
+                    attestation_digest=(base64.b64decode(req["attestation_digest_b64"])
+                                        if req.get("attestation_digest_b64") else None),
                 )
                 self._send_json(200, res)
             except DynError as exc:
@@ -757,6 +826,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_sig.add_argument("--link-state-file", type=Path, default=None,
                        help="where this validator records the validator set links it signed (required in a run "
                             "that seals validator_quorum.rotation; unused otherwise)")
+    p_sig.add_argument("--witness-state-dir", type=Path, default=None,
+                       help="with --etcd-endpoints: this validator's own record of the control store (the production "
+                            "signer's blackout witness; nothing unless the run seals the automatic re-entry)")
+    p_sig.add_argument("--attestation-release-dir", type=Path, default=None,
+                       help="sealed attestation only: directory of signed releases this validator verifies against")
     p_sig.add_argument("--source-reissue-run-dir", type=Path, default=None,
                        help="Run directory whose bootstrap source this validator re-issues with its own key")
 
@@ -789,6 +863,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             seed=args.seed_file.read_bytes(),
             run_object=ro,
             link_state_path=args.link_state_file,
+            attestation_release_dir=args.attestation_release_dir,
         )
         srv = _TLSThreadingHTTPServer(
             (args.host, int(args.port)),
@@ -809,6 +884,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             _VS.publish_endpoint(_vs_store, ro, _VS.build_endpoint_record(
                 ro, validator_id=args.validator_id, seed=args.seed_file.read_bytes(),
                 urls={"admission": str(args.public_url)}, tls_sha256=hashlib.sha256(_der).digest()))
+        if args.etcd_endpoints and args.witness_state_dir is not None:
+            # the same one call the production signer makes (validator_admission_service): its own store
+            # connection, its one key, its own record file
+            from mesh.control import blackout_quorum as _BQ
+            _w_store = EtcdControlStore([e for e in str(args.etcd_endpoints).split(",") if e], timeout=5.0)
+            _w_store.revision()
+            _BQ.start_witness_for_signer(ro, _w_store, validator_id=args.validator_id, seed=args.seed_file.read_bytes(),
+                                         state_dir=args.witness_state_dir,
+                                         work_dir=(args.source_reissue_run_dir.parent if args.source_reissue_run_dir else None))
         logger.info("validator signer %s READY on https://%s:%d", args.validator_id, args.host, args.port)
     else:
         eps = [e.strip() for e in str(args.etcd_endpoints).split(",") if e.strip()]

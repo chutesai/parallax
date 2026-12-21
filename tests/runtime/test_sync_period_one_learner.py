@@ -1,6 +1,6 @@
 """What sealed ``sync_compact.period_s`` does when a run has ONE learner, and when it has two.
 
-The hardware A/B of task lane-real6 (a hardware run against a hardware run) has one learner. This file states, with the
+The hardware A/B of task an internal lane (a hardware run against a hardware run) has one learner. This file states, with the
 REAL learner object, a real home loop and a real mirror PROCESS that composes (the harness of
 test_bw_sync_compact_learner.py, without the rotation: the hardware runs do not seal coverage_spread), what
 such a run can and cannot show:
@@ -162,7 +162,7 @@ def _run(tier: Tier, *, n: int, period_s: float, max_chain: int, ticks: int = 40
 
 
 def _write(name: str, doc: dict) -> None:
-    out = os.environ.get("FXREAL6_PERIOD_OUT")
+    out = os.environ.get("SYNC_PERIOD_OUT")
     if out:
         path = Path(out)
         prev = json.loads(path.read_text()) if path.exists() else {}

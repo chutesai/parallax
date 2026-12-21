@@ -1,4 +1,4 @@
-"""The independent checker against a COMPROMISED trunk home in a guarded run (label lane-det2, finding C2).
+"""The independent checker against a COMPROMISED trunk home in a guarded run (label an internal lane, finding C2).
 
 A production run seals the update guards, and the guards decide what is merged: who is refused, how far an
 offer is clipped, what weight it enters the merge with. A home that is compromised can record decisions the
@@ -45,7 +45,7 @@ from mesh.runtime.trunk_syncer.wire import KIND_UPDATE
 from ops.a1 import genesis_manifest as gm
 
 ROOT = Path(__file__).resolve().parents[2]
-RUN_ID = "fx-det2-compromised-home"
+RUN_ID = "det2-compromised-home"
 TOKENS = 24 * 4096
 NODES = (1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008)
 OWNER = 1001
@@ -122,7 +122,7 @@ def _run(tmp_path: Path, *, rounds: int = 5, cheat=None, norm_gain=None, copy_of
     tp = {n: ThroughputClass(max_tokens_per_step=8192, nominal_tokens_per_step=4096, active_for_mass=True) for n in NODES}
     home = TrunkSyncer(transport=hub, states={fid: st}, views={fid: views}, update_guards=guard, roster=roster,
                        throughput=tp, bounds=gm.load_bounds(None), run_epoch=0, loop_cfg=loop, cfg=cfg, clock=clk,
-                       code_version="fx-det2")
+                       code_version="det2")
     home.start(clk())
     records, proofs, retained, acked, submissions = [], {}, {}, [], []
     for r in range(1, rounds + 1):

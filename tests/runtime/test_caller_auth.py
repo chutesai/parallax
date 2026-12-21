@@ -32,7 +32,7 @@ from mesh.runtime.backbone import relay_caller_auth as rca
 from mesh.runtime.backbone.server import BackboneConfig, serve
 from mesh.wire import ids
 
-RUN_ID = "run-fx-relay-caller"
+RUN_ID = "run-relay-caller"
 SENDER_CID = 7                                   # the composer id the carried mailbox items name
 SENDER_SEED = bytes(SigningKey(b"\x07" * 32))   # the node key of the member of the existing tier that holds it
 SENDER_PUB = bytes(SigningKey(b"\x07" * 32).verify_key)

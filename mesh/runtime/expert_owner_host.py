@@ -57,6 +57,8 @@ import zlib
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from mesh.runtime import said_hooks as _said_hooks
+
 JOURNAL_MAGIC = b"OHJ1"
 
 
@@ -176,6 +178,13 @@ class FoldJournal:
         self._own_last_path: Path | None = None
         self.files_deleted = 0
         self.bytes_deleted = 0
+        # Called with (file name, offset, record bytes) after a record is written and synced
+        # (expert_owner_host_replica.py); None: nothing else happens.
+        self.on_record = None
+
+    def _wrote(self, offset: int, rec: bytes) -> None:
+        if self.on_record is not None:
+            self.on_record(self.path.name, int(offset), rec)
 
     @staticmethod
     def _read_file(path: Path) -> tuple[list[dict[str, Any]], int]:
@@ -299,9 +308,12 @@ class FoldJournal:
         from mesh.wire import cbor
 
         body = cbor.encode({"kind": "seal", "term": self.term, "prior": {str(t): n for t, n in sorted(self._used.items())}})
-        self._fh.write(JOURNAL_MAGIC + struct.pack("<II", len(body), zlib.crc32(body) & 0xFFFFFFFF) + body)
+        rec = JOURNAL_MAGIC + struct.pack("<II", len(body), zlib.crc32(body) & 0xFFFFFFFF) + body
+        offset = self._fh.tell()
+        self._fh.write(rec)
         self._fh.flush()
         os.fsync(self._fh.fileno())
+        self._wrote(offset, rec)
 
     def open_for_append(self, *, used_override: Mapping[int, int] | None = None) -> None:
         """``used_override``: for earlier terms, count only this many entries (a holder that
@@ -327,9 +339,11 @@ class FoldJournal:
 
         body = cbor.encode(dict(entry, kind="fold"))
         rec = JOURNAL_MAGIC + struct.pack("<II", len(body), zlib.crc32(body) & 0xFFFFFFFF) + body
+        offset = self._fh.tell()
         self._fh.write(rec)
         self._fh.flush()
         os.fsync(self._fh.fileno())
+        self._wrote(offset, rec)
         self.bytes_written += len(rec)
         self.entries_written += 1
         self._own_entries += 1
@@ -348,9 +362,15 @@ class FoldJournal:
         self._fh = open(self.path, "ab")
         self._write_seal()
 
-    def drop_covered(self, coverage: Mapping[int, int]) -> int:
+    def drop_covered(self, coverage: Mapping[int, int], *, keep_bytes: int = 0, allow=None) -> int:
         """Delete journal files all of whose entries a durable checkpoint covers
-        (``coverage[term]`` entries of each term).  Never the file being appended to."""
+        (``coverage[term]`` entries of each term).  Never the file being appended to.
+        ``keep_bytes``: covered files are deleted oldest first, and only while the slot's journal
+        files together are larger than this (a holder that sends journal records to a standby keeps
+        that much, so a standby that was away is sent what it missed instead of a whole copy)."""
+        # ``allow(path)``: a further condition a covered file must meet (--journal-history verified).
+        if int(keep_bytes) > 0:
+            return self._drop_covered_over(coverage, int(keep_bytes), allow)
         dropped = 0
         for t, files in self._files().items():
             covered = int(coverage.get(t, 0))
@@ -363,7 +383,7 @@ class FoldJournal:
                         continue
                     recs, _valid = self._read_file(p)
                     end = base + sum(1 for r in recs if r.get("kind", "fold") == "fold")
-                if end <= covered:
+                if end <= covered and (allow is None or allow(p)):
                     try:
                         size = p.stat().st_size
                         p.unlink()
@@ -372,6 +392,41 @@ class FoldJournal:
                         self.bytes_deleted += size
                     except OSError:
                         pass
+        return dropped
+
+    def _drop_covered_over(self, coverage: Mapping[int, int], keep_bytes: int, allow=None) -> int:
+        candidates: list[tuple[int, int, Path, int]] = []
+        total = 0
+        for t, files in self._files().items():
+            covered = int(coverage.get(t, 0))
+            for i, (base, p) in enumerate(files):
+                try:
+                    size = p.stat().st_size
+                except OSError:
+                    continue
+                total += size
+                if self._fh is not None and p == self.path:
+                    continue
+                end = files[i + 1][0] if i + 1 < len(files) else None
+                if end is None:
+                    if t == self.term:
+                        continue
+                    recs, _valid = self._read_file(p)
+                    end = base + sum(1 for r in recs if r.get("kind", "fold") == "fold")
+                if end <= covered and (allow is None or allow(p)):
+                    candidates.append((t, base, p, size))
+        dropped = 0
+        for _t, _base, p, size in sorted(candidates):
+            if total <= keep_bytes:
+                break
+            try:
+                p.unlink()
+            except OSError:
+                continue
+            total -= size
+            dropped += 1
+            self.files_deleted += 1
+            self.bytes_deleted += size
         return dropped
 
     def close(self) -> None:
@@ -929,6 +984,11 @@ class _MeshView:
 # contributors and about a tenth less processor time (an unpublished measurement).  This is the owner
 # host's own entry, which exists only under the sealed owner-host profile: the kit's fold is untouched.
 DEFAULT_MERGE = "stream"
+# Where a slot worker keeps its experts' masters and codes (mesh/runtime/expert_owner_host_paged.py).
+DEFAULT_BANK_MEMORY = "mapped"
+# Places in an expert's mapped file of contributor rows: the kit keeps 256 rows an expert and stores a
+# fold's rows (the contributor cap, 32 in the scale profile) before it forgets the oldest.
+_ANCHOR_ROW_PLACES = 256 + 96
 # The C allocator's settings for a slot worker process.  A fold allocates and frees buffers of 59 to
 # 117 MB many times; by default the allocator maps and unmaps each one, and on the x86_64 Linux host
 # of the measurements HALF of a fold's processor time was the kernel's (page faults): 15.5 to 17.5
@@ -992,6 +1052,11 @@ class SlotWorker:
         self._window_in_flight: dict[str, tuple[Any, frozenset[str]]] = {}
         self._window_max_in_flight = 2
         self.window_rows_not_admitted_by_the_kit = 0
+        # Replication of the slot's state to standby hosts (expert_owner_host_replica.py): None unless sealed.
+        self.replica_policy = None
+        self.replicator = None
+        self._replica_inherited: list[bytes] = []
+        self.replica_waits: list[dict[str, Any]] = []
 
     # -- construction -----------------------------------------------------
     def build(self) -> None:
@@ -1063,6 +1128,20 @@ class SlotWorker:
         follow_members_if_sealed(self.store, self.ro)
         self.map_view = OH.OwnerHostMapView(self.store, self.ro, slots=self.slots, max_age_s=0.5)
         self._OH = OH
+        from mesh.runtime import expert_owner_host_replica as _replica
+
+        try:
+            self.replica_policy = _replica.sealed_replica_policy(self.elc.get("env") or {})
+        except ValueError as exc:
+            raise SystemExit(f"sealed owner state replication refused: {exc}") from None
+        if self.replica_policy is not None and not getattr(self, "_compacting", False):
+            # This host's directory is a copy unless it was the slot's last holder: it may be used
+            # only if the slot's mark says it has every fold that was published.
+            why, inherited = _replica.successor_gate(
+                self.store, run_id=self.run_id, slot=self.slot, term=self.term, pubkey=self.pubkey)
+            if why:
+                self._refuse_slot(f"REFUSED_STALE_OWNER_STATE: {why}")
+            self._replica_inherited = inherited
 
         shape = slot_shape(self.ro)
         self.shape = shape
@@ -1146,12 +1225,30 @@ class SlotWorker:
         restored_rows = dict((manifest or {}).get("experts") or {})
         restore_later: list[tuple[int, int, dict[str, Any]]] = []
         self.runtimes = []
+        # Where the masters and codes of the slot's experts live (expert_owner_host_paged.py): in
+        # mapped files of the work directory, released after every fold (the default), or in the
+        # process's own memory as before (--bank-memory resident).  The same tensors either way:
+        # no fold result and no published byte depends on it.
+        self.bank_memory = str(getattr(args, "bank_memory", DEFAULT_BANK_MEMORY) or DEFAULT_BANK_MEMORY)
+        if self.bank_memory not in ("mapped", "resident"):
+            raise SystemExit(f"--bank-memory must be mapped or resident, got {self.bank_memory!r}")
+        self.mapped_bank = None
+        if self.bank_memory == "mapped":
+            from mesh.runtime import expert_owner_host_paged as _paged
+
+            self.mapped_bank = _paged.MappedBank(self.work_dir / f"slot_{self.slot:04d}.bank")
         for layer in range(n_layers):
-            t_up = torch.zeros((n_local, inter, d_in), dtype=torch.int8)
-            t_dn = torch.zeros((n_local, d_in, inter), dtype=torch.int8)
+            if self.mapped_bank is not None:
+                t_up = self.mapped_bank.tensor(f"layer{layer}.codes_up", (n_local, inter, d_in), torch.int8)
+                t_dn = self.mapped_bank.tensor(f"layer{layer}.codes_dn", (n_local, d_in, inter), torch.int8)
+                masters_up = self.mapped_bank.masters(f"layer{layer}.master_up", (inter, d_in))
+                masters_dn = self.mapped_bank.masters(f"layer{layer}.master_dn", (d_in, inter))
+            else:
+                t_up = torch.zeros((n_local, inter, d_in), dtype=torch.int8)
+                t_dn = torch.zeros((n_local, d_in, inter), dtype=torch.int8)
+                masters_up, masters_dn = {}, {}
             a_up = torch.full((n_local,), 0.125, dtype=torch.float32)
             a_dn = torch.full((n_local,), 0.125, dtype=torch.float32)
-            masters_up, masters_dn = {}, {}
             for j, e in enumerate(self.owned):
                 row = restored_rows.get(f"moe{layer}.expert{e}")
                 if row is not None:
@@ -1193,6 +1290,13 @@ class SlotWorker:
                 masters_up=masters_up, masters_dn=masters_dn,
                 train_wgrads=False, owned_lids=set(range(n_local)), need_step_buffers=False,
             )
+            if self.mapped_bank is not None:
+                # The bank's staging copy of one expert's codes (two matrices a layer) is written only
+                # on its way to a graphics processor, which a slot worker does not have: not held.
+                if bank.device.type == "cpu":
+                    bank.upload_up = torch.empty(0, dtype=torch.int8)
+                    bank.upload_dn = torch.empty(0, dtype=torch.int8)
+                self.mapped_bank.release()
             self.runtimes.append(FederatedReLoRALayerRuntime(
                 state=bank, layer_ordinal=layer, composer_id=0, world_size=1, config=relora_cfg,
             ))
@@ -1222,6 +1326,17 @@ class SlotWorker:
             # The same merge, bit for bit, one contributor at a time (far less memory per fold); under
             # the sealed lean fold every product is built once and the fold's diagnostics are not computed.
             _merge.install(coordinator, lean=self.fold_lean, arithmetic=self.fold_arithmetic)
+        if self.mapped_bank is not None:
+            # The kit keeps, for every expert, the last row of each contributor (up to 256 of them, 1.1 MiB
+            # a row at launch shape): with a mapped bank those tables are files too (the same ordered
+            # mapping, made here before the kit would make its own).
+            store = getattr(coordinator, "sparse_owner_factor_anchors", None)
+            if store is None:
+                store = coordinator.sparse_owner_factor_anchors = {}
+            for layer in range(n_layers):
+                for j in range(n_local):
+                    store[(layer, j)] = self.mapped_bank.rows(
+                        f"layer{layer}.rows.{j}", int(coordinator.factor_width), torch.bfloat16, _ANCHOR_ROW_PLACES)
         if restore_later:
             import collections as _collections
 
@@ -1230,7 +1345,11 @@ class SlotWorker:
                 store = coordinator.sparse_owner_factor_anchors = {}
             for layer, j, st in restore_later:
                 if st["anchors"]:
-                    store[(layer, j)] = _collections.OrderedDict((int(c), row) for c, row in st["anchors"])
+                    table = store.get((layer, j))
+                    if table is None:
+                        table = store[(layer, j)] = _collections.OrderedDict()
+                    for c, row in st["anchors"]:               # in the kit's order: oldest first
+                        table[int(c)] = row
             coordinator.total_folds = int((manifest or {}).get("total_folds", 0))
         import dataclasses as _dc
 
@@ -1242,8 +1361,20 @@ class SlotWorker:
         )
         from mesh.runtime.async_expert_state import ExpertStateKey as _Key
 
+        # A sealed learner census (mesh/runtime/expert_census.py): the cohort of a row is drawn from
+        # the validators' signed count of live learners, and widens while a version stands.
+        from mesh.runtime import expert_census as _EC
+
+        self.census_rule = _EC.census_policy(pol)
+        self.census_view = _EC.CensusView(self.store, self.ro) if self.census_rule is not None else None
+        self.cohort_book = _EC.SlotCohortBook(self.census_rule) if self.census_rule is not None else None
+        self._row_census: dict[str, int] = {}
+        self.census_rows_admitted_by_widen: dict[int, int] = {}
         for layer, j, st in restore_later:
             wk = f"moe{layer}.expert{self.owned[j]}"
+            if self.cohort_book is not None:
+                for _v, _e in (st.get("cohort_start_epochs") or {}).items():
+                    self.cohort_book.note_version(wk, int(_v), int(_e))
             self._restore_kit_bridge_state(layer, j, st.get("bridge") or {})
             self.step = max(int(getattr(self, "step", 1) or 1), int(st.get("step", 1)))
             self._recent_folded[wk] = [list(ids) for ids in (st.get("recent_folded") or [])]
@@ -1320,6 +1451,154 @@ class SlotWorker:
                     f"checksum {got.checksum} != recorded v{st['version']} {st['checksum']}"
                 )
         self._restore_later = []
+        self.release_bank_memory()
+
+    def _refuse_slot(self, why: str) -> None:
+        """This host must not serve the slot from what it has: say so, wait (the host process starts the
+        worker again when it exits) and end.  Nothing was built and nothing is published."""
+        self.phase = "refused"
+        self.fenced = str(why)
+        print(f"[slot {self.slot} term {self.term}] {why}", flush=True)
+        try:
+            _write_json_atomic(self.status_path, {
+                "slot": self.slot, "term": self.term, "pid": os.getpid(), "phase": "refused", "fenced": self.fenced,
+                "host_pubkey": self.pubkey.hex() if hasattr(self, "pubkey") else "", "ts": time.time(), "final": True,
+            })
+        except OSError:
+            pass
+        self.stop.wait(float(getattr(self.args, "refused_wait_s", 10.0) or 0.0))
+        raise SystemExit(4)
+
+    def _journal_delete_rule(self):
+        """None, or under --journal-history verified the further condition for deleting a journal file the
+        own checkpoint covers: every entry in it is at or below the version the independent check has
+        verified for its expert (mesh/runtime/expert_owner_host_verified.py), and, on a holder, every
+        standby of the slot's in-sync set has compacted past it."""
+        if str(getattr(self.args, "journal_history", "drop")) != "verified":
+            return None
+        from mesh.runtime import expert_owner_host_verified as _V
+
+        verified = _V.read_verified(self.store, self.ro, self.slot)
+        standbys = None
+        if self.replicator is not None:
+            standbys = self.replicator.in_sync_standby_versions()
+            if standbys is None:
+                return lambda _p: False
+        cache = self.__dict__.setdefault("_journal_file_versions", {})
+
+        def allow(path) -> bool:
+            key = (path.name, path.stat().st_size)
+            if key not in cache:
+                cache[key] = _V.file_max_versions(path)
+            fv = cache[key]
+            return _V.all_at_or_below(fv, verified) and all(_V.all_at_or_below(fv, sv) for sv in (standbys or []))
+
+        return allow
+
+    def _journal_keep_bytes(self) -> int:
+        """Covered journal files a holder keeps for its standbys (only when the sealed setting sends
+        journal records alone, and not when this process is a standby's compaction)."""
+        pol = self.replica_policy
+        if pol is None or int(pol.ckpt_every) != 0 or getattr(self, "_compacting", False):
+            return 0
+        return max(0, int(getattr(self.args, "replica_journal_keep_mb", 2048) or 0)) << 20
+
+    def _journal_state(self) -> dict[int, tuple[int, int]]:
+        files = self.journal._files()
+        counted = dict(self.journal._used)
+        counted[self.term] = int(self.journal._own_entries)
+        return {int(t): (int(files[t][0][0]) if files.get(t) else int(n), int(n)) for t, n in counted.items()}
+
+    def compact(self) -> int:
+        """A STANDBY's host brings its copy of a slot forward: build the slot from the copy's newest
+        checkpoint, replay the journal records received since (each replayed fold must give the version
+        and checksum the holder recorded), write a checkpoint of the result and delete the journal files
+        it covers.  No relay, no mark, no publication, nothing appended to any journal."""
+        from mesh.runtime import expert_owner_host_replica as _replica
+
+        self._compacting = True
+        t0 = time.monotonic()
+        doc: dict[str, Any] = {"slot": self.slot, "term": self.term, "pid": os.getpid(), "started_ts": time.time()}
+        status = self.work_dir / f"compact_slot_{self.slot:04d}.status.json"
+        lock = _replica.try_compact_lock(self.state_dir)
+        if lock is None:
+            doc.update(phase="busy", ts=time.time())
+            _write_json_atomic(status, doc)
+            print(f"[compact slot {self.slot}] the slot's holder is sending a copy: not now", flush=True)
+            return 0
+        try:
+            self.build()
+            build_s = time.monotonic() - t0
+            self.replay_journal()
+            info = None
+            if self.replayed_folds:
+                if self._dirty and not self._settled():
+                    self.settle(max_wait_s=30.0)
+                info = self.checkpoint_on_taking_the_slot()
+            mem = proc_status_bytes()
+            doc.update(phase="compacted", ts=time.time(), build_s=round(build_s, 3), replay_s=round(self.replay_s, 3),
+                       niceness=os.nice(0), bank_memory=str(getattr(self, "bank_memory", "")),
+                       replayed_folds=int(self.replayed_folds), restored=self.restored, checkpoint=info,
+                       total_s=round(time.monotonic() - t0, 3), cpu_s=round(time.process_time(), 3),
+                       vm_hwm_bytes=mem["vm_hwm_bytes"], host_pubkey=self.pubkey.hex())
+            _write_json_atomic(status, doc)
+            print(f"[compact slot {self.slot} term {self.term}] replayed {self.replayed_folds} folds in "
+                  f"{self.replay_s:.2f}s (build {build_s:.2f}s) checkpoint {info}", flush=True)
+            return 0
+        finally:
+            lock.close()
+            # The mapped bank of a compaction is scratch of this one pass (about 8 GiB of files at launch
+            # shape): it is not left in the host's work directory between passes.
+            bank = getattr(self, "mapped_bank", None)
+            if bank is not None:
+                try:
+                    bank.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                import shutil as _shutil
+
+                _shutil.rmtree(self.work_dir / f"slot_{self.slot:04d}.bank", ignore_errors=True)
+
+    def _start_replication(self) -> None:
+        from mesh.runtime import expert_owner_host_replica as _replica
+
+        self.replicator = _replica.SlotReplicator(
+            store=self.store, run_id=self.run_id, slot=self.slot, term=self.term, host_seed=self.seed,
+            slot_dir=self.state_dir, policy=self.replica_policy, inherited_in_sync=self._replica_inherited,
+            coverage_fn=self._coverage_with, entries_fn=lambda: int(self.journal._own_entries),
+            journal_state_fn=self._journal_state,
+            keep_journal_history=str(getattr(self.args, "journal_history", "drop")) in ("keep", "verified"),
+            seed_queue_dir=(str(getattr(self.args, "replica_seed_queue", "") or "") or None),
+            last_fold_fn=lambda: float(self.folds[-1]["ts"]) if self.folds else 0.0,
+        )
+        self.journal.on_record = self.replicator.journal_record
+        try:
+            self.replicator.start()          # this term's first mark, before anything is published at it
+        except _replica.ReplicaError as exc:
+            self._refuse_slot(f"REFUSED_STALE_OWNER_STATE: {exc}")
+
+    def _replica_wait(self) -> None:
+        """Before a publication: the standbys of the in-sync set have every journal record."""
+        if self.replicator is None:
+            return
+        from mesh.runtime import expert_owner_host_replica as _replica
+
+        try:
+            res = self.replicator.wait_durable()
+        except _replica.ReplicaError as exc:
+            self.fenced = f"a later holder's mark exists: {exc}"
+            self.stop.set()
+            raise RuntimeError("this host no longer holds the slot") from None
+        res["ts"] = round(time.time(), 3)
+        self.replica_waits.append(res)
+        del self.replica_waits[:-2000]
+
+    def release_bank_memory(self) -> int:
+        """Hand the mapped masters and codes back to the kernel (after a fold, a checkpoint, a status
+        read).  Safe at any time, from any thread; nothing when the bank is resident."""
+        if self.mapped_bank is None:
+            return 0
+        return self.mapped_bank.release()
 
     # -- checkpoints ---------------------------------------------------------
     def _choose_checkpoint(self) -> dict[str, Any] | None:
@@ -1483,6 +1762,8 @@ class SlotWorker:
             # In the kit's order: it forgets the oldest contributor first.
             "anchors": [(int(c), row.detach().cpu()) for c, row in anchors.items()],
             "recent_folded": [list(ids) for ids in self._recent_folded.get(wk, [])],
+            **({"cohort_start_epochs": {int(v): int(e) for v, e in self.cohort_book.starts_of(wk).items()}}
+               if getattr(self, "cohort_book", None) is not None else {}),
             "bridge": self._kit_bridge_state(layer, expert),
             "runtime": {
                 name: getattr(rt, name)[j].item() for name in _RUNTIME_PER_EXPERT
@@ -1535,7 +1816,10 @@ class SlotWorker:
         info.update(folds_covered=self._folds_since_ckpt, ts=round(time.time(), 3), on_taking_the_slot=True)
         self.journal.start_new_file()
         if str(getattr(self.args, "journal_history", "drop")) != "keep":
-            info["journal_files_deleted"] = self.journal.drop_covered(coverage)
+            info["journal_files_deleted"] = self.journal.drop_covered(
+                coverage, keep_bytes=self._journal_keep_bytes(), allow=self._journal_delete_rule())
+        if self.replicator is not None:
+            self.replicator.checkpoint_changed()
         self._dirty.clear()
         self._folds_since_ckpt = 0
         self._last_ckpt_mono = time.monotonic()
@@ -1570,7 +1854,10 @@ class SlotWorker:
         # The journal continues in a new file; files the checkpoint covers are no longer needed for a takeover.
         self.journal.start_new_file()
         if str(getattr(self.args, "journal_history", "drop")) != "keep":
-            info["journal_files_deleted"] = self.journal.drop_covered(coverage)
+            info["journal_files_deleted"] = self.journal.drop_covered(
+                coverage, keep_bytes=self._journal_keep_bytes(), allow=self._journal_delete_rule())
+        if self.replicator is not None:
+            self.replicator.checkpoint_changed()
         self._dirty.difference_update(settled)
         self._folds_since_ckpt = 0 if not self._dirty else min(self._folds_since_ckpt, len(self._dirty))
         self._last_ckpt_mono = time.monotonic()
@@ -1620,7 +1907,27 @@ class SlotWorker:
             self._count_dropped_row("not_this_slots_expert", man)
             return EvidenceDisposition.DROPPED
         pol = self.policy
-        if check_cohort and int(pol.sample_k) > 0 and bool(pol.owner_verify_cohort):
+        book = getattr(self, "cohort_book", None)
+        if book is not None:
+            # Sealed census: the row's cohort at the census this slot holds now (or the one before),
+            # after the re-draws its version has had.  The epoch is kept for the journal: the fold
+            # check recomputes the membership from the signed record of that epoch.
+            if check_cohort and bool(pol.owner_verify_cohort):
+                census = self.census_view.current()
+                took, widen = book.admits(
+                    census, wire_key=str(man.key.wire_key), layer_ordinal=int(man.key.layer_index),
+                    expert_id=int(man.key.expert_id), base_version=int(man.base_version), composer_id=int(man.composer_id))
+                if not took:
+                    self.non_cohort_refused += 1
+                    self._count_dropped_row(
+                        "outside_the_cohort", man,
+                        detail=f"sample_k={int(pol.sample_k)} census_epoch={census.epoch} learners={census.learners} redraws={widen}")
+                    return EvidenceDisposition.DROPPED
+                self._row_census[str(man.idempotency_key)] = int(census.epoch)
+                self.census_rows_admitted_by_widen[widen] = self.census_rows_admitted_by_widen.get(widen, 0) + 1
+                if len(self._row_census) > 200_000:
+                    self._row_census.clear()
+        elif check_cohort and int(pol.sample_k) > 0 and bool(pol.owner_verify_cohort):
             from mesh.runtime.expert_sync_scale import hash_sample_cohort_member, resolve_sampling_fleet_size
 
             fleet = resolve_sampling_fleet_size(pol, fallback_world_size=max(1, self.slots))
@@ -1649,6 +1956,7 @@ class SlotWorker:
             )
             if placed == "queued":
                 return EvidenceDisposition.ADMITTED
+            if placed != "duplicate": _said_hooks.owner_row_dropped(self, f"window_{placed}", man)
             return EvidenceDisposition.DUPLICATE if placed == "duplicate" else EvidenceDisposition.DROPPED
         return self._admit_to_kit(worker_id, artifact, **kw)
 
@@ -1821,9 +2129,13 @@ class SlotWorker:
                 "new_checksum": str(art.manifest.new_checksum),
                 "rows": raw_rows,
                 "ts_ms": int(time.time() * 1000),
+                **self._census_journal_fields(wire_key.wire_key, int(art.manifest.new_version),
+                                              [self._l2g_ik.get(l_ik, l_ik) for l_ik in local_ids]),
             })
             j_ms = (time.monotonic() - tj) * 1000.0
             self._own_entry_log.append((wire_key.wire_key, int(art.manifest.new_version)))
+        elif getattr(self, "cohort_book", None) is not None:
+            self._census_note_replayed(wire_key.wire_key, int(art.manifest.new_version))
         wk_s = wire_key.wire_key
         recent = self._recent_folded.setdefault(wk_s, [])
         recent.append([self._l2g_ik.get(l_ik, l_ik) for l_ik in local_ids])
@@ -1847,6 +2159,30 @@ class SlotWorker:
         })
         return res
 
+    def _census_journal_fields(self, wire_key: str, new_version: int, row_ids) -> dict:
+        """What a journal entry keeps under a sealed census ({} without one): the census epoch
+        this slot holds as it makes the version (the version's cohort counts its re-draws from
+        there), and for each folded row the epoch it was admitted at, with the validators' signed
+        record of every such epoch.  The fold check recomputes each row's membership from these."""
+        book = getattr(self, "cohort_book", None)
+        if book is None:
+            return {}
+        census = self.census_view.current()
+        book.note_version(wire_key, int(new_version), int(census.epoch))
+        row_epochs = [int(self._row_census.pop(str(i), 0)) for i in row_ids]
+        records = []
+        for epoch in sorted({e for e in row_epochs if e > 0}):
+            raw = self.census_view.raw_of(epoch)
+            if raw:
+                records.append([int(epoch), bytes(raw)])
+        return {"census": {"epoch": max(1, int(census.epoch)), "rows": row_epochs, "records": records}}
+
+    def _census_note_replayed(self, wire_key: str, new_version: int) -> None:
+        """A replayed entry's version began at the census epoch its entry recorded."""
+        entry = getattr(self, "_replay_entry", None) or {}
+        epoch = int(((entry.get("census") or {}).get("epoch")) or 1)
+        self.cohort_book.note_version(wire_key, int(new_version), epoch)
+
     def _journaled_keyframe(self, wire_key, *k_args, **k_kwargs):
         """The kit can give an expert a new version WITHOUT a fold: a repair
         keyframe carries the same parameters under the next version number.
@@ -1857,6 +2193,8 @@ class SlotWorker:
             key0 = self._wire_key(art.manifest.key)
             self._last_journalled[key0.wire_key] = int(art.manifest.new_version)
             self._dirty.add((int(key0.layer_index), int(key0.expert_id)))
+            if self._replaying and getattr(self, "cohort_book", None) is not None:
+                self._census_note_replayed(key0.wire_key, int(art.manifest.new_version))
         if art is not None and not self._replaying:
             key = self._wire_key(art.manifest.key)
             nbytes = self.journal.append({
@@ -1865,6 +2203,7 @@ class SlotWorker:
                 "new_version": int(art.manifest.new_version),
                 "new_checksum": str(art.manifest.new_checksum),
                 "rows": [], "rekey": True, "ts_ms": int(time.time() * 1000),
+                **self._census_journal_fields(key.wire_key, int(art.manifest.new_version), []),
             })
             self._own_entry_log.append((key.wire_key, int(art.manifest.new_version)))
             self.rekeys.append({
@@ -1898,10 +2237,23 @@ class SlotWorker:
         self.phase = "replaying"
         self._replaying = True
         t0 = time.monotonic()
+        # A replay makes the version steps the journal records and no other.  The kit counts an expert's
+        # age in this worker's steps and gives an expert that is long without a fold a version step of
+        # its own; the journal already records every such step the holder's kit made.  So during a replay
+        # the ages of healthy experts are restarted with every step (as under a fold window), and at the end
+        # every expert must stand at the last version the journal (or the checkpoint) records for it.
+        # The step itself advances as before: when a replayed fold is done, and every 0.3 s while one is
+        # waited for (a fold of fewer rows than the quorum is made at a deadline counted in steps: a replay
+        # that stepped every 5 s stood two minutes on one such record).
+        stall_step_s = float(getattr(self.args, "replay_stall_step_s", 0.3) or 0.3)
+        expected: dict[tuple[int, int], int] = {}
         try:
             for n, entry in enumerate(entries):
                 key = ExpertStateKey(int(entry["layer"]), int(entry["expert"]))
                 want = int(entry["new_version"])
+                self._replay_entry = entry
+                expected[(int(key.layer_index), int(key.expert_id))] = want
+                self._keep_idle_experts_healthy()
                 if entry.get("rekey"):
                     # A version step without a fold: make the same step.
                     self._orig_encode_keyframe(self._local_key(key).wire_key, reason="journal-replay")
@@ -1930,10 +2282,11 @@ class SlotWorker:
                         )
                     # A folded version activates one step later: advance the
                     # step as soon as the fold is done (and slowly otherwise).
-                    if len(self.folds) > folds_seen or time.monotonic() - bumped >= 0.3:
+                    if len(self.folds) > folds_seen or time.monotonic() - bumped >= stall_step_s:
                         folds_seen = len(self.folds)
                         self.step += 1
                         bumped = time.monotonic()
+                        self._keep_idle_experts_healthy()
                     self._drive()
                     time.sleep(0.001)
                 st = self._state(key.layer_index, key.expert_id)
@@ -1945,9 +2298,26 @@ class SlotWorker:
                     )
                 self.replayed_folds += 1
                 self._write_status()
+            self._verify_replayed_versions(expected)
         finally:
             self._replaying = False
         self.replay_s = time.monotonic() - t0
+
+    def _verify_replayed_versions(self, expected: Mapping[tuple[int, int], int]) -> None:
+        """After a replay: every expert of the slot stands at the last version the journal records for it,
+        or, with no record in the replayed tail, at its checkpointed (or first) version."""
+        base = {wk: int(row["version"]) for wk, row in (self.ckpt.experts or {}).items()} if self.restored else {}
+        wrong = []
+        for layer in range(self.shape["layers"]):
+            for e in self.owned:
+                want = expected.get((layer, int(e)), base.get(f"moe{layer}.expert{e}", 0))
+                got = self._live_version(layer, e)
+                if int(got) != int(want):
+                    wrong.append(f"moe{layer}.expert{e} v{got} (journal: v{want})")
+        if wrong:
+            raise RuntimeError(
+                f"journal replay made version steps the journal does not record: {', '.join(wrong[:8])}"
+                + (f" and {len(wrong) - 8} more" if len(wrong) > 8 else ""))
 
     # -- relay ------------------------------------------------------------
     def _still_holder(self, *, force: bool = False) -> bool:
@@ -1959,6 +2329,7 @@ class SlotWorker:
             self.fenced = "slot moved or term changed"
             self.stop.set()
             raise RuntimeError("this host no longer holds the slot")
+        self._replica_wait()
         # What this version IS, signed for the learners (a relay serves them frames it built
         # itself; they check any of them against this): one artifact per publication.
         head = None
@@ -1996,8 +2367,26 @@ class SlotWorker:
         )
         return ((MA.POLL_AUTH_METADATA_KEY, auth),)
 
+    def _wait_for_the_first_census(self) -> None:
+        """Under a sealed census a slot takes no row before it holds a census record: a row
+        admitted without one could not be checked against a signed count afterwards.  The
+        validators issue the first record as they start; the wait is bounded (three census
+        periods), after which the slot serves and says so in its log and status."""
+        view = getattr(self, "census_view", None)
+        if view is None:
+            return
+        deadline = time.monotonic() + 3.0 * float(self.census_rule.epoch_s) + 10.0
+        while view.current(force=True).epoch <= 0 and time.monotonic() < deadline and not self.stop.is_set():
+            time.sleep(0.5)
+        self.census_missing_at_start = view.current().epoch <= 0
+        if self.census_missing_at_start:
+            print(f"[owner-slot {self.slot}] OWNER_CENSUS_MISSING no census record after "
+                  f"{3.0 * float(self.census_rule.epoch_s) + 10.0:.0f} s: every row is admitted until one is issued", flush=True)
+
     def attach_relay(self) -> None:
         from mesh.control import learner_tier as LT
+
+        self._wait_for_the_first_census()
         from mesh.control import schema as S
         from mesh.runtime.backbone.client import BackboneConnection, BackboneExpertMesh
         from mesh.wire import ids
@@ -2128,10 +2517,19 @@ class SlotWorker:
                 relay_v = have.get(key.wire_key, (-1, ""))[0]
                 if relay_v >= cur_v:
                     if relay_v > cur_v:
+                        if self.replica_policy is not None:
+                            self._refuse_slot(
+                                f"REFUSED_STALE_OWNER_STATE: relay has {key.wire_key} v{relay_v}, this host's "
+                                f"directory rebuilds v{cur_v}: it is behind what was published")
                         raise RuntimeError(
                             f"relay has {key.wire_key} v{relay_v}, journal rebuilds v{cur_v}: "
                             "the journal on this host is behind what was published"
                         )
+                    relay_sum = str(have.get(key.wire_key, (-1, ""))[1] or "")
+                    if self.replica_policy is not None and relay_sum and relay_sum != str(st.checksum):
+                        self._refuse_slot(
+                            f"REFUSED_STALE_OWNER_STATE: relay has {key.wire_key} v{relay_v} with checksum "
+                            f"{relay_sum}, this host's directory rebuilds {st.checksum}")
                     continue
                 replayed = self._replay_artifacts.get(key.wire_key)
                 if (
@@ -2188,6 +2586,19 @@ class SlotWorker:
         )
 
     # -- status -----------------------------------------------------------
+    def _census_status(self):
+        view = getattr(self, "census_view", None)
+        if view is None:
+            return None
+        from mesh.runtime import expert_census as _EC
+
+        cur = view.current()
+        return dict(_EC.census_summary(self.census_rule, cur),
+                    records_refused=int(view.refused),
+                    rows_admitted_by_redraws={str(k): int(v) for k, v in sorted(self.census_rows_admitted_by_widen.items())},
+                    versions_without_a_start_epoch=int(self.cohort_book.unplaced_versions),
+                    missing_at_start=bool(getattr(self, "census_missing_at_start", False)))
+
     def _write_status(self, *, final: bool = False) -> None:
         mem = proc_status_bytes()
         mesh = self.mesh
@@ -2234,6 +2645,8 @@ class SlotWorker:
                      experts_handed_to_the_kit_and_not_yet_folded=len(self._window_in_flight))
                 if self.window is not None else None
             ),
+            "replica": (dict(self.replicator.status(), wait_log=self.replica_waits[-200:] if not final else self.replica_waits)
+                        if self.replicator is not None else None),
             "journal_entries_written": self.journal.entries_written if hasattr(self, "journal") else 0,
             "journal_bytes_written": self.journal.bytes_written if hasattr(self, "journal") else 0,
             "pending_ack_rows": int(mesh.pending_evidence_ack_count()) if mesh is not None else 0,
@@ -2247,6 +2660,7 @@ class SlotWorker:
             },
             "evidence_received": float(conn_metrics.get("evidence_received", 0.0)),
             "non_cohort_refused": int(getattr(self, "non_cohort_refused", 0) or 0),
+            "census": self._census_status(),
             "rows_dropped_by_reason": dict(getattr(self, "rows_dropped_by_reason", {}) or {}),
             "evidence_accepted_on_admission_after_waiting": int(
                 getattr(type(getattr(self, "evidence_guard", None)), "accepted_on_admission", 0)
@@ -2289,6 +2703,10 @@ class SlotWorker:
             ck = self.checkpoint_on_taking_the_slot()
             if ck is not None:
                 print(f"[slot {self.slot}] checkpoint on taking the slot {ck}", flush=True)
+        if self.replica_policy is not None:
+            self._start_replication()
+            print(f"[slot {self.slot}] owner state replication on: {self.replica_policy} "
+                  f"inherited in-sync hosts {[h.hex()[:12] for h in self._replica_inherited]}", flush=True)
         self.attach_relay()
         self.phase = "publishing"
         sent = self.publish_missing()
@@ -2336,6 +2754,8 @@ class SlotWorker:
                     print(f"[slot {self.slot}] controller error step={self.step}: {exc!r}", flush=True)
                     traceback.print_exc()
                 now = time.monotonic()
+                if len(self.folds) > folds_before:
+                    self.release_bank_memory()
                 if len(self.folds) > folds_before or now - last_bump >= self._idle_step_period(now - t_serving):
                     self.step += 1
                     last_bump = now
@@ -2363,6 +2783,7 @@ class SlotWorker:
                 if now - last_status >= float(self.args.status_period_s):
                     last_status = now
                     self._write_status()
+                    self.release_bank_memory()
                 time.sleep(0.02)
         finally:
             self.phase = "stopped"
@@ -2384,6 +2805,8 @@ class SlotWorker:
                 self.verifier.stop_cache()
             except Exception:  # noqa: BLE001
                 pass
+            if self.replicator is not None:
+                self.replicator.stop()
             self.journal.close()
         return 0
 
@@ -2440,8 +2863,57 @@ def _host_main(args: argparse.Namespace) -> int:
     liveness = OH.HostLiveness(
         store, run_id=run_id, host_seed=seed, lease_s=float(pol.owner_host_lease_s), relay_endpoint=str(args.relay),
     ).start()
+    from mesh.runtime import expert_owner_host_replica as _replica
+
+    try:
+        replica_policy = _replica.replica_policy_of_run_object(ro)
+    except ValueError as exc:
+        raise SystemExit(f"sealed owner state replication refused: {exc}") from None
+    receiver = None
+    endpoint_lease = None
+    if replica_policy is not None:
+        listen = str(getattr(args, "replica_listen", "") or "")
+        if not listen:
+            raise SystemExit(
+                "REFUSED_NO_REPLICA_LISTEN: the sealed expert profile replicates owner state: start the owner host "
+                "with --replica-listen <address:port> (the address the other owner hosts reach over the private network)")
+        receiver = _replica.ReplicaReceiver(
+            store=store, run_object=ro, host_seed=seed, state_dir=Path(args.state_dir),
+            slots=int(pol.owner_host_slots), listen=listen).start()
+        advertise = str(getattr(args, "replica_advertise", "") or "") or f"{listen.rpartition(':')[0]}:{receiver.port}"
+        endpoint_lease = _replica.EndpointLease(
+            store, run_id=run_id, host_seed=seed, endpoint=advertise, lease_s=float(pol.owner_host_lease_s)).start()
+        print(f"[owner-host {pubkey.hex()[:12]}] owner state receiver at {advertise}", flush=True)
     print(f"[owner-host {pubkey.hex()[:12]}] pid={os.getpid()} slots={pol.owner_host_slots} live", flush=True)
     workers: dict[int, tuple[int, subprocess.Popen, Any]] = {}
+    # Compactions of the slots this host stands by for (journal-only replication): slot -> (process, log, start).
+    compactors: dict[int, tuple[subprocess.Popen, Any, float]] = {}
+    compacted_at: dict[int, tuple[int, float]] = {}          # slot -> (records received when last started, when)
+    compaction_log: list[dict[str, Any]] = []
+    compacting_on = (receiver is not None and int(replica_policy.ckpt_every) == 0
+                     and int(getattr(args, "replica_compactors", 0) or 0) > 0)
+
+    seed_queue_on = receiver is not None and int(replica_policy.ckpt_every) == 0
+    seed_turns: dict[str, Any] = {}
+    if seed_queue_on:
+        import shutil as _shutil
+
+        _shutil.rmtree(work_dir / "first_copies", ignore_errors=True)      # turns of an earlier host process
+
+    def _end_compactor(s: int) -> None:
+        got = compactors.pop(s, None)
+        if got is None:
+            return
+        proc, fh, _t0 = got
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=20)
+        fh.close()
+
     slots_below = int(args.slots_below)
     try:
         while not stop.is_set():
@@ -2472,6 +2944,11 @@ def _host_main(args: argparse.Namespace) -> int:
                     if s in workers:
                         continue
                     log_path = work_dir / f"slot_{s:04d}.log"
+                    if receiver is not None:
+                        # No link of an earlier holder writes into the slot's directory from here on,
+                        # and no compaction of this host does.
+                        _end_compactor(s)
+                        receiver.fence(s, term)
                     fh = open(log_path, "ab")
                     cmd = [
                         sys.executable, "-u", "-m", str(args.slot_worker_module), "slot",
@@ -2485,20 +2962,91 @@ def _host_main(args: argparse.Namespace) -> int:
                         "--checkpoint-every-s", str(args.checkpoint_every_s),
                         "--journal-history", str(args.journal_history),
                         "--merge", str(args.merge), "--folds-per-pass", str(args.folds_per_pass),
+                        "--bank-memory", str(getattr(args, "bank_memory", DEFAULT_BANK_MEMORY)),
                     ] + (["--genesis-bank", str(args.genesis_bank)] if str(args.genesis_bank) else []) \
                       + (["--cluster-dir", str(args.cluster_dir)] if str(getattr(args, "cluster_dir", "") or "") else []) \
                       + (["--root-pub", str(args.root_pub)] if str(getattr(args, "root_pub", "") or "") else []) \
-                      + (["--trust-root-sha256", str(args.trust_root_sha256)] if str(getattr(args, "trust_root_sha256", "") or "") else [])
+                      + (["--trust-root-sha256", str(args.trust_root_sha256)] if str(getattr(args, "trust_root_sha256", "") or "") else []) \
+                      + (["--replica-seed-queue", str(work_dir / "first_copies")] if seed_queue_on else [])
                     proc = subprocess.Popen(
                         cmd, stdout=fh, stderr=subprocess.STDOUT,
                         env=slot_worker_env(os.environ, allocator=str(getattr(args, "allocator", "keep"))),
                     )
                     workers[s] = (term, proc, fh)
                     print(f"[owner-host] slot {s} term {term}: worker pid {proc.pid}", flush=True)
+            if seed_queue_on:
+                seed_turns = _replica.grant_seed_turns(
+                    work_dir / "first_copies", [s for s, (_t, p, _f) in workers.items() if p.poll() is None],
+                    int(getattr(args, "replica_first_copies", 2) or 2))
+            if compacting_on and mine is not None:
+                for s in list(compactors):
+                    proc, fh, t0 = compactors[s]
+                    if proc.poll() is not None:
+                        fh.close()
+                        compactors.pop(s)
+                        try:
+                            res = json.loads((work_dir / "compact" / f"compact_slot_{s:04d}.status.json").read_text())
+                        except (OSError, ValueError):
+                            res = {"slot": s, "phase": "unreadable"}
+                        res.update(rc=proc.returncode, wall_s=round(time.monotonic() - t0, 2))
+                        res.pop("restored", None)
+                        compaction_log.append(res)
+                        del compaction_log[:-400]
+                rstat = receiver.status()["slots"]
+                due: list[tuple[float, int, int, int]] = []
+                for key, st in rstat.items():
+                    s = int(key)
+                    if s in mine or s in workers or s in compactors:
+                        continue
+                    try:
+                        holder_term = int(cur.holder(s)[1])
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if int(st.get("term", -1)) != holder_term:
+                        continue
+                    seen, when = compacted_at.get(s, (0, 0.0))
+                    new = int(st.get("appends", 0)) - seen
+                    if new <= 0:
+                        continue
+                    first_new = when or float(st.get("connected_ts", time.time()))
+                    if new >= int(args.replica_compact_records) or time.time() - first_new >= float(args.replica_compact_s):
+                        due.append((-new, s, holder_term, int(st.get("appends", 0))))
+                for _neg, s, holder_term, appends in sorted(due):
+                    if len(compactors) >= int(args.replica_compactors):
+                        break
+                    (work_dir / "compact").mkdir(exist_ok=True)
+                    fh = open(work_dir / "compact" / f"slot_{s:04d}.log", "ab")
+                    cmd = [
+                        sys.executable, "-u", "-m", str(args.slot_worker_module), "compact",
+                        "--slot", str(s), "--term", str(holder_term),
+                        "--run-object", str(args.run_object), "--etcd", str(args.etcd),
+                        "--relay", str(args.relay), "--relay-region", str(args.relay_region),
+                        "--host-key-dir", str(args.host_key_dir), "--state-dir", str(args.state_dir),
+                        "--work-dir", str(work_dir / "compact"), "--threads", str(args.threads),
+                        # what this host keeps of a journal as holder it keeps as standby: an auditor
+                        # who recomputes every fold reads the journal of whichever host holds the slot
+                        "--journal-history", str(args.journal_history),
+                        "--merge", str(args.merge), "--folds-per-pass", str(args.folds_per_pass),
+                        "--bank-memory", str(getattr(args, "bank_memory", DEFAULT_BANK_MEMORY)),
+                    ] + (["--genesis-bank", str(args.genesis_bank)] if str(args.genesis_bank) else []) \
+                      + (["--cluster-dir", str(args.cluster_dir)] if str(getattr(args, "cluster_dir", "") or "") else []) \
+                      + (["--root-pub", str(args.root_pub)] if str(getattr(args, "root_pub", "") or "") else []) \
+                      + (["--trust-root-sha256", str(args.trust_root_sha256)] if str(getattr(args, "trust_root_sha256", "") or "") else [])
+                    _nice = max(0, int(getattr(args, "replica_compact_nice", 10) or 0))
+                    proc = subprocess.Popen(
+                        cmd, stdout=fh, stderr=subprocess.STDOUT,
+                        env=slot_worker_env(os.environ, allocator=str(getattr(args, "allocator", "keep"))),
+                        preexec_fn=(lambda n=_nice: os.nice(n)) if _nice else None,
+                    )
+                    compactors[s] = (proc, fh, time.monotonic())
+                    compacted_at[s] = (appends, time.time())
             _write_json_atomic(status_path, {
                 "pid": os.getpid(), "host_pubkey": pubkey.hex(), "ts": time.time(),
+                **({"compactions": compaction_log[-100:], "compacting_now": sorted(compactors)} if compacting_on else {}),
+                **(seed_turns if seed_queue_on else {}),
                 "liveness_renewals": liveness.renewals, "liveness_failures": liveness.failures,
                 "workers": {str(s): {"term": t, "pid": p.pid, "alive": p.poll() is None} for s, (t, p, _f) in workers.items()},
+                **({"replica_receiver": receiver.status()} if receiver is not None else {}),
             })
             stop.wait(0.5)
     finally:
@@ -2511,6 +3059,12 @@ def _host_main(args: argparse.Namespace) -> int:
             except subprocess.TimeoutExpired:
                 proc.kill()
             fh.close()
+        for s in list(compactors):
+            _end_compactor(s)
+        if endpoint_lease is not None:
+            endpoint_lease.stop(revoke=True)
+        if receiver is not None:
+            receiver.stop()
         liveness.stop(revoke=True)
     return 0
 
@@ -2546,17 +3100,44 @@ def main(argv: Sequence[str] | None = None, *, worker_cls=None) -> int:
                        help="stream (the default): merge a fold's contributors one at a time, bit-identical to the "
                             "kit's merge (mesh/runtime/expert_owner_host_merge.py), with far less memory per fold; "
                             "kit: the kit's own merge")
+        p.add_argument("--bank-memory", choices=("mapped", "resident"), default=DEFAULT_BANK_MEMORY,
+                       help="where the masters and codes of a slot's experts live: 'mapped' (files under --work-dir, "
+                            "released after every fold: an idle expert costs no process memory) or 'resident' (the "
+                            "process's memory, as before).  The same fold results, bit for bit")
         p.add_argument("--allocator", choices=("keep", "default"), default="keep",
                        help="keep (the default, Linux): slot workers keep large buffers instead of mapping and "
                             "unmapping one per temporary, which halves a fold's processor time on x86_64 Linux; "
                             "the worker then keeps its high-water memory.  default: the C library's own settings")
-        p.add_argument("--journal-history", choices=("drop", "keep"), default="drop",
-                       help="keep: never delete journal files a checkpoint covers (an auditor recomputing every fold needs them)")
+        p.add_argument("--replica-journal-keep-mb", type=int, default=2048,
+                       help="sealed journal-only replication: megabytes of journal files a holder keeps a slot after "
+                            "its own checkpoint covers them, for a standby that was away")
+        p.add_argument("--journal-history", choices=("drop", "keep", "verified"), default="drop",
+                       help="keep: never delete journal files a checkpoint covers (an auditor recomputing every fold needs "
+                            "them).  verified: delete one only when the independent check has stated every version in it "
+                            "verified and every in-sync standby has compacted past it (expert_owner_host_verified.py); "
+                            "with no statement nothing is deleted")
 
     h = sub.add_parser("host", help="keep this host live and run a worker per slot the map gives it")
     common(h)
     h.add_argument("--slot-worker-module", default="mesh.runtime.expert_owner_host",
                    help="module run for each slot worker (proofs substitute a deliberately faulty owner)")
+    h.add_argument("--replica-listen", default="",
+                   help="address:port of this host's owner state receiver (required when the sealed profile "
+                        "replicates owner state; port 0: any free port)")
+    h.add_argument("--replica-advertise", default="",
+                   help="address:port the other owner hosts dial for it (default: the listen address)")
+    h.add_argument("--replica-first-copies", type=int, default=2,
+                   help="sealed journal-only replication: first copies of slots to new standbys this host sends at "
+                        "once (the slots that folded most recently first); each runs at the link's speed")
+    h.add_argument("--replica-compactors", type=int, default=2,
+                   help="sealed journal-only replication: compactions of stood-by slots this host runs at once (0: none)")
+    h.add_argument("--replica-compact-records", type=int, default=32,
+                   help="compact a stood-by slot once this many journal records arrived since its last compaction "
+                        "(a pass builds the whole slot: seldom is cheaper; a takeover replays what is not compacted)")
+    h.add_argument("--replica-compact-nice", type=int, default=10,
+                   help="niceness of a compaction: it is the one load of an owner host that can wait")
+    h.add_argument("--replica-compact-s", type=float, default=120.0,
+                   help="... or once its oldest uncompacted record is this many seconds old")
     h.add_argument("--slots-below", type=int, default=0,
                    help="measurement aid: run workers only for assigned slots numbered below this (0 = all)")
     s = sub.add_parser("slot", help="one slot's worker (started by the host process)")
@@ -2566,6 +3147,15 @@ def main(argv: Sequence[str] | None = None, *, worker_cls=None) -> int:
     s.add_argument("--replay-fold-timeout-s", type=float, default=300.0)
     s.add_argument("--takeover-fast-clock-s", type=float, default=60.0,
                    help="a holder that took a slot over counts the kit's idle steps once a second for this long (0: never)")
+    s.add_argument("--replica-seed-queue", default="",
+                   help="directory in which this worker asks its host for a turn to make a standby's first copy")
+    s.add_argument("--refused-wait-s", type=float, default=10.0,
+                   help="a worker that must not serve the slot from this host's directory waits this long before it ends")
+    c = sub.add_parser("compact", help="a standby's host brings its copy of one slot forward (started by the host process)")
+    common(c)
+    c.add_argument("--slot", type=int, required=True)
+    c.add_argument("--term", type=int, required=True)
+    c.add_argument("--replay-fold-timeout-s", type=float, default=300.0)
     k = sub.add_parser("keygen", help="create the host key and print its public key")
     k.add_argument("--host-key-dir", required=True)
     args = ap.parse_args(argv)
@@ -2576,6 +3166,8 @@ def main(argv: Sequence[str] | None = None, *, worker_cls=None) -> int:
         return 0
     if args.cmd == "host":
         return _host_main(args)
+    if args.cmd == "compact":
+        return (worker_cls or SlotWorker)(args).compact()
     return (worker_cls or SlotWorker)(args).run()
 
 

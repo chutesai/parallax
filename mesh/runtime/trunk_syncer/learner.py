@@ -209,6 +209,7 @@ except ModuleNotFoundError as _exc:  # pragma: no cover - depends on S1b landing
 
 
 from mesh.runtime.trunk_syncer import router_avg
+from mesh.runtime.trunk_syncer import learner_ops as _learner_ops
 
 logger = logging.getLogger(__name__)
 
@@ -505,6 +506,11 @@ class LearnerConfig:
     # learner takes the generation from the homes' signed records (``_adopt_generation``) and its
     # health says ``offers_refused`` while the records refuse a fragment's offers. False: as before.
     generation_from_records: bool = False
+    # Sealed legacy_trunk_home.operator_pause (operator_pause.py): the sealed operator key and the run id.
+    # With them a learner that installs a verified pause record of any fragment holds its training step
+    # (health ``operator_paused``, ``pause_due``) until that fragment's next record. None: no such hold.
+    operator_pause_pubkey: bytes | None = None
+    operator_pause_run_id: str = ""
     # Sealed outage.start_relay_majority: the protocol check at start passes with a silent minority of
     # the trunk endpoints (backbone/trunk_transport.py verify_protocol). False: every endpoint must answer.
     start_relay_majority: bool = False
@@ -947,6 +953,9 @@ class _Slot:
     polls_since_head: int = 0
     head_version: int = -1             # newest head version the poll thread has seen (-1 = none yet)
     fresh_head_version: int = -1       # newest version a FRESH (not stale) head named (history_across_terms)
+    # True from a start that went on without a fresh head of this fragment (sealed
+    # outage.start_relay_majority, TrunkLearner._start_without_fresh_head) until one is heard.
+    awaiting_start_head: bool = False
     last_g_norm: float = 0.0
     last_e_norm: float = 0.0
     last_record_at: float | None = None
@@ -1408,12 +1417,24 @@ class TrunkLearner:
         if cfg.fetch_budget_pct > 0:
             self._m.update({"fetch_budget_exceeded": 0, "fetch_budget_skips": 0})
         self._outage_enabled = bool(cfg.stall_alarm_s > 0 or cfg.unmerged_alarm_s > 0
-                                    or cfg.rebuild_stale_offers_s > 0 or cfg.generation_from_records)
+                                    or cfg.rebuild_stale_offers_s > 0 or cfg.generation_from_records
+                                    or cfg.operator_pause_pubkey is not None)
+        # Sealed operator_pause: fragment -> (pause seq, version of the pause record) while the newest
+        # record this learner has seen of the fragment is a verified pause; fragment -> newest version seen.
+        self._operator_pause_authority = None
+        self._operator_paused: dict[int, tuple[int, int]] = {}
+        self._operator_pause_seen_version: dict[int, int] = {}
+        if cfg.operator_pause_pubkey is not None:
+            from mesh.runtime.trunk_syncer import operator_pause as _operator_pause
+            self._operator_pause_authority = _operator_pause.OperatorPauseAuthority(
+                run_id=str(cfg.operator_pause_run_id), pubkey=bytes(cfg.operator_pause_pubkey))
+            self._m.update({"operator_pause_records": 0, "operator_pause_unverified": 0})
         # Sealed generation_from_records: fragment -> rows of this learner the records refused in a row
         # (no accepted row between), and the reason of the last one. Not in a checkpoint: a new process
         # starts counting again.
         self._refused_streak: dict[int, int] = {}
         self._refused_reason: dict[int, str] = {}
+        self._ops = _learner_ops.OfferOps(node=self.node_id, clock=lambda: self._clock(), unmerged_alarm_s=cfg.unmerged_alarm_s)  # operations lane: counted and said, changes nothing
         if cfg.generation_from_records:
             self._m.update({"generations_adopted": 0, "offers_refused_in_records": 0})
         self._health: dict = {"state": "ok", "pause": False}
@@ -1857,7 +1878,8 @@ class TrunkLearner:
             with slot.lock:
                 slot.last_poll_at = now
                 if not head_stale:
-                    self._hear_head_term(slot, getattr(head, "term", slot.term))
+                    self._fresh_head_heard(slot)
+                    self._hear_head_term(slot, getattr(head, "term", slot.term), getattr(head, "endpoint", ""))
                     if self.cfg.history_across_terms:
                         slot.fresh_head_version = max(int(slot.fresh_head_version), head_v)
                     self._note_fresh_head(slot, head_v, head[1])
@@ -1952,16 +1974,64 @@ class TrunkLearner:
                 verify(self.fragment_ids, tolerate_silent_minority=True)
             else:
                 verify(self.fragment_ids)
+        # Sealed outage.start_relay_majority AND the protocol check left a silent minority of endpoints out:
+        # a fragment whose home sits behind such an endpoint has no fresh head now. A strict minority of
+        # the fragments may start without one (``_start_without_fresh_head``); every other case is as before.
+        by_majority = bool(getattr(self.cfg, 'start_relay_majority', False)) and bool(
+            getattr(self.transport, '_protocol_unverified', None))
+        waiting: list[tuple[_Slot, str]] = []
         for slot in self._slots:
-            head = self.transport.head(slot.fragment_id)
+            try:
+                head = self.transport.head(slot.fragment_id)
+            except Exception as exc:  # noqa: BLE001 - judged below
+                # no endpoint gave any answer for this fragment; an answer that is WRONG (another
+                # protocol, a home not ready) is never taken for silence
+                if (not by_majority or getattr(exc, 'fatal_protocol', False)
+                        or type(exc).__name__ != 'TrunkTransportError'):
+                    raise
+                waiting.append((slot, f'{type(exc).__name__}: {exc}'[:160]))
+                continue
             if bool(getattr(head, 'stale', False)):
-                raise TrunkLearnerError(f'fragment {slot.fragment_id}: no fresh home handshake')
+                if not by_majority:
+                    raise TrunkLearnerError(f'fragment {slot.fragment_id}: no fresh home handshake')
+                waiting.append((slot, 'stale head'))
+                continue
             with slot.lock:
-                self._hear_head_term(slot, getattr(head, 'term', slot.term))
+                self._hear_head_term(slot, getattr(head, 'term', slot.term), getattr(head, "endpoint", ""))
                 if self.cfg.history_across_terms:
                     slot.fresh_head_version = max(int(slot.fresh_head_version), int(head[0]))
                 self._note_fresh_head(slot, int(head[0]), head[1])
+        if waiting:
+            self._start_without_fresh_head(waiting)
         self._protocol_verified = True
+
+    def _start_without_fresh_head(self, waiting) -> None:
+        """Sealed outage.start_relay_majority. ``waiting``: the fragments no endpoint has a fresh head of
+        at start (their home's relay does not answer). When they are a strict MINORITY of this learner's
+        fragments the start goes on: for each of them nothing is heard (no term, no anchor), no offer is
+        made (``_maybe_offer`` holds it) and records are polled as for any fragment; the first FRESH
+        head a poll brings (judged for the profile by the transport like every fresh answer) puts the
+        fragment in the ordinary state. Half or more of the fragments without a fresh head end the start."""
+        total = len(self._slots)
+        names = ", ".join(str(slot.fragment_id) for slot, _why in waiting)
+        if len(waiting) * 2 >= total:
+            raise TrunkLearnerError(
+                f'fragments {names}: no fresh home handshake ({len(waiting)} of {total}: not a minority)')
+        for slot, _why in waiting:
+            with slot.lock:
+                slot.awaiting_start_head = True
+        self._bump("start_fragments_without_fresh_head", float(len(waiting)))
+        _log_event("trunk_START_WITHOUT_FRESH_HEAD", {
+            "fragments": [int(slot.fragment_id) for slot, _why in waiting], "of": int(total),
+            "why": sorted({why for _slot, why in waiting})[:4], "node": self.node_id})
+
+    def _fresh_head_heard(self, slot: _Slot) -> None:
+        """Under ``slot.lock``, where a fresh head has just been heard: a fragment that started without
+        one (``_start_without_fresh_head``) is in the ordinary state from here on."""
+        if getattr(slot, 'awaiting_start_head', False):
+            slot.awaiting_start_head = False
+            self._bump("start_fragments_fresh_head_arrived")
+            _log_event("trunk_START_FRAGMENT_FRESH_HEAD", {"fragment": int(slot.fragment_id), "node": self.node_id})
 
     def on_step_completed(self, step: int, tokens_this_step: int, step_s: float | None = None) -> None:
         """Trainer thread, after the optimizer step. Folds the step's wall
@@ -1979,6 +2049,7 @@ class TrunkLearner:
         self._verify_protocol()
         step = int(step)
         self._step = step
+        self._ops.tick()
         tokens = int(tokens_this_step)
         self._nominal_tokens_per_step = tokens
         now = self._clock()
@@ -2222,9 +2293,14 @@ class TrunkLearner:
             state = "offers_unmerged"
         else:
             state = "ok"
+        operator_paused = dict(self._operator_paused)
+        if operator_paused:
+            # sealed operator_pause: the operator's signed pause is in the chain of these fragments. Not
+            # an outage and not a fault of this learner: it holds its step until the operator's resume.
+            state = "operator_paused"
         steps_unmerged = max(0, int(self._step) - int(self._last_record_step))
-        pause = bool(state == "trunk_stalled" and cfg.outage_max_local_steps > 0
-                     and steps_unmerged >= cfg.outage_max_local_steps)
+        pause = bool(operator_paused) or bool(state == "trunk_stalled" and cfg.outage_max_local_steps > 0
+                                              and steps_unmerged >= cfg.outage_max_local_steps)
         previous = self._health
         if state == "ok":
             since = None
@@ -2245,6 +2321,26 @@ class TrunkLearner:
             health["fragments_refused"] = len(refused_fragments)
             if refused_fragments:
                 health["refused_reasons"] = sorted({self._refused_reason.get(f, "") for f in refused_fragments})
+        if operator_paused:
+            health["operator_pause_seq"] = max(seq for seq, _v in operator_paused.values())
+            health["fragments_paused"] = len(operator_paused)
+        if operator_paused or previous.get("state") == "operator_paused":
+            # its own lines, never an outage alarm: nothing is wrong with the trunk or with this machine
+            if state != previous.get("state"):
+                if state == "operator_paused":
+                    _log_event("trunk_OPERATOR_PAUSED", health)
+                else:
+                    _log_event("trunk_OPERATOR_RESUMED", {"held_s": previous.get("for_s"), "now": state,
+                                                          "step": int(self._step), "node": self.node_id})
+                    # the hold is not held against the learner as steps without a record
+                    self._last_record_step = max(self._last_record_step, int(self._step))
+                self._health_alarm_at = now
+                if state not in ("ok", "operator_paused"):
+                    self._bump("outage_alarms")
+                    _log_event("trunk_OUTAGE_ALARM", health)
+            self._health_since = since
+            self._health = health
+            return health
         if state != previous.get("state"):
             if state == "ok":
                 _log_event("trunk_OUTAGE_CLEARED", {
@@ -2267,6 +2363,11 @@ class TrunkLearner:
     def health(self) -> dict:
         """The last judgement of ``evaluate_health`` (``{"state": "ok", ...}`` when detection is off)."""
         return dict(self._health)
+
+    def ops_offers(self) -> dict:
+        """What became of this learner's offers (merged, refused by reason, age of the last merge):
+        counted from the records whatever the run seals; see ``learner_ops``."""
+        return self._ops.snapshot()
 
     def pause_due(self) -> bool:
         """True when the trainer should stop taking steps until the trunk returns."""
@@ -2425,6 +2526,11 @@ class TrunkLearner:
         return COV.scheduled(str(slot.cov_salt), int(slot.fragment_id), version, int(self.node_id), int(slot.cov_m))
 
     def _maybe_offer(self, slot: _Slot, step: int, *, terminal: bool = False) -> _Pending | None:
+        if getattr(slot, 'awaiting_start_head', False):
+            # started without a fresh head of this fragment (sealed outage.start_relay_majority): its
+            # home's term and head are not known, so nothing is offered for it until one is heard
+            self._bump("start_no_fresh_head_offer_holds")
+            return None
         if (self.cfg.sync_compact_max_chain >= 2 and self.cfg.sync_compact_period_s > 0
                 and not terminal and int(self._sync_head.get(slot.fragment_id, -1)) > int(slot.version)):
             # sealed sync_compact with a period: the fragment is knowingly behind the head, and the home
@@ -2970,16 +3076,25 @@ class TrunkLearner:
                                 "hydrate": "send_cancelled_hydrate", "sealed": "send_cancelled_sealed",
                                 "terminal_timeout": "send_cancelled_terminal_timeout"}[reason])
                     return
+                refusal_text = ""
                 try:
                     self.transport.send(env, packets)
                     outcome = "accepted"
                 except Exception as exc:  # noqa: BLE001
+                    refusal_text = str(exc)
                     if _is_sealed_refusal(exc):
                         outcome = "sealed"
                     else:
                         outcome = "refused" if _is_refusal(exc) else "uncertain"
-                if self.grant_citations is not None:  # update_guards hook: a refused offer gives its grants back
-                    (self.grant_citations.release if outcome in ("refused", "sealed") else self.grant_citations.confirm)(offer_id)
+                if self.grant_citations is not None:  # update_guards hook: a refused offer gives its grants back unless expired/reused
+                    grant_unusable = any(
+                        tok in refusal_text
+                        for tok in ("guard_retry_grant_record_absent", "guard_retry_grant_too_old", "guard_grant_reused")
+                    )
+                    if outcome in ("refused", "sealed") and not grant_unusable:
+                        self.grant_citations.release(offer_id)
+                    else:
+                        self.grant_citations.confirm(offer_id)
                 finished = time.monotonic()
                 self._settle_send(slot, pend, handle, outcome, finished - handle.dispatched_at, finished - started, nbytes)
                 if outcome == "uncertain" and getattr(self, "_offer_resend_hold_s", 0.0) > 0.0:
@@ -3253,6 +3368,7 @@ class TrunkLearner:
                 # stands (once per dispatched offer, see the module docstring).
                 self._undo_debit(slot, pend, reason="transport" if outcome == "refused" else ((handle.fence_reason or outcome) if pend.terminal_deadline is not None else outcome))
                 self._bump("send_refused_late")
+                self._ops.note_send_refused(slot.fragment_id, outcome)
                 if outcome == "sealed":
                     slot.sealed = True
                     self._drop_unsent(slot, pend, pub=None, counter="sealed_refusals")
@@ -3302,6 +3418,7 @@ class TrunkLearner:
                 pend.inflight = False
                 pend.debit = None
                 self._bump("send_refused")
+                self._ops.note_send_refused(slot.fragment_id, pend.refused_reason or outcome)
                 return
             self._await_pending_fold(slot)
             if outcome == "uncertain" and not handle.settled:
@@ -3388,6 +3505,7 @@ class TrunkLearner:
             slot.leak_streak_by_class[cls_name] = slot.leak_streak_by_class.get(cls_name, 0) + 1 if over else 0
         slot.offers += 1
         self._bump("offers_sent")
+        self._ops.note_sent()
         self._bump("bytes_sent", d.nbytes)
 
     @torch.no_grad()
@@ -3638,6 +3756,10 @@ class TrunkLearner:
             env_kwargs.update(cited_envelope_fields(
                 self.grant_citations, slot.fragment_id, offer_id=pend.offer_id,
                 claimed_tokens=env_tokens, claimed_steps=env_steps))
+        if getattr(self, "state_commitment_fn", None) is not None:  # sealed spot_state_commitment hook: 64 hex characters naming the learner's state at the start of this window (mesh/guards/spot_commit.py)
+            env_kwargs["state_root"] = str(self.state_commitment_fn(slot.fragment_id, pend))
+        if getattr(self, "data_span_fn", None) is not None:  # sealed spot_data_span hook: the batches this window trained on, inside what the learner signs (mesh/guards/spot_span.py)
+            env_kwargs.update(self.data_span_fn(slot.fragment_id, job, pend, c_steps=env_kwargs["c_steps"], c_tokens=env_kwargs["c_tokens"]))
         env = self._envelope_cls(**env_kwargs)
         self._last_densities = dict(densities)
         if mismatches:
@@ -3932,6 +4054,7 @@ class TrunkLearner:
                 if zero:
                     self._bump("zero_updates")
                 self._resolve_pending(slot, record, final=False, zero_update=zero and not carry)
+                self._ops.note_record(slot.fragment_id, record, self.node_id, self.incarnation)
                 if self.cfg.generation_from_records:
                     self._adopt_generation(slot, record)
                 self._bump("records_applied")
@@ -3995,7 +4118,8 @@ class TrunkLearner:
             head_version, head_digest = head
             if not bool(getattr(head, "stale", False)):
                 with slot.lock:
-                    self._hear_head_term(slot, getattr(head, "term", slot.term))
+                    self._fresh_head_heard(slot)
+                    self._hear_head_term(slot, getattr(head, "term", slot.term), getattr(head, "endpoint", ""))
                     if self.cfg.history_across_terms:
                         slot.fresh_head_version = max(int(slot.fresh_head_version), int(head_version))
                     self._note_fresh_head(slot, int(head_version), head_digest)
@@ -4059,10 +4183,37 @@ class TrunkLearner:
             salt = None
         slot.cov_version, slot.cov_m, slot.cov_rot, slot.cov_salt = rec_version, strata, start, salt
 
+    def _note_operator_pause(self, slot: _Slot, record) -> None:
+        """Sealed operator_pause; for every committed record seen. The newest record of a fragment decides:
+        a pause record that carries the sealed operator key's signature of its pause statement puts the
+        fragment on hold; any later record (the operator's resume, or whatever follows) ends it. A pause
+        mark that does not verify is counted and holds nothing: only the operator can hold a learner."""
+        from mesh.runtime.trunk_syncer import operator_pause as _operator_pause
+        fid, version = int(slot.fragment_id), int(record.version)
+        if version <= self._operator_pause_seen_version.get(fid, -1):
+            return
+        self._operator_pause_seen_version[fid] = version
+        was = self._operator_paused.pop(fid, None)
+        if _operator_pause.is_pause_record(record):
+            if self._operator_pause_authority.verify_record(record):
+                seq = int(_operator_pause.record_seq(record) or 0)
+                self._operator_paused[fid] = (seq, version)
+                self._bump("operator_pause_records")
+                if was is None:
+                    _log_event("trunk_OPERATOR_PAUSE_RECORD", {"fragment": fid, "version": version, "seq": seq, "node": self.node_id})
+            else:
+                self._bump("operator_pause_unverified")
+                _log_event("trunk_OPERATOR_PAUSE_UNVERIFIED", {"fragment": fid, "version": version, "node": self.node_id})
+        elif was is not None:
+            _log_event("trunk_OPERATOR_PAUSE_ENDED", {"fragment": fid, "version": version, "seq": was[0],
+                                                      "reason": str(getattr(record, "reason", "")), "node": self.node_id})
+
     def _note_record_stats(self, slot: _Slot, record) -> None:
         """Every committed record seen (poll or hydrate suffix) may carry the
         fleet p50 step time; the newest one is the aligner's target."""
         stats = getattr(record, "stats", None)
+        if self._operator_pause_authority is not None:
+            self._note_operator_pause(slot, record)
         if self.cfg.coverage_spread:
             self._note_coverage_stamp(slot, record)
         if self.cfg.p1_partial and not slot.layout.router:
@@ -4139,7 +4290,7 @@ class TrunkLearner:
             held = int(slot.head_hint_floor)       # what a head said is an address for offers, not a fence
         return max(held, int(slot.signed_term))
 
-    def _hear_head_term(self, slot: _Slot, head_term) -> None:
+    def _hear_head_term(self, slot: _Slot, head_term, endpoint: str = "") -> None:
         """Under ``slot.lock``. The ONE place a head's term reaches a slot.
 
         No record signatures: the head is the trusted side's word and the term held follows it (as before).
@@ -4183,8 +4334,14 @@ class TrunkLearner:
                 slot.signed_term = granted_term
                 slot.term = max(int(slot.term), granted_term)
                 self._bump("granted_terms_adopted")
+            said = getattr(self.transport, "note_term_refusal", None)
             if head_term > max(int(slot.signed_term), int(slot.record_term)):
+                # (not said by the relay's name: an honest relay that does not hold the grant yet names
+                #  the new term in its head too; the number is simply not believed)
                 self._bump("head_terms_ignored_without_grant")
+            elif 0 < head_term < int(slot.signed_term) and int(slot.signed_term) == granted_term:
+                self._bump("head_terms_stale")
+                self._leave_relay_of_stale_term(slot, head_term, endpoint=endpoint)
             return
         now = self._clock()
         self._expire_head_hint(slot, now)
@@ -4209,6 +4366,40 @@ class TrunkLearner:
         slot.head_hint_term = head_term
         slot.head_hint_until = now + HEAD_TERM_HINT_WAIT_S
         self._bump("head_term_hints")
+
+    def _leave_relay_of_stale_term(self, slot: _Slot, term: int, *, endpoint: str = "", served_a_record: bool = False) -> None:
+        """Sealed ``legacy_trunk_home.signed_terms`` only. A relay named, in a head or by handing out a
+        record, a term BELOW the one the validators granted (this learner verified the grant): a mirror
+        behind a takeover, or a relay that goes on naming the deposed home. Nothing of the lower term is
+        current here (the fence is the granted term). It is said by the relay's name
+        (``trunk_TERM_REFUSED``, reason ``stale_term``), at most once a minute per relay and fragment,
+        and when it is said the reads move to the other relays: without that a relay that keeps handing
+        out the deposed home's records holds the learner on them for as long as it answers."""
+        granted = getattr(self.transport, "terms_granted", None)
+        said = getattr(self.transport, "note_term_refusal", None)
+        if not (callable(granted) and callable(said)):
+            return
+        try:
+            if granted() is not True:
+                return
+            granted_term = int(self.transport.granted_term(slot.fragment_id))
+            if not 0 < int(term) < granted_term:
+                return
+            if not endpoint:
+                served = getattr(self.transport, "served_by", None)
+                endpoint = served(slot.fragment_id) if callable(served) else ""
+            what = "handed out a record signed at" if served_a_record else "names in its head"
+            avoid = getattr(self.transport, "avoid_relay", None)
+            if callable(avoid) and endpoint:
+                avoid(endpoint)                    # the fragment's reads go to the other relays for a while
+            if said(endpoint, slot.fragment_id, "stale_term",
+                    f"the relay {what} term {int(term)}, below the granted term {granted_term}: the home of that "
+                    "term no longer holds the fragment"):
+                other = getattr(self.transport, "use_other_relays", None)
+                if callable(other):
+                    other(slot.fragment_id)
+        except Exception:  # noqa: BLE001 - saying it must never cost the learner its poll
+            self._bump("transport_errors")
 
     def _expire_head_hint(self, slot: _Slot, now: float | None = None) -> None:
         """Under ``slot.lock``. Settle what a head said: confirmed by a verified record (then the record
@@ -4359,7 +4550,8 @@ class TrunkLearner:
                 return False
             if not bool(getattr(head, "stale", False)):
                 with slot.lock:
-                    self._hear_head_term(slot, getattr(head, "term", slot.term))
+                    self._fresh_head_heard(slot)
+                    self._hear_head_term(slot, getattr(head, "term", slot.term), getattr(head, "endpoint", ""))
                     if self.cfg.history_across_terms:
                         slot.fresh_head_version = max(int(slot.fresh_head_version), int(head[0]))
                     self._note_fresh_head(slot, int(head[0]), head[1])
@@ -4498,6 +4690,7 @@ class TrunkLearner:
             earlier_term = verdict != "current"
         if verdict == "refused":
             self._bump("records_ignored_term")     # a lower-term (pre-failover) publication of THIS home is fenced off
+            self._leave_relay_of_stale_term(slot, term, served_a_record=True)
             return False
         if int(record.version) <= slot.version and not at_version:
             self._bump("records_stale")            # never regress: a mirror behind the box
@@ -4584,6 +4777,7 @@ class TrunkLearner:
             if numerical_carry and not self.cfg.publication_residual:
                 raise TrunkLearnerError('home uses numerical carry but learner capability is disabled')
             self._resolve_pending(slot, record, final=final, zero_update=zero_update and not numerical_carry)
+            self._ops.note_record(slot.fragment_id, record, self.node_id, self.incarnation)
             if self.cfg.generation_from_records:
                 self._adopt_generation(slot, record)
             if final:
@@ -6179,6 +6373,7 @@ class TrunkLearner:
         with self._mlock:
             out: dict = dict(self._m)
         out["incarnation"] = self.incarnation
+        out["ops_offers"] = self._ops.snapshot()
         out["step"] = self._step
         out["progress_source_tensors"] = len(self._progress_names)
         out["step_s_ema"] = self.step_s_ema()

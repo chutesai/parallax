@@ -148,6 +148,7 @@ def export_spark_genesis(
     accumulation: int = 1,
     optimized_recipe: bool = True,
     ordered_reductions: bool = False,
+    join_transport: str = '',
     seed: int = 42,
     lr: float = 1e-4,
     weight_decay: float = 0.01,
@@ -570,6 +571,7 @@ def export_spark_genesis(
                     recipe_cid=recipe_cid,
                     **({'optimized_recipe': True} if optimized_recipe else {}),
                     **({'ordered_reductions': True} if ordered_reductions else {}),
+                    **({'join_transport': '+'.join(S.join_transport_features(join_transport))} if join_transport else {}),
                 ),
                 **({'native_lr_schedule': dict(validated_lr_schedule)} if validated_lr_schedule is not None else {}),
             )
@@ -711,6 +713,7 @@ def export_spark_genesis(
                     optimized_recipe=optimized_recipe,
                     ordered_reductions=ordered_reductions,
                     sr_run_seed=sr_seed,
+                    join_transport=S.join_transport_of(owner_run),
                 )
                 if part.get('_is_template'):
                     class_template_entries.append(dict(capacity_class='m5max-128', cid=root_cid))
@@ -736,6 +739,7 @@ def export_spark_genesis(
                     bookkeeping={},
                     common_recipe=common_recipe,
                     owner_state=owner_state,
+                    join_transport=S.join_transport_features(join_transport),
                 )
                 root_cid = writer.finish(
                     run=owner_run,
@@ -1071,6 +1075,7 @@ def main(argv=None) -> int:
         accumulation=int(cfg.get('accumulation', 1)),
         optimized_recipe=bool(cfg.get('optimized_recipe', True)),
         ordered_reductions=bool(cfg.get('ordered_reductions', False)),
+        join_transport=str(cfg.get('join_transport', '') or ''),
         seed=int(cfg.get('seed', 42)),
         lr=float(cfg.get('lr', 1e-4)),
         weight_decay=float(cfg.get('weight_decay', 0.01)),

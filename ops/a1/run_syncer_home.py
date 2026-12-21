@@ -110,6 +110,13 @@ SERVICE_WINDOW = 200            # records per fragment kept for the service-time
 RECENT_WINDOW = 16              # records per fragment exposed verbatim in /status (learning progress)
 
 
+# How long a home at its start waits for its relay's TLS run-binding check when the relay could not be
+# reached at the first probe (and never longer than the per-request limit MESH_TRUNK_SYNCER_TIMEOUT_S, which
+# is what a first request on a connecting channel waited before the check existed). The launcher gives a
+# home 180 s to answer on its status port (launch_common.py --status-port-timeout-s): this stays inside it.
+HOME_START_RELAY_WAIT_S = 120.0
+
+
 class HomeError(RuntimeError):
     pass
 
@@ -262,7 +269,7 @@ class HomeConfig:
         # B5 live promotion: follow the relay's ACTIVE owner assignment —
         # the trunk role weight (owner / learner) of every roster member
         # flips at the next window after an adoption or handoff activates
-        # (mesh/runtime/promotion_trigger.roster_with_assignment). 0 = off
+        # (mesh/runtime/assignment_views.roster_with_assignment). 0 = off
         # (roster.json is the only source of roles, as before).
         self.assignment_poll_s = _float_env(env, "MESH_TRUNK_ASSIGNMENT_POLL_S", 0.0)
         # D3' prepare ack (joiner roster): the start-line directory whose lease this home's
@@ -303,6 +310,8 @@ class HomeConfig:
             )
             TA.optional(ro, allow_legacy_unmarked=self.allow_legacy_unmarked)
             _set_sealed_tls(ro)
+            from mesh.control import content_keys as _content_keys
+            _content_keys.set_sealed_policy(ro)      # sealed content keys: this home names itself on its blob reads
         except Exception as exc:
             raise HomeError(f"failed to verify/decode sealed RunObject {self.run_object_path}: {exc}") from exc
         mismatches = TA.verify_env_against_sealed_policy(ro, env)
@@ -434,6 +443,12 @@ def apply_sealed_home_flags(syncer, run_object) -> dict:
     if pol.get("router_gate_bf16") is True:
         syncer.engine.router_gate_bf16 = True
         out["router_gate_bf16"] = True
+    if pol.get("offers_stay_compact") is True:
+        # the relays hand offer frames over as they were uploaded; this home's transport expands them
+        if pol.get("offer_coding") != "compact1" or not hasattr(syncer.transport, "expand_kept_offers"):
+            raise HomeError("sealed offers_stay_compact needs offer_coding compact1 and a relay transport on this home (refusing to start)")
+        syncer.transport.expand_kept_offers = True
+        out["offers_stay_compact"] = True
     return out
 
 
@@ -594,6 +609,66 @@ def apply_sealed_halt_resume(syncer, run_object, *, run_id: str, root_pubkey: by
     return authority
 
 
+def apply_sealed_operator_pause(syncer, run_object, *, run_id: str):
+    """Sealed ``legacy_trunk_home.operator_pause`` (mesh/runtime/trunk_syncer/operator_pause.py): the holder
+    of the operator key (halt_resume_pubkey) may pause and resume the trunk of the whole run by a signed
+    statement in one control-store row. From the verified run object and from nowhere else. Returns the
+    authority, or None when the run does not seal the key: nothing changes then."""
+    from mesh.runtime.trunk_syncer import operator_pause as _OP
+    try:
+        authority = _OP.authority_from_policy(run_object, run_id=str(run_id)) if isinstance(run_object, Mapping) else None
+    except ValueError as exc:
+        raise HomeError(f"sealed operator_pause is not usable (refusing to start): {exc}") from exc
+    if authority is None:
+        return None
+    if getattr(syncer, "halt_resume", None) is None:
+        raise HomeError("sealed operator_pause needs the sealed operator key (halt_resume_pubkey) applied first")
+    syncer.attach_operator_pause(authority)
+    logger.info("home: the operator key %s... may pause and resume the whole run (sealed operator_pause)",
+                authority.pubkey.hex()[:16])
+    return authority
+
+
+def poll_operator_pause(syncer, store, run_id: str, seen: dict, *, now: float | None = None) -> list:
+    """Read the run's operator-pause row (operator_pause.store_key; written by ops/launch/fine3/pause_run.py,
+    also while no home is up), hand a NEW row to the syncer (a pause is armed, a resume disarms), and write
+    the pause record of every fragment that is due and stands between two rounds. Returns the records
+    committed. A row the syncer refuses is counted and logged there once: `seen["row"]` keeps an unchanged
+    wrong row from being counted on every poll. Nothing at all on a run without the sealed key."""
+    from mesh.runtime.trunk_syncer import operator_pause as _OP
+    if getattr(syncer, "operator_pause", None) is None:
+        return []
+    if store is not None:
+        try:
+            row, _rev = store.get(_OP.store_key(run_id))
+        except Exception as exc:  # noqa: BLE001 - the store is tried again on the next poll; an armed pause stays armed
+            logger.debug("operator pause row not read: %s", exc)
+            row = None
+        raw = None if row is None else bytes(row.value)
+        if raw is not None and seen.get("row") != raw:
+            seen["row"] = raw
+            try:
+                statement = json.loads(raw.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                statement = None                   # refused by the syncer as malformed, counted there
+            try:
+                syncer.arm_operator_pause(statement)
+            except _OP.OperatorPauseError:
+                pass
+    out = []
+    for p in list(syncer.fragments):
+        if not syncer.operator_pause_due(p):
+            continue
+        try:
+            rec = syncer.commit_operator_pause(p, now=now)
+        except Exception as exc:  # noqa: BLE001 - a commit fault: the pause stays armed and is tried again
+            logger.warning("fragment %d: operator pause record not committed yet: %s", p, exc)
+            continue
+        if rec is not None:
+            out.append(rec)
+    return out
+
+
 def poll_halt_resume(syncer, store, run_id: str, seen: dict, *, now: float | None = None) -> list:
     """For every fragment this home holds stopped by a recorded halt: read the operator's statement from
     its control-store row (halt_resume.store_key; written by ops/launch/fine3/resume_halted_fragment.py,
@@ -720,6 +795,8 @@ def _load_verified_run_object(
     _activate_native_kernels_or_fail(ro)
     from mesh.runtime.backbone.tls import set_sealed_transport_security as _set_sealed_tls
     _set_sealed_tls(ro)
+    from mesh.control import content_keys as _content_keys
+    _content_keys.set_sealed_policy(ro)      # sealed content keys: this home names itself on its blob reads
     return ro
 
 
@@ -1220,7 +1297,7 @@ def build_states(cfg: HomeConfig, transport: Any, manifest: Mapping[str, Any], f
             # bytes PLUS the K velocity / controller / residual / meta the
             # migration kept. Digest-checked against the manifest so the boxes'
             # version-0 verification and the home master agree bit for bit.
-            from mesh.runtime.gdn2_migration import MigrationError, load_migrated_home_states
+            from mesh.runtime.migrated_home_state import MigrationError, load_migrated_home_states
 
             try:
                 st = load_migrated_home_states(migrated, [p], manifest_digests=digests, run_epoch=cfg.run_epoch,
@@ -1438,6 +1515,25 @@ class Home:
             self.transport.use_seats(
                 resolve=lambda _ep, _d=self._seat_directory, _seat=cfg.self_relay: _d.resolve(_seat),
                 on_move=_seat_moved)
+        # A relay that could not be reached when this home opened its channel (not listening yet, or a
+        # handshake that failed or timed out) has not passed the TLS run-binding check, and every request on
+        # that channel is refused until it has: the three quick attempts of the first read then ended the
+        # home ~2 s after its start. The check is made again here with a back-off, BEFORE the first request,
+        # for at most HOME_START_RELAY_WAIT_S (inside the launcher's 180 s wait for this home's status
+        # port). A relay that answers with a certificate of another run is refused at once.
+        _wait_relay = getattr(self.transport, "wait_run_binding", None)
+        if _wait_relay is not None:
+            from mesh.runtime.backbone.trunk_transport import TrunkTransportError as _TrunkTransportError
+            _t_wait = time.monotonic()
+            try:
+                _probes = _wait_relay(min(float(cfg.timeout_s), HOME_START_RELAY_WAIT_S))
+            except _TrunkTransportError as exc:
+                self.transport.close()
+                raise HomeError(f"{exc} (home {cfg.self_relay}, dial {cfg.dial}): refusing to start") from None
+            if _probes:
+                logger.info("home %s: relay %s passed the TLS run binding check %.1f s after this home opened its "
+                            "channel (%d probes); no request was sent before", cfg.self_relay, cfg.dial,
+                            time.monotonic() - _t_wait, _probes)
         try:
             states, since_seq, self.origin = build_states(
                 cfg, self.transport, self.manifest, self.fragments, syncer_cfg=self.syncer_cfg, bounds=self.bounds,
@@ -1492,6 +1588,7 @@ class Home:
             holder=str(cfg.holder_id), state_dir=cfg.state_dir, live_seed_exclude=self.spares,
             roster_tracker=self.roster_tracker, allow_empty_fragments=bool(cfg.dynamic_homes),
             update_guards=self.update_guards,
+            ledger_run_fragments=range(int(cfg.fragments)),   # the genesis manifest's count, checked above
         )
         # The verified run object, however this home came by it (the file it was started with, or the one it
         # read and verified for open admission): the sealed publication keys must never be skipped because
@@ -1508,6 +1605,10 @@ class Home:
         self._last_halt_resume_poll = 0.0
         self._halt_resume = apply_sealed_halt_resume(self.syncer, _pub_ro, run_id=cfg.run_id,
                                                      root_pubkey=_root_pubkey_handed_to_this_process())
+        # sealed operator_pause (operator_pause.py): the same operator key pauses and resumes the whole run
+        self._operator_pause_seen: dict = {}
+        self._last_operator_pause_poll = 0.0
+        self._operator_pause = apply_sealed_operator_pause(self.syncer, _pub_ro, run_id=cfg.run_id)
         # sealed aggregate bounds: the engine judges every version by them, whatever bounds a call carries
         self.syncer.engine.sealed_aggregate_bounds = getattr(self, "_sealed_aggregate_bounds", None)
         # Sealed legacy_trunk_home.dist_mirrors (mesh/runtime/trunk_syncer/dist.py): push every published blob
@@ -1762,7 +1863,7 @@ class Home:
                 self.syncer.offer_auth_guard = self._check_dynamic_roster_offer
             return
         if self._oa_reader is not None:
-            self.syncer.auto_admit_guard = self._check_auto_admit_node
+            self.syncer.auto_admit_guard = self._check_auto_admit_envelope_node
             self.syncer.offer_auth_guard = self._check_open_admission_offer
         elif getattr(self, "_oa_init_failed", None):
             self.syncer.auto_admit_guard = lambda _nid, _inc: "open_admission_unavailable"
@@ -1821,7 +1922,17 @@ class Home:
         if reason is not None:
             return reason
         if member_row:
-            return self._check_auto_admit_node(who["node_id"], who["incarnation"], pubkey=who["pub"])
+            refusal = self._check_auto_admit_node(who["node_id"], who["incarnation"], pubkey=who["pub"])
+            if refusal is None:
+                # The roster guard is asked later about (node, ENVELOPE incarnation). The envelope's incarnation
+                # is the trunk layer's (a learner restored from a local checkpoint keeps it); the member row
+                # carries the PARTICIPANT incarnation, which the signed author header states and which was
+                # just found live. Remembered per node and envelope incarnation, for the guard below.
+                verified = getattr(self, "_oa_verified_participant_inc", None)
+                if verified is None:
+                    verified = self._oa_verified_participant_inc = {}
+                verified[(int(who["node_id"]), int(getattr(env, "incarnation", who["incarnation"])))] = int(who["incarnation"])
+            return refusal
         # Dynamic roster: membership and liveness are the roster tracker's (it reads the admission
         # records, a learner there may have no participant row). Here: the signing key is the key a
         # validator quorum admitted under this participant id (a full hash of the key), not revoked.
@@ -1886,6 +1997,15 @@ class Home:
                 self._oa_fail_closed_reason = "open_admission_store_unavailable"
                 return "open_admission_store_unavailable"
         return self._check_offer_author(env, packets)
+
+    def _check_auto_admit_envelope_node(self, node_id: int, incarnation: int) -> str | None:
+        """The syncer's roster guard without the learner tier: ``incarnation`` is the offer ENVELOPE's. The
+        member row is judged under the participant incarnation the author check verified for this node and
+        envelope incarnation (see ``_check_offer_author``); with none on record, under the envelope's, as
+        before. Without this a home that starts after a learner's restart (participant incarnation 2, trunk
+        incarnation 1 from its checkpoint) refuses that learner ``not_live`` for good."""
+        verified = getattr(self, "_oa_verified_participant_inc", None) or {}
+        return self._check_auto_admit_node(int(node_id), int(verified.get((int(node_id), int(incarnation)), incarnation)))
 
     def _check_auto_admit_node(self, node_id: int, incarnation: int, *, pubkey: bytes | None = None) -> str | None:
         """``pubkey``: the key that signed the offer. Node ids are 31 bits of a hash, so a second key
@@ -2086,7 +2206,7 @@ class Home:
         holder counts toward mass (a promoted spare-id joiner included); a spare that held a
         block before keeps mass only while it is still an admitted lease joiner; a spare that
         never held one keeps its sealed flag (plan learners are never cleared)."""
-        from mesh.runtime.promotion_trigger import throughput_with_assignment
+        from mesh.runtime.assignment_views import throughput_with_assignment
 
         held = self.__dict__.setdefault("_ever_held", set())
         admitted = frozenset(set(self._lease_joiners()) & held)
@@ -2103,7 +2223,7 @@ class Home:
     def apply_assignment(self, active) -> dict:
         from mesh.control.services import require_static_authority
         require_static_authority()  # A1 I-05 / AT-21, J §8.8 mount
-        from mesh.runtime.promotion_trigger import roster_with_assignment
+        from mesh.runtime.assignment_views import roster_with_assignment
 
         learner_weights = [float(m.weight) for m in self.roster.values() if not m.owner]
         learner_weight = min(learner_weights) if learner_weights else 0.0
@@ -2654,6 +2774,34 @@ class Home:
             logger.warning("home %s: resume of a halted fragment not done this tick: %s", self.cfg.self_relay, exc)
             return []
 
+    def _poll_operator_pause(self) -> list:
+        """Sealed operator_pause: read the run's pause row and write due pause records (every 2 s). Called
+        with the home lock held."""
+        if getattr(self, "_operator_pause", None) is None:
+            return []
+        now = time.monotonic()
+        if now - self._last_operator_pause_poll < 2.0:
+            return []
+        self._last_operator_pause_poll = now
+        try:
+            store = self._halt_resume_control_store()
+            if store is None and not getattr(self, "_operator_pause_no_store_said", False):
+                self._operator_pause_no_store_said = True
+                logger.warning("home %s seals operator_pause and has no control store to read the operator's statement "
+                               "from: post it to this home's control endpoint (/operator_pause)", self.cfg.self_relay)
+            return poll_operator_pause(self.syncer, store, self.cfg.run_id, self._operator_pause_seen)
+        except Exception as exc:  # noqa: BLE001 - a lease or store fault: tried again on the next poll
+            logger.warning("home %s: operator pause not handled this tick: %s", self.cfg.self_relay, exc)
+            return []
+
+    def submit_operator_pause(self, statement: Mapping[str, Any]) -> dict:
+        """The control endpoint's way in (loopback peer and control token): the operator's pause or resume
+        statement for the run, taken by THIS home only. A refusal is the syncer's (counted, logged)."""
+        if getattr(self, "_operator_pause", None) is None:
+            raise HomeError("this run does not seal legacy_trunk_home.operator_pause: nothing to pause")
+        with self._lock:
+            return {"operator_pause": self.syncer.arm_operator_pause(statement)}
+
     def submit_halt_resume(self, statement: Mapping[str, Any]) -> dict:
         """The control endpoint's way in (loopback peer and control token): the operator's statement for
         one halted fragment of THIS home. A refusal is the syncer's (counted, logged) and is raised."""
@@ -2684,6 +2832,8 @@ class Home:
                 records = self.syncer.tick()
             if getattr(self, "_halt_resume", None) is not None:
                 records = list(records) + self._poll_halt_resume()
+            if getattr(self, "_operator_pause", None) is not None:
+                records = list(records) + self._poll_operator_pause()
             for rec in records:
                 self._note_record(rec)
             self.records_seen += len(records)
@@ -3039,7 +3189,7 @@ class Home:
             self.spares = gm.spare_ids_from_doc(doc)
             effective = throughput
             if self._assignment_active is not None:
-                from mesh.runtime.promotion_trigger import roster_with_assignment
+                from mesh.runtime.assignment_views import roster_with_assignment
 
                 learner_weights = [float(m.weight) for m in roster.values() if not m.owner]
                 roster = roster_with_assignment(
@@ -3167,6 +3317,9 @@ class Home:
                 "sealed": p in snap.get("sealed", []), "stopped": p in snap.get("stopped", []),
                 # sealed halt_resume_pubkey only: what a resume statement must name while the fragment is halted
                 **({"halted": self.syncer.halted_info(p)} if getattr(self, "_halt_resume", None) is not None else {}),
+                # sealed operator_pause only: the pause seq when the stop record is the operator's pause
+                **({"paused": self.syncer.paused_info(p), "pause_seq_recorded": int((self.syncer.state(p).meta or {}).get("operator_pause_seq", 0))}
+                   if getattr(self, "_operator_pause", None) is not None else {}),
                 "inflight": p in snap.get("inflight", []),
                 "clock": snap.get("clocks", {}).get(p, {}),
                 "records": len(self.syncer.records(p)),
@@ -3193,6 +3346,9 @@ class Home:
         return {
             **({"dist_mirrors": _dist_pusher.snapshot()} if _dist_pusher is not None else {}),   # sealed dist_mirrors only
             "schema": "syncer-home-status-v1",
+            **({"operator_pause": {"armed_seq": (None if self.syncer._operator_pause_armed is None else int(self.syncer._operator_pause_armed.seq)),
+                                   "resumed_seq": int(self.syncer._operator_pause_resumed_seq)}}
+               if getattr(self, "_operator_pause", None) is not None else {}),   # sealed operator_pause only
             "host": socket.gethostname(), "pid": os.getpid(), "stamp": self.cfg.stamp,
             "code_version": self.syncer.code_version, "env_digest": self.syncer.env_digest,
             "run_id": self.cfg.run_id, "run_epoch": self.cfg.run_epoch,
@@ -3387,6 +3543,9 @@ def make_handler(home: Home):
                 elif path == "/finalize":
                     home.request_finalize()
                     self._send(202, {"finalize": "requested"})
+                elif path == "/operator_pause" and getattr(home, "_operator_pause", None) is not None:
+                    # sealed operator_pause: the operator's signed pause or resume statement for the run
+                    self._send(200, home.submit_operator_pause({k: v for k, v in body.items() if k != "token"}))
                 elif path == "/resume" and getattr(home, "_halt_resume", None) is not None:
                     # sealed halt_resume_pubkey: the operator's signed statement for one halted fragment
                     self._send(200, home.submit_halt_resume({k: v for k, v in body.items() if k != "token"}))
@@ -3507,6 +3666,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.reference_spool and home.update_guards is not None:  # update guards hook: trusted reference machine
         from mesh.guards.reference_queue import ReferenceSpool
         home.update_guards.attach_reference_queue(ReferenceSpool(args.reference_spool))
+        from mesh.guards.spot_home import attach_spot_validation; attach_spot_validation(home, args.reference_spool, capture_dir=args.capture_offers_dir, class_directory=getattr(home.update_guards, "attestation", None))  # sealed spot validation only: nothing without the key
     release = bool(args.release_on_exit or args.dry_run)
 
     def _on_term(signum, _frame):

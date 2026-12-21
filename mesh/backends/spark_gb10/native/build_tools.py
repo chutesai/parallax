@@ -47,6 +47,9 @@ def ensure_ninja_on_path() -> str:
 
     Raises RuntimeError with the searched locations when there is none.
     """
+    if os.environ.get("MESH_RELEASE_DIR"):
+        # a packaged learner loads the release's compiled kernels and has no build tool
+        return ""
     found = shutil.which("ninja")
     if found:
         return found

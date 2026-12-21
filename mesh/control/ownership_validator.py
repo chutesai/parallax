@@ -36,6 +36,7 @@ from mesh.control.ownership_epoch import (
     VerifiedOwnershipEpoch,
     delete_handoff_request,
     dynamic_ownership_epochs_enabled,
+    current_validator_quorum,
     extract_validator_quorum,
     publish_block_writer_fence,
     publish_ownership_epoch,
@@ -341,8 +342,16 @@ class OwnershipValidatorNode:
         state_path: Path | None = None,
         promotion_policy: PromotionPolicy | None = None,
     ) -> None:
-        threshold, validators = extract_validator_quorum(run_object)
-        _require(validator_id in validators, D.REFUSED_AUTH, f"validator_id {validator_id!r} not in sealed quorum")
+        extract_validator_quorum(run_object)             # a sealed quorum must exist (fail closed)
+        # sealed validator rotation: this process follows the signed validator chain in the store from
+        # here on (nothing is started for a run that does not seal it), so a validator that was rotated
+        # in is a validator here and one that was rotated out is not
+        from mesh.control import validator_set as _validator_set
+
+        _validator_set.follow_if_sealed(store, dict(run_object))
+        threshold, validators = current_validator_quorum(run_object)
+        _require(validator_id in validators, D.REFUSED_AUTH,
+                 f"validator_id {validator_id!r} not in the validator quorum (sealed, or current under sealed rotation)")
         _require(isinstance(seed, (bytes, bytearray)) and len(seed) == 32, D.REFUSED_AUTH, "validator seed must be 32 bytes")
         sk = SigningKey(bytes(seed))
         pub = bytes(sk.verify_key)
@@ -355,8 +364,7 @@ class OwnershipValidatorNode:
         self.store = store
         self.run_object = dict(run_object)
         self.run_id = str(run_object["run_id"])
-        self.threshold = int(threshold)
-        self.validators = dict(validators)
+        self.threshold = int(threshold)                  # a validator set link never changes the threshold
         self.relay_endpoints = tuple(str(e) for e in relay_endpoints if e)
         self._evl_digest_provider = evl_digest_provider
         self._bundle_digest_provider = bundle_digest_provider
@@ -375,6 +383,108 @@ class OwnershipValidatorNode:
         self._signed_fences: dict[tuple[int, int], bytes] = {}
         self.alarms: list[dict[str, Any]] = []
         self._load_state()
+
+    # -- sealed validator rotation: every validator's signature on every published record ---------
+
+    def _my_signature_row(self, msg: bytes) -> dict[str, Any]:
+        return {"validator_id": self.validator_id, "signer_key_id": self._kid, "sig": bytes(self._sk.sign(msg).signature)}
+
+    def _top_up_signatures(self) -> int:
+        """Add this validator's signature to every published epoch and block writer fence that does
+        not carry it. Only for a run that seals ``validator_quorum.rotation``, and only while this
+        validator is in the newest set of the chain.
+
+        Why: under rotation only signatures of the newest validator set count for an epoch or a fence
+        (``ownership_epoch._judge_validator_quorum``). A record is published as soon as a threshold
+        signed it; if one of exactly those signers is later rotated out, the record would stop
+        counting. With every live validator's signature on every record, taking one validator out
+        leaves a quorum, and a validator that was rotated in adds its own here.
+
+        What this validator checks before it signs a published record: a quorum of ONE set of the
+        chain signed it and at least one of those signers is a current validator
+        (``history=True``); and this validator has signed no OTHER body for that epoch number or
+        that (block, term) (the ledger it keeps for its votes). It cannot repeat the checks the
+        first signers made against the fleet of that moment; it takes their quorum's word for them.
+        Returns how many records it signed."""
+        if not OA._rotation_sealed(dict(self.run_object)) or self.validators.get(self.validator_id) != self._pub:
+            return 0
+        from mesh.control import validator_set as _validator_set
+        from mesh.control.client import Cmp, Put
+        from mesh.control.ownership_epoch import EPOCH_LATEST_KEY, EPOCH_PREFIX, FENCE_PREFIX
+
+        latest_key = self._part.key(EPOCH_LATEST_KEY)
+        latest_row, _ = self.store.get(latest_key)
+        chain = _validator_set.chain_for(self.run_object)
+        marker = (chain.seq if chain is not None else 0, None if latest_row is None else hashlib.sha256(latest_row.value).digest())
+        if marker == getattr(self, "_topped_up_marker", None):
+            return 0
+        signed, pending = 0, False
+        rows, _ = self.store.range_prefix(self._part.key(EPOCH_PREFIX))
+        for row in rows:
+            if row.key == latest_key:
+                continue
+            try:
+                outer = cbor.decode(row.value, max_size=EPOCH_MAX_BYTES)
+                if any(s.get("validator_id") == self.validator_id for s in outer["signatures"]):
+                    continue
+                verified = verify_ownership_epoch(row.value, self.run_object, history=True)
+                held = self._signed_epochs.get(int(verified.epoch))
+                if held is not None and held != verified.body_digest:
+                    self.alarms.append({"kind": "top_up_refused_conflicting_epoch", "epoch": int(verified.epoch)})
+                    continue
+                outer["signatures"] = sorted(
+                    [*outer["signatures"], self._my_signature_row(envelope.preimage(EPOCH_RECORD_NAME, verified.body_bytes))],
+                    key=lambda s: s["validator_id"])
+                new = cbor.encode(outer)
+                if len(new) > EPOCH_MAX_BYTES:
+                    continue
+                cmps, ops = [Cmp(row.key, "VALUE", "EQUAL", row.value)], [Put(row.key, new)]
+                if latest_row is not None and latest_row.value == row.value:
+                    cmps.append(Cmp(latest_key, "VALUE", "EQUAL", row.value))
+                    ops.append(Put(latest_key, new))
+                self._signed_epochs[int(verified.epoch)] = bytes(verified.body_digest)
+                self._save_state()
+                if self.store.txn(cmps, ops).succeeded:
+                    signed += 1
+                else:
+                    pending = True                     # another validator signed it first: again at the next tick
+            except Exception:  # noqa: BLE001 - a record this validator cannot judge gets no signature from it
+                continue
+        frows, _ = self.store.range_prefix(self._part.key(FENCE_PREFIX))
+        for row in frows:
+            try:
+                outer = cbor.decode(row.value, max_size=EPOCH_MAX_BYTES)
+                if any(s.get("validator_id") == self.validator_id for s in outer["signatures"]):
+                    continue
+                verified = verify_block_writer_fence(row.value, self.run_object, history=True)
+                f_dig = hashlib.sha256(outer["body"]).digest()
+                held = self._signed_fences.get((int(verified.block), int(verified.fenced_term)))
+                if held is not None and held != f_dig:
+                    self.alarms.append({"kind": "top_up_refused_conflicting_fence", "block": int(verified.block)})
+                    continue
+                outer["signatures"] = sorted([*outer["signatures"], self._my_signature_row(DOMAIN_BLOCK_FENCE + outer["body"])],
+                                             key=lambda s: s["validator_id"])
+                new = cbor.encode(outer)
+                if len(new) > EPOCH_MAX_BYTES:
+                    continue
+                self._signed_fences[(int(verified.block), int(verified.fenced_term))] = f_dig
+                self._save_state()
+                if self.store.txn([Cmp(row.key, "VALUE", "EQUAL", row.value)], [Put(row.key, new)]).succeeded:
+                    signed += 1
+                else:
+                    pending = True
+            except Exception:  # noqa: BLE001
+                continue
+        if not signed and not pending:
+            self._topped_up_marker = marker
+        return signed
+
+    @property
+    def validators(self) -> dict[str, bytes]:
+        """The validators whose votes count now: the sealed set, or under sealed rotation the newest
+        set of the chain this process follows (read at every use: a rotation takes effect in a
+        running validator without a restart)."""
+        return current_validator_quorum(self.run_object)[1]
 
     def _load_state(self) -> None:
         if self._state_path is None or not self._state_path.is_file():
@@ -998,6 +1108,10 @@ class OwnershipValidatorNode:
         """Run one validator verification, admission voting, auto-detection, signing, and quorum-assembly cycle."""
         now_ms = self._clock_ms()
         admitted_assembled = self.process_admission_requests()
+        try:
+            self._top_up_signatures()                  # nothing unless the run seals validator rotation
+        except Exception as exc:  # noqa: BLE001 - the store is away: at the next tick
+            self.alarms.append({"kind": "top_up_failed", "detail": repr(exc)[:200]})
         chain, _rev = read_verified_epoch_chain(self.store, self.run_object)
         latest_ep = chain[-1] if chain else None
         next_epoch = 0 if latest_ep is None else int(latest_ep.epoch) + 1

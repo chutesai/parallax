@@ -1057,7 +1057,36 @@ MODEL = Schema("run-model", (F("v", UINT), F("shape_id", TSTR, max_len=128), F("
     F("sequence_length", UINT, check=_positive), F("adapter_rank", UINT, check=_positive),
     F("shape_cid", CID), F("recipe_cid", CID),
     F("optimized_recipe", BOOL, required=False),
-    F("ordered_reductions", BOOL, required=False)))
+    F("ordered_reductions", BOOL, required=False),
+    # What the trusted join export need not carry as it is (derived tensors, encoded bank chunks).
+    # Absent: every checkpoint chunk is a payload of the export, as in the base commit.
+    F("join_transport", TSTR, max_len=96, required=False)))
+
+# Features of model.join_transport, in their one canonical order, joined by '+'.
+JOIN_TRANSPORT_FEATURES = ("bank-copy-derived", "runtime-copies-derived", "ternary-mixed")
+
+
+def join_transport_features(text) -> tuple:
+    """'' or None -> (); otherwise the listed features, which must be known, unique and in order."""
+    if text is None or text == "":
+        return ()
+    if type(text) is not str:
+        raise _reject("text model.join_transport required")
+    parts = tuple(text.split("+"))
+    if parts != tuple(f for f in JOIN_TRANSPORT_FEATURES if f in parts) or any(
+            p not in JOIN_TRANSPORT_FEATURES for p in parts):
+        raise _reject("model.join_transport must list known features in order: " + "+".join(JOIN_TRANSPORT_FEATURES))
+    return parts
+
+
+def join_transport_of(run_object: dict) -> tuple:
+    """The authenticated join transport features of a RunObject; () when the key is absent."""
+    model = run_object.get("model") if isinstance(run_object, dict) else None
+    if not isinstance(model, dict):
+        raise _reject("run model policy missing")
+    if "join_transport" in model and not model["join_transport"]:
+        raise _reject("model.join_transport must be absent or name a feature")
+    return join_transport_features(model.get("join_transport"))
 
 
 OPTIMIZED_PRODUCTION_SHAPES = {
@@ -1580,6 +1609,28 @@ def validate_production_model_document(record, value, run_object):
         raise _reject('production recipe shape CID differs from RunObject')
 
 
+def _attestation_policy_check(r: dict) -> None:
+    if r.get("attestation") is not None:
+        from mesh.control import attestation as _attestation
+        try:
+            _attestation.validate_policy(r["attestation"], r)
+        except DynError as exc:
+            raise _reject(str(exc)) from None
+    if r.get("release_pins") is not None:
+        pins = r["release_pins"]
+        keys = pins.get("keys") if type(pins) is dict else None
+        if not (type(keys) is list and keys and type(pins.get("k")) is int and 1 <= pins["k"] <= len(keys)
+                and all(type(e) is dict and type(e.get("ed25519_pub_hex")) is str and len(e["ed25519_pub_hex"]) == 64
+                        for e in keys)):
+            raise _reject("release_pins must hold k (1..n) and n keys with ed25519_pub_hex: a release needs at least one signature")
+    if r.get("learner_protection") is not None:
+        from mesh.control import learner_protection as _learner_protection
+        try:
+            _learner_protection.validate_policy(r["learner_protection"], r)
+        except DynError as exc:
+            raise _reject(str(exc)) from None
+
+
 def _learner_tier_policy_check(r: dict) -> None:
     p = r.get("learner_tier")
     if p is None:
@@ -1641,9 +1692,54 @@ def _transport_security_policy_check(r: dict) -> None:
             F("tls_required", BOOL),
             F("run_ca_sha256", DIGEST, required=False),
             F("mtls_control", BOOL, required=False),
+            F("control_port_offset", UINT, required=False),
+            F("pq_kex", TSTR, required=False, choices=("off", "preferred", "required")),
+            F("content_keys", TSTR, required=False, choices=("off", "required")),
+            F("content_key_threshold", UINT, required=False),
+            F("content_key_dealers", ARRAY, elem=DIGEST, order="set", required=False),
+            F("content_key_publishers", ARRAY, elem=DIGEST, order="set", required=False),
+            F("content_key_auditors", ARRAY, elem=DIGEST, order="set", required=False),
+            F("content_key_gateways", ARRAY, elem=TSTR, order="set", required=False),
         ),
         versioned=False,
     )
+    if p.get("content_keys") == "required":
+        _require_record(p["tls_required"] is True, "transport_security.content_keys requires tls_required=True")
+        _require_record(
+            type(p.get("content_key_threshold")) is int and p["content_key_threshold"] >= 2,
+            "transport_security.content_keys=required requires content_key_threshold >= 2",
+        )
+        _require_record(
+            bool(p.get("content_key_dealers")) and bool(p.get("content_key_publishers")),
+            "transport_security.content_keys=required requires content_key_dealers and content_key_publishers",
+        )
+        # where relays, learners and auditors ask for epoch keys (the admission coordinator); a run sealed
+        # without any still validates and every key request is then refused by name
+        _require_record(
+            all(type(u) is str and u.startswith("https://") and len(u) <= 256 for u in (p.get("content_key_gateways") or [])),
+            "transport_security.content_key_gateways must be https URLs of the key release gateway",
+        )
+        # Relays serve learners sealed envelopes on the trunk reads only. These three sealed features
+        # hand a learner a published blob by its plaintext content id over another path (the peer swarm,
+        # an untrusted mirror, the compact fetch), which carries no envelope: refused together, by name.
+        _lth = r.get("legacy_trunk_home")
+        for _key in ("trunk_swarm", "dist_mirrors", "sync_compact"):
+            _require_record(
+                not (isinstance(_lth, dict) and _lth.get(_key) not in (None, False)),
+                f"REFUSED_CONTENT_KEYS_PLAINTEXT_BLOB_PATH: transport_security.content_keys=required cannot be sealed "
+                f"with legacy_trunk_home.{_key}: that path serves learners published blobs without an envelope",
+            )
+    if p.get("pq_kex") in ("preferred", "required"):
+        _require_record(p["tls_required"] is True, "transport_security.pq_kex requires tls_required=True")
+    if p.get("control_port_offset") is not None:
+        _require_record(
+            p["tls_required"] is True and p.get("mtls_control", True) is True,
+            "transport_security.control_port_offset requires tls_required=True and mtls_control=True",
+        )
+        _require_record(
+            1 <= p["control_port_offset"] <= 32767,
+            "transport_security.control_port_offset must be 1..32767",
+        )
     if p["tls_required"]:
         _require_record(
             "run_ca_sha256" in p and type(p["run_ca_sha256"]) is bytes and len(p["run_ca_sha256"]) == 32,
@@ -1661,9 +1757,29 @@ def _pure_memo_check(m: dict) -> None:
     relay_memo.validate(m)
 
 
+def _blackout_reentry_check(m: dict) -> None:
+    from mesh.control import blackout_quorum
+    blackout_quorum.validate_policy(m)
+
+
+def _store_recovery_check(m: dict) -> None:
+    from mesh.control import store_recovery
+    store_recovery.validate(m)
+
+
+def _relay_capacity_check(m: dict) -> None:
+    from mesh.control import relay_capacity
+    relay_capacity.validate(m)
+
+
 def _request_line_check(m: dict) -> None:
     from mesh.control import request_line
     request_line.validate(m)
+
+
+def _wide_area_check(m: dict) -> None:
+    from mesh.control import wide_area
+    wide_area.validate(m)
 
 
 def _head_publication_check(m: dict) -> None:
@@ -1717,18 +1833,27 @@ def _relay_tier_policy_check(r: dict) -> None:
             F("runtime_relay_no_head_wait", BOOL, required=False),  # dyn_handlers/control_core.py: register
             F("signed_bootstrap", MAP, required=False, check=_signed_bootstrap_check),   # mesh.control.bootstrap_record
             F("genesis_relays_ordinary", BOOL, required=False),  # runtime._refresh_member_relay_copies; pxp2p add_certified_relay_keys
+            F("sidecar_admission_gate", BOOL, required=False),   # dyn_relay.sidecar: `--admission-gate on`; pxp2p parallax_admission
             F("relay_session_recovery", BOOL, required=False),   # dyn_relay.runtime._recover_relay_session_if_lost
             F("authority_loss_exit_s", UINT, required=False,     # dyn_relay.runtime._authority_watch
               check=lambda n: _require_record(30 <= n <= 86400, "authority_loss_exit_s 30..86400")),
             F("services_archive_prune_retain_revs", UINT, required=False,   # mesh.control.replay.set_sealed_archive_prune
               check=lambda n: _require_record(100 <= n <= 100_000_000, "services_archive_prune_retain_revs 100..100000000")),
+            F("grants_archive_prune_retain_revs", UINT, required=False,     # mesh.control.replay.set_sealed_grants_archive_prune
+              check=lambda n: _require_record(100 <= n <= 100_000_000, "grants_archive_prune_retain_revs 100..100000000")),
+            F("grants_terminal_prune_retain_revs", UINT, required=False,    # mesh.control.replay.set_sealed_grants_terminal_prune
+              check=lambda n: _require_record(100 <= n <= 100_000_000, "grants_terminal_prune_retain_revs 100..100000000")),
             F("head_sections", MAP, required=False, check=_head_sections_check),
             F("pure_memo", MAP, required=False, check=_pure_memo_check),
             F("grant_shard_balance", MAP, required=False, check=_grant_shard_balance_check),   # mesh.control.services.shard_balance
             F("head_publication", MAP, required=False, check=_head_publication_check),   # mesh.control.head_publication
             F("request_line", MAP, required=False, check=_request_line_check),   # mesh.control.request_line
+            F("relay_capacity", MAP, required=False, check=_relay_capacity_check),   # mesh.control.relay_capacity
+            F("wide_area", MAP, required=False, check=_wide_area_check),   # mesh.control.wide_area
             F("worker_processes", UINT, required=False,
               check=lambda n: _require_record(1 <= n <= 16, "worker_processes 1..16")),
+            F("blackout_reentry", MAP, required=False, check=_blackout_reentry_check),   # mesh.control.blackout_quorum
+            F("store_recovery", MAP, required=False, check=_store_recovery_check),   # mesh.control.store_recovery
         ),
         versioned=False,
     )
@@ -1737,8 +1862,9 @@ def _relay_tier_policy_check(r: dict) -> None:
 def _update_guards_policy_check(r: dict) -> None:
     if r.get("update_guards") is None:
         return
-    from mesh.control.update_guards import optional as update_guards_policy
+    from mesh.control.update_guards import check_run as update_guards_run_check, optional as update_guards_policy
     update_guards_policy(r)
+    update_guards_run_check(r)     # what a sealed key of the block needs from the rest of the run object
 
 
 def _scale_profile_policy_check(r: dict) -> None:
@@ -1860,6 +1986,7 @@ def _run_object_v2_validate(r):
         validate_validator_quorum(r["validator_quorum"])
     open_admission_policy(r)
     _learner_tier_policy_check(r)
+    _attestation_policy_check(r)
     _ownership_epochs_policy_check(r)
     _relay_tier_policy_check(r)
     _transport_security_policy_check(r)
@@ -1981,12 +2108,15 @@ RUN_OBJECT_V2 = SealedSchema("run-object", tuple(
     F("validator_quorum", MAP, required=False),
     F("open_admission", MAP, required=False),
     F("learner_tier", MAP, required=False),
+    F("attestation", MAP, required=False),
     F("ownership_epochs", MAP, required=False),
     F("relay_tier_policy", MAP, required=False),
     F("transport_security", MAP, required=False),
     F("update_guards", MAP, required=False),
     F("scale_profile", MAP, required=False),
     F("native_kernels", MAP, required=False),
+    F("release_pins", MAP, required=False),
+    F("learner_protection", MAP, required=False),
     F("production_launch", BOOL, required=False),
     F("proof_run", BOOL, required=False),
     F("join_cert_max_lifetime_ms", UINT, required=False,
@@ -2197,7 +2327,7 @@ def is_proof_run(run_object: Any) -> bool:
     return isinstance(sp, dict) and sp.get("proof_run") is True
 
 
-V2_POLICY_INPUTS = ("execution_profile", "model", "state_paging", "cpu_execution", "cpu_ownership", "cpu_lifecycle", "bootstrap_contributors_cid", "native_exports_cid", "max_nodes", "native_owner_layout", "native_initialization", "native_learner_roster", "native_ready_groups", "native_input_completion", "native_replay_inputs", "native_replay_workers", "native_numerical_work", "native_checkpoints", "native_departure", "native_training", "native_member_history", "native_fold_replay", "native_fold_round", "native_faa_paging", "native_faa_mount", "native_faa_seed", "native_faa_backward", "native_trunk_model", "canon_corpus", "data_source", "trunk_authority", "legacy_trunk_home", "native_lr_schedule", "credential_validity", "validator_quorum", "open_admission", "learner_tier", "ownership_epochs", "relay_tier_policy", "transport_security", "update_guards", "scale_profile", "native_kernels", "production_launch", "proof_run", "join_cert_max_lifetime_ms", "domain_version", "weight_mode", "allowed_capacity_classes",
+V2_POLICY_INPUTS = ("execution_profile", "model", "state_paging", "cpu_execution", "cpu_ownership", "cpu_lifecycle", "bootstrap_contributors_cid", "native_exports_cid", "max_nodes", "native_owner_layout", "native_initialization", "native_learner_roster", "native_ready_groups", "native_input_completion", "native_replay_inputs", "native_replay_workers", "native_numerical_work", "native_checkpoints", "native_departure", "native_training", "native_member_history", "native_fold_replay", "native_fold_round", "native_faa_paging", "native_faa_mount", "native_faa_seed", "native_faa_backward", "native_trunk_model", "canon_corpus", "data_source", "trunk_authority", "legacy_trunk_home", "native_lr_schedule", "credential_validity", "validator_quorum", "open_admission", "learner_tier", "attestation", "ownership_epochs", "relay_tier_policy", "transport_security", "update_guards", "scale_profile", "native_kernels", "release_pins", "learner_protection", "production_launch", "proof_run", "join_cert_max_lifetime_ms", "domain_version", "weight_mode", "allowed_capacity_classes",
     "cluster_map_cid", "cluster_map_digest", "cluster_geneses_cid", "ownership_ranges", "route_generation", "route_map_cid", "route_map_digest", "timing", "limits", *POLICY_FIELDS)
 def _cpu_training_clock(p):
     if 'training_started_unix_ms' in p:
@@ -2246,6 +2376,7 @@ def _native_input_policy(p):
         validate_validator_quorum(p["validator_quorum"])
     open_admission_policy(p)
     _learner_tier_policy_check(p)
+    _attestation_policy_check(p)
     _ownership_epochs_policy_check(p)
     _relay_tier_policy_check(p)
     _transport_security_policy_check(p)

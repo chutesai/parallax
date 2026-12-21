@@ -49,6 +49,19 @@ class DocumentBatch:
                 tuple(self.tokens.mask))
 
 
+def fold_into_vocabulary(inputs, labels, mask, *, vocab_size, corpus_vocab):
+    """Token ids as a shape whose vocabulary is SMALLER than the corpus's sees them: positions outside the
+    mask become 0, every id is taken modulo the shape's vocabulary. The same rule, in the same order, as the
+    Spark backend's (mesh/backends/spark_gb10/tuned.py); only the small development shapes are smaller.
+    Without it the 512-row embedding of the small shape was indexed with production ids and the first forward
+    pass returned a non-finite loss. A shape with the corpus's vocabulary gets its tuples back untouched."""
+    size = int(vocab_size)
+    if size >= int(corpus_vocab):
+        return inputs, labels
+    return (tuple((value if keep else 0) % size for value, keep in zip(inputs, mask, strict=True)),
+            tuple((value if keep else 0) % size for value, keep in zip(labels, mask, strict=True)))
+
+
 @dataclass(frozen=True)
 class DocumentMetadata:
     """Local supervisor binding until corpus mounts authenticated doc offsets.

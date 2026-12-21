@@ -56,12 +56,21 @@ class Citation:
 class GrantCitationLedger:
     """Completed grants of one learner incarnation and which fragment has cited which."""
 
-    def __init__(self, *, tokens_per_step: int = 4096, grants_per_offer: int = MAX_GRANT_IDS_PER_OFFER) -> None:
+    def __init__(
+        self,
+        *,
+        tokens_per_step: int = 4096,
+        grants_per_offer: int = MAX_GRANT_IDS_PER_OFFER,
+        retention_tokens: int = 0,
+    ) -> None:
         self.tokens_per_step = max(1, int(tokens_per_step))
         self.grants_per_offer = max(1, min(MAX_GRANT_IDS_PER_OFFER, int(grants_per_offer)))
+        self.retention_tokens = max(0, int(retention_tokens))
+        self.spot_validation = False          # sealed spot validation (set by `ledger_for`)
         self._lock = threading.Lock()
-        # range_id -> {"tokens": int, "interval": Mapping | None}, in completion order
+        # range_id -> {"tokens": int, "interval": Mapping | None, "cum_tokens": int}, in completion order
         self._completed: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
+        self._cum_tokens: int = 0
         # fragment_id -> range ids already cited there (never cited again on that fragment)
         self._cited: dict[Any, set[str]] = {}
         # offer_id -> (fragment_id, range ids) for offers whose outcome is not known yet
@@ -79,7 +88,12 @@ class GrantCitationLedger:
         with self._lock:
             if rid in self._completed:
                 return
-            self._completed[rid] = {"tokens": tok, "interval": dict(interval) if isinstance(interval, Mapping) else None}
+            self._cum_tokens += tok
+            self._completed[rid] = {
+                "tokens": tok,
+                "interval": dict(interval) if isinstance(interval, Mapping) else None,
+                "cum_tokens": self._cum_tokens,
+            }
             self.completed_total += 1
             while len(self._completed) > _MAX_TRACKED_GRANTS:
                 old, _ = self._completed.popitem(last=False)
@@ -102,8 +116,15 @@ class GrantCitationLedger:
             seen = self._cited.setdefault(fid, set())
             picked: list[str] = []
             tokens = 0
-            for rid, rec in self._completed.items():
+            # When grant_record_retention_tokens is sealed (> 0), pick newest uncited grants first
+            # and skip grants older than half the retention window behind this learner's completed
+            # token cursor so slow fragments never fall behind etcd retention pruning.
+            half_ret = self.retention_tokens // 2 if self.retention_tokens > 0 else 0
+            items = reversed(self._completed.items()) if self.retention_tokens > 0 else self._completed.items()
+            for rid, rec in items:
                 if rid in seen:
+                    continue
+                if half_ret > 0 and (self._cum_tokens - int(rec.get("cum_tokens", self._cum_tokens))) >= half_ret:
                     continue
                 picked.append(rid)
                 tokens += int(rec["tokens"])
@@ -167,11 +188,15 @@ def citation_policy(run_object: Mapping[str, Any] | None) -> dict[str, Any] | No
     pol = UG.UpdateGuardsPolicy.from_run_object(run_object) if run_object is not None else None
     if pol is None or not (pol.require_grant_ids or pol.enforce_grant_scope):
         return None
-    one_grant = pol.math_validation_mode in ("redundant_assignment", "redundant_and_commit")
+    # sealed spot validation: the unit a trusted machine replays is one offer over one granted window
+    one_grant = (pol.math_validation_mode in ("redundant_assignment", "redundant_and_commit")
+                 or str(getattr(pol, "spot_validation", "off")) != "off")
     return {
         "tokens_per_step": int(pol.tokens_per_step),
         "grants_per_offer": 1 if one_grant else MAX_GRANT_IDS_PER_OFFER,
+        "retention_tokens": int(getattr(pol, "grant_record_retention_tokens", 0) or 0),
         "bind_scalars": bool(pol.require_bound_scalars),
+        "spot_validation": str(getattr(pol, "spot_validation", "off")) != "off",
     }
 
 
@@ -208,8 +233,11 @@ def ledger_for(
         led = _REGISTRY.get(key)
         if led is None and create:
             led = GrantCitationLedger(
-                tokens_per_step=pol["tokens_per_step"], grants_per_offer=pol["grants_per_offer"],
+                tokens_per_step=pol["tokens_per_step"],
+                grants_per_offer=pol["grants_per_offer"],
+                retention_tokens=pol.get("retention_tokens", 0),
             )
+            led.spot_validation = bool(pol.get("spot_validation"))
             _REGISTRY[key] = led
             # One process hosts a bounded number of incarnations; drop the oldest beyond that.
             while len(_REGISTRY) > 4096:
@@ -270,7 +298,19 @@ def window_digest(interval: Mapping[str, Any] | None) -> str:
     return hashlib.sha256(cbor.encode([dict(interval)])).hexdigest()[:32]
 
 
-def window_content_key(interval: Mapping[str, Any] | None, version: int) -> str | None:
-    """What a synthetic update is a function of: the granted block window and the base version."""
+def offer_content_key(ledger: "GrantCitationLedger | None", grant_ids: Sequence[str], version: int, steps: int) -> str | None:
+    """The content key of a SYNTHETIC offer that cites exactly one grant (None otherwise): the one place
+    the simulator's learners and owners take it from, so that both are what a trusted replay recomputes."""
+    if ledger is None or ledger.grants_per_offer != 1 or len(grant_ids) != 1:
+        return None
+    return window_content_key(ledger.interval_of(grant_ids[0]), int(version),
+                              steps=(int(steps) if getattr(ledger, "spot_validation", False) else None))
+
+
+def window_content_key(interval: Mapping[str, Any] | None, version: int, *, steps: int | None = None) -> str | None:
+    """What a synthetic update is a function of: the granted block window and the base version; with
+    sealed spot validation (`steps` given) also the number of inner steps made, as a real update is."""
     dig = window_digest(interval)
-    return f"{dig}:v{int(version)}" if dig else None
+    if not dig:
+        return None
+    return f"{dig}:v{int(version)}" if steps is None else f"{dig}:v{int(version)}:s{int(steps)}"

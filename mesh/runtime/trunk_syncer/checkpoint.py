@@ -221,6 +221,18 @@ def _snapshot_impl(learner, *, lock_timeout_s=30.0, clone_to_cpu=True, write_pat
         if callable(await_fold):
             for slot in learner._slots:
                 await_fold(slot)
+        for slot in learner._slots:
+            # under every lock: a state the restore would refuse is not written (the capture is skipped
+            # with its reason and the previous checkpoint stays the newest)
+            try:
+                _pending_rules(slot, _same_live, relink=False)
+            except ValueError as refusal:
+                learner._bump('checkpoint_capture_not_restorable')
+                print('TRUNK_CHECKPOINT_CAPTURE_NOT_RESTORABLE '+json.dumps({'fragment': int(slot.fragment_id),
+                      'reason': str(refusal), 'version': int(slot.version),
+                      'pending_version': None if slot.pending is None else int(slot.pending.version),
+                      'router': bool(slot.layout.router)}, sort_keys=True), flush=True)
+                raise CheckpointCapacitySkip('trunk_snapshot_not_restorable:'+str(refusal)) from refusal
         slots=[]
         for slot in learner._slots:
             values={f.name:_pack(getattr(slot,f.name),memo,clone_to_cpu=clone_to_cpu) for f in dataclasses.fields(slot) if f.name not in _SKIP}
@@ -251,6 +263,76 @@ def _snapshot_impl(learner, *, lock_timeout_s=30.0, clone_to_cpu=True, write_pat
         return payload
 
 
+def _router_lagging(slot):
+    """A router fragment's capture the home may still admit one round late (the lag rule: base =
+    current - 1). The live learner keeps this pending across the install of the version it missed
+    (``_resolve_pending``: ``router_pending_lagging``), so the slot's version is the pending's plus
+    one until the next record, the next boundary or a hydrate settles it: a state every checkpoint
+    taken in between holds."""
+    pend = slot.pending
+    return bool(slot.layout.router and pend is not None and type(pend.version) is int
+                and pend.version == slot.version - 1)
+
+
+def _pending_rules(slot, same, *, relink, dropped=None):
+    """The rules a slot's pending offer and its queued encode job obey, in one place for the two sides:
+    ``restore`` applies them to what it read (``same`` = equal tensors, ``relink`` = True: shared
+    tensors are made one object again), and the capture applies them to the live slot before it is
+    written (``relink`` = False: nothing is changed), so that a checkpoint this learner writes is one
+    it loads. Raises ValueError with the restore's own message."""
+    pend = slot.pending
+    lagging = _router_lagging(slot)
+    if pend is not None:
+        if pend.version != slot.version and not lagging:
+            raise ValueError('trunk checkpoint pending version mismatch')
+        if lagging and slot.window_base is None:
+            # The install of the missed version cleared the window anchor; the capture keeps its own
+            # snapshot (it is what a queued job still encodes, against the capture's base).
+            if pend.debit is not None and not same(pend.debit.pub, slot.pub):
+                # Handed to the send lane against the publication since replaced, and the outcome of
+                # that send is not part of a checkpoint: the live learner's send commit drops such a
+                # pending (the capture stays in ``router_captures`` for a record that names it).
+                if relink:
+                    slot.pending = None
+                    slot.job = None
+                    if dropped is not None:
+                        dropped.append(slot.fragment_id)
+                    return
+            elif pend.debit is not None:
+                if pend.per_class:
+                    raise ValueError('trunk checkpoint contains both deferred and applied debit ledgers')
+                if relink:
+                    pend.debit.pub = slot.pub
+        else:
+            if pend.snapshot is not None:
+                if slot.window_base is None or any(not same(pend.snapshot[k], slot.window_base[k]) for k in slot.layout.key_order):
+                    raise ValueError('trunk checkpoint pending window anchor mismatch')
+                if relink:
+                    pend.snapshot = slot.window_base
+            if pend.debit is not None:
+                if pend.per_class:
+                    raise ValueError('trunk checkpoint contains both deferred and applied debit ledgers')
+                if not same(pend.debit.pub, slot.pub):
+                    raise ValueError('trunk checkpoint pending debit anchor mismatch')
+                if relink:
+                    pend.debit.pub = slot.pub
+    if slot.job is not None:
+        if pend is None:
+            raise ValueError('trunk checkpoint orphan encode job')
+        anchor = pend.snapshot if (lagging and slot.window_base is None) else slot.window_base
+        if anchor is None or any(not same(slot.job.snapshot[k], anchor[k]) for k in slot.layout.key_order):
+            raise ValueError('trunk checkpoint queued snapshot mismatch')
+        if relink:
+            slot.job.snapshot = anchor
+            slot.job.pending = pend
+            if pend.encoded or pend.inflight:
+                slot.job = None
+
+
+def _same_live(a, b):
+    return a is b or bool(torch.equal(a, b))
+
+
 def restore(learner,payload):
     """Transactional validation then restore, before any worker can use slots.
 
@@ -278,6 +360,8 @@ def restore(learner,payload):
     import os as _os
     from concurrent.futures import ThreadPoolExecutor as _TPE
     fast_restore = _os.environ.get('MESH_CKPT_FAST_RESTORE', '0').strip().lower() not in ('0', 'false', 'no', 'off', '')
+
+    dropped=[]
 
     def _restore_one_slot(pair):
         old, saved = pair
@@ -314,25 +398,7 @@ def restore(learner,payload):
                 for key,shape in zip(slot.layout.key_order,slot.layout.shapes):
                     if tuple(values[key].shape)!=tuple(shape) or not bool(torch.isfinite(values[key]).all()):
                         raise ValueError('invalid trunk checkpoint window tensor')
-        if slot.pending is not None:
-            if slot.pending.version!=slot.version:raise ValueError('trunk checkpoint pending version mismatch')
-            if slot.pending.snapshot is not None:
-                if slot.window_base is None or any(not torch.equal(slot.pending.snapshot[k], slot.window_base[k]) for k in slot.layout.key_order):
-                    raise ValueError('trunk checkpoint pending window anchor mismatch')
-                slot.pending.snapshot = slot.window_base
-            if slot.pending.debit is not None:
-                if slot.pending.per_class:
-                    raise ValueError('trunk checkpoint contains both deferred and applied debit ledgers')
-                if not torch.equal(slot.pending.debit.pub, slot.pub):
-                    raise ValueError('trunk checkpoint pending debit anchor mismatch')
-                slot.pending.debit.pub=slot.pub
-        if slot.job is not None:
-            if slot.pending is None:raise ValueError('trunk checkpoint orphan encode job')
-            if slot.window_base is None or any(not torch.equal(slot.job.snapshot[k], slot.window_base[k]) for k in slot.layout.key_order):
-                raise ValueError('trunk checkpoint queued snapshot mismatch')
-            slot.job.snapshot=slot.window_base
-            slot.job.pending=slot.pending
-            if slot.pending.encoded or slot.pending.inflight:slot.job=None
+        _pending_rules(slot, torch.equal, relink=True, dropped=dropped)
         # The downloader thread itself does not survive; preserve hydrate intent.
         if slot.hydrating:slot.hydrating=False;slot.needs_hydrate=True;slot.hydrate_retry_at=0.
         return slot
@@ -373,6 +439,10 @@ def restore(learner,payload):
         learner._job_order.extend(order)
         for slot in slots:
             slot.order_queued=slot.job is not None
+        for _fragment in dropped:
+            # a dispatched one-round-late router capture whose publication had moved: what the live
+            # learner's send commit does with it (pub_moved_drops); the capture itself is kept
+            learner._bump('restore_router_pending_dropped')
         learner._step=payload['step'];learner._nominal_tokens_per_step=int(payload['nominal_tokens_per_step'])
         if learner.cfg.terminal_drain:
             learner._terminal_flush_started = bool(payload.get('terminal_flush_started', True))

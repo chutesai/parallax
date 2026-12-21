@@ -37,7 +37,7 @@ VICTIM, FRIEND = 1006, 1007
 def _run(tmp_path, cheat, rounds, *, lead_rounds_on_fragment_1: int = 0):
     """`lead_rounds_on_fragment_1`: fragment 1 alone closes that many rounds first, so the fragments are
     out of step, as the fragments of a real home are."""
-    sc = SC.Scene(tmp_path, NODES, owner=1001, run_id="fx-sec5-causal", cheat=cheat)
+    sc = SC.Scene(tmp_path, NODES, owner=1001, run_id="sec5-causal", cheat=cheat)
     done = {0: 0, 1: 0}
     for _ in range(lead_rounds_on_fragment_1):
         done[1] += 1

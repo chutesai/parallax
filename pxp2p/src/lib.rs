@@ -4,5 +4,6 @@ pub mod parallax_dht;
 pub mod parallax_trust;
 pub mod parallax_sybil;
 pub mod parallax_bootstrap;
+pub mod parallax_admission;
 
 pub mod ed25519_verify;

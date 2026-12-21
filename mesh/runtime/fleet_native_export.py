@@ -40,6 +40,9 @@ class NativeTensorReader:
     """Assemble one explicitly named tensor from bounded canonical chunks."""
     def __init__(self, artifacts):
         self.artifacts = artifacts
+        # Sealed model.join_transport (bank-copy-derived) on a Mac export: the int8 code tensors of an
+        # expert row are not payloads; the row reader derives their chunks from the row's pair stream.
+        self.derived_codes = False
 
     def layout(self, value, *, expected=None):
         require(type(value) is dict and set(value) == {'dtype', 'shape', 'chunks'} and
@@ -51,7 +54,8 @@ class NativeTensorReader:
         if expected is not None:
             require((value['dtype'], value['shape']) == (expected.dtype, expected.shape), D.REFUSED_BINDING)
         require(len(value['chunks']) <= (size+1)//max(1,ITEMSIZE[value['dtype']]), D.REFUSED_LIMIT)
-        require(all(cid in self.artifacts.value['payloads'] for cid in value['chunks']), D.REFUSED_BINDING)
+        require(all(cid in self.artifacts.value['payloads'] for cid in value['chunks'])
+                or (self.derived_codes and value['dtype'] == 'int8'), D.REFUSED_BINDING)
         return size
 
     def tensor(self, value, *, expected=None, values=None):
@@ -147,14 +151,55 @@ def preflight_optimizer(optimizer, recipe, specs, reader):
                 leaf(state['scales'],'float32',(spec.shape[0],(width+group['block_size']-1)//group['block_size']))
 
 
-def mlx_export(artifacts, *, shape_id=None, optimized_recipe=False, ordered_reductions=False):
+def _derived_code_chunks(metadata):
+    """Content id -> packed chunk of an expert row's int8 codes, decoded from the row's pair stream.
+
+    The chunks are used only where their content ids are exactly those the row names; the caller's
+    reader checks each id again, and the session checks the expert's state checksum as always.
+    """
+    from mesh.runtime.fleet_formats import ternary_chunk
+    from mesh.runtime.fleet_formats.tensors import pack
+    require(type(metadata) is dict and type(metadata.get('codes')) is dict and type(metadata.get('pair8')) is dict
+            and set(metadata['codes']) == set(metadata['pair8']) == {'up', 'down'}, D.REFUSED_BINDING)
+    values = {}
+    for direction, node in metadata['codes'].items():
+        layout = node.get('__native_tensor_v1__') if type(node) is dict and len(node) == 1 else None
+        require(type(layout) is dict and layout.get('dtype') == 'int8' and type(layout.get('shape')) is tuple
+                and all(type(n) is int and n >= 0 for n in layout['shape'])
+                and type(layout.get('chunks')) is tuple and type(metadata['pair8'][direction]) is bytes,
+                D.REFUSED_BINDING)
+        try:
+            codes = ternary_chunk.pair_stream_to_int8(metadata['pair8'][direction], math.prod(layout['shape']))
+        except ternary_chunk.TernaryChunkError as exc:
+            require(False, D.REFUSED_DIGEST, f'expert pair stream refused: {exc}')
+        parts = [codes[i:i+(4 << 20)] for i in range(0, len(codes), 4 << 20)]
+        require(len(parts) == len(layout['chunks']), D.REFUSED_DIGEST, 'derived expert codes differ from the export')
+        for cid, part in zip(layout['chunks'], parts, strict=True):
+            raw = pack(TensorBytes('int8', (len(part),), part))
+            require(ids.cid(raw) == cid, D.REFUSED_DIGEST, 'derived expert codes differ from the export')
+            values[cid] = raw
+    return values
+
+
+def mlx_export(artifacts, *, shape_id=None, optimized_recipe=False, ordered_reductions=False, join_transport=None):
     from mesh.participant.backends.mlx_model import CanonicalExport
     from mesh.participant.backends.mlx_native.codec import CanonicalExpert
     from mesh.runtime.fleet_formats.adapters import ExpertIdentity
+    from mesh.runtime.fleet_native_producer import MLX_CODES_FEATURE, MLX_CODES_RULE
     descriptor = artifacts.value['descriptor']
+    if join_transport is None:
+        # The sealed model.join_transport of the run this export is read under; absent: the base format.
+        sealed_run = getattr(artifacts, 'run', None)
+        join_transport = S.join_transport_of(sealed_run) if type(sealed_run) is dict and 'model' in sealed_run else ()
+    derive_codes = MLX_CODES_FEATURE in tuple(join_transport)
     require(set(descriptor) == {'kind', 'export', 'tensors', 'experts', 'optimizer',
         'documents', 'rates', 'bookkeeping'} | ({'owner_state'} if descriptor.get('kind') == 'mlx-main-v2' else set())
+        | ({'transport'} if derive_codes else set())
         and descriptor['kind'] in ('mlx-main-v1','mlx-main-v2'), D.REFUSED_BINDING)
+    if derive_codes:
+        require(artifacts.read_value(descriptor['transport']) == dict(v=1, features=(MLX_CODES_FEATURE,),
+            derived=(dict(rule=MLX_CODES_RULE),), encoded={}), D.REFUSED_BINDING,
+            'Mac export transport differs from the sealed model.join_transport')
     export = artifacts.read_value(descriptor['export'])
     require(type(export) is dict and set(export) == {'descriptor', 'digest'}, D.REFUSED_BINDING)
     row = export['descriptor']
@@ -163,6 +208,7 @@ def mlx_export(artifacts, *, shape_id=None, optimized_recipe=False, ordered_redu
     experts = artifacts.read_value(descriptor['experts'])
     optimizer = artifacts.read_value(descriptor['optimizer'])
     reader = NativeTensorReader(artifacts)
+    reader.derived_codes = derive_codes
     from mesh.participant.backends.mlx_native import frozen
     resolved_shape = row.get('shape', frozen.SHAPE) if shape_id is None else shape_id
     require(row.get('shape') == resolved_shape, D.REFUSED_POLICY, 'MLX export shape differs from run policy')
@@ -198,9 +244,28 @@ def mlx_export(artifacts, *, shape_id=None, optimized_recipe=False, ordered_redu
         require(name in tensors and name in input_specs, D.REFUSED_BINDING)
         return reader.tensor(tensors[name], expected=input_specs[name],values=tensor_bytes)
 
+    # A learner's own choice (mesh/participant/local_options.py): the row carries the codes twice,
+    # as int8 tensors to fetch and inline in pair form.  With the option the int8 chunks are
+    # unpacked from the pair form and used only where they have the CID the row lists.
+    # Under a sealed model.join_transport that derives the codes (derive_codes above) the export ships
+    # no int8 chunks at all and the strict derivation below is the only source; the learner's option
+    # then has nothing to do and is not consulted.
+    from mesh.participant import local_options as _local_options
+    derive_codes_by_choice = (not derive_codes) and bool(_local_options.get('export_derive_expert_codes'))
+    derived = dict(rows=0, chunks=0, bytes=0, fetched_instead=0)
+
     def read_expert(layer, expert):
         require((layer, expert) in row['identities'], D.REFUSED_BINDING)
         metadata, values = grouped_experts.row((layer,expert))
+        if derive_codes:
+            values = dict(values or {})
+            values.update(_derived_code_chunks(metadata))
+        elif derive_codes_by_choice:
+            from mesh.runtime.fleet_native_derived_codes import derived_code_chunks
+            values = derived_code_chunks(metadata, values, derived)
+            if expert == n_experts - 1:
+                import json as _json
+                print('EXPORT_DERIVED_CODES ' + _json.dumps(dict(derived, layer=int(layer)), sort_keys=True), flush=True)
         data = reader.tree(metadata,values=values)
         require(type(data) is dict and set(data) == {'identity', 'checksum', 'codes', 'pair8',
             'scales', 'factors', 'carry'}, D.REFUSED_BINDING)
@@ -349,7 +414,8 @@ class InstalledNativeSources:
             accumulation = accepted.initializer['accumulation']
         else:
             accepted = mlx_export(artifacts, shape_id=inputs.run_object['model']['shape_id'],
-                                  optimized_recipe=policy_opt, ordered_reductions=policy_ord)
+                                  optimized_recipe=policy_opt, ordered_reductions=policy_ord,
+                                  join_transport=S.join_transport_of(inputs.run_object))
             accumulation = accepted.accumulation
         from dataclasses import replace as _dc_replace
         import json as _json
@@ -363,6 +429,10 @@ class InstalledNativeSources:
             else _sp_parent
         )
         local_ckpt_root = volume_dir / 'local_checkpoints'
+        if backend == 'cuda':  # update_guards hook: sealed spot_data_span + spot_audit_every only (either absent: nothing is selected): the learner keeps the public fresh state of an audit reset on its own disk, so that a learner restarted from a local checkpoint can reset (mesh/guards/spot_fresh.py)
+            from mesh.guards.spot_audit import rule_b as _spot_rule_b
+            if _spot_rule_b(inputs.run_object.get('update_guards') if isinstance(inputs.run_object, dict) or hasattr(inputs.run_object, 'get') else None):
+                from mesh.guards import spot_fresh as _spot_fresh; _spot_fresh.select(volume_dir / 'audit_fresh', genesis=accepted.checkpoint)
         grant_state_path = (
             _Path(state_path).with_name(f'{_Path(state_path).stem}-inc{inputs.incarnation}{_Path(state_path).suffix}')
             if int(inputs.incarnation) > 1
@@ -376,6 +446,11 @@ class InstalledNativeSources:
         mlx_local_ckpt = None
         initial_step = int(accepted.counters['steps'])
         initial_productive_tokens = int(accepted.counters['productive_tokens'])
+        if policy_trunk == S.TRUNK_AUTHORITY_LEGACY_HOME and local_ckpt_root.is_dir():
+            # learner-local ckpt_fallback_previous (absent: nothing is read or changed here): a newest local
+            # checkpoint whose trunk state the restore would refuse is set aside before the model is read from it
+            from mesh.runtime import local_checkpoint_fallback as _ckpt_fallback
+            _ckpt_fallback.preflight_latest(local_ckpt_root)
         if backend == 'cuda' and policy_trunk == S.TRUNK_AUTHORITY_LEGACY_HOME:
             latest_meta_path = local_ckpt_root / 'latest.json'
             if latest_meta_path.is_file():
@@ -438,7 +513,8 @@ class InstalledNativeSources:
                 if meta.get('binding') == S.binding_of(inputs.run_object):
                     ckpt_dir = _Path(meta['dir'])
                     if ckpt_dir.is_dir():
-                        if (ckpt_dir / 'mlx_checkpoint.bin').is_file():
+                        from mesh.runtime import mlx_local_checkpoint as _mlx_local
+                        if (ckpt_dir / 'mlx_checkpoint.bin').is_file() or _mlx_local.read_manifest(ckpt_dir) is not None:
                             mlx_local_ckpt = dict(meta, ckpt_dir=ckpt_dir)
                         cand_trunk = ckpt_dir / 'trunk_learner_state.pt'
                         if cand_trunk.is_file():
@@ -907,6 +983,8 @@ class InstalledNativeSources:
                                         step_dir,
                                         put_chunk=writer.enqueue_chunk,
                                         write_manifest=False,
+                                        # learner-local ckpt_link_unchanged_banks only
+                                        **(dict(chunk_linker=writer) if writer.link_unchanged_enabled() else {}),
                                     )
                                 expert_expectations = {}
                                 with attached_backend.backend._safe_point():
@@ -982,6 +1060,15 @@ class InstalledNativeSources:
                                 if bounded_snap is not None:
                                     writer.submit_snapshot(
                                         bounded_snap,
+                                        meta_payload=meta_payload,
+                                        data_cursor=data_cursor,
+                                        trunk_state_dict=trunk_state_dict,
+                                        trunk_state_path=trunk_state_path,
+                                    )
+                                elif callable(getattr(bundle, 'resolve', None)):
+                                    # learner-local ckpt_deferred_hash_mib: the chunks are still being hashed
+                                    writer.finish_pending(
+                                        bundle,
                                         meta_payload=meta_payload,
                                         data_cursor=data_cursor,
                                         trunk_state_dict=trunk_state_dict,
@@ -1096,10 +1183,18 @@ class InstalledNativeSources:
                                 rpay = fh.read(plen)
                                 yield _MlxRecord(rname, rpay)
                     session = attached._ensure_session()
+                    from mesh.runtime import mlx_local_checkpoint as _mlx_local
+                    if _mlx_local.read_manifest(mlx_local_ckpt['ckpt_dir']) is not None:
+                        # chunked layout: every chunk is hashed against its name while it is read
+                        _records, _expected_root = _mlx_local.open_records(
+                            mlx_local_ckpt['ckpt_dir'], str(mlx_local_ckpt['digest_hex']), _MlxRecord)
+                    else:
+                        _records, _expected_root = (
+                            _iter_records(ckpt_bin), bytes.fromhex(str(mlx_local_ckpt['digest_hex'])))
                     _mlx_state.restore_checkpoint(
                         session,
-                        _iter_records(ckpt_bin),
-                        expected_root=bytes.fromhex(str(mlx_local_ckpt['digest_hex'])),
+                        _records,
+                        expected_root=_expected_root,
                         allow_updated_experts=True,
                     )
                     session.activate_rng()
@@ -1338,15 +1433,23 @@ def _build_mlx_legacy_hooks(
                             raw_dig = getattr(bundle, 'digest', b'')
                             digest_hex = raw_dig.hex() if isinstance(raw_dig, (bytes, bytearray)) else str(raw_dig)
                     elif callable(capture_fn):
-                        buf = bytearray()
-                        def _sink(rec):
-                            nb = rec.name.encode('utf-8')
-                            buf.extend(_struct.pack('<II', len(nb), len(rec.payload)))
-                            buf.extend(nb)
-                            buf.extend(rec.payload)
-                        receipt = capture_fn(_sink)
-                        digest_hex = receipt.root.hex()
-                        writer.enqueue_chunk('mlx_checkpoint.bin', bytes(buf))
+                        if __import__('mesh.participant.local_options', fromlist=['get']).get('ckpt_mlx_chunked'):
+                            # learner-local: the same records, framed into content-addressed chunks
+                            # that go through the writer's bounded queue one by one
+                            from mesh.runtime.mlx_local_checkpoint import RecordChunker as _RecordChunker
+                            _chunker = _RecordChunker(writer.enqueue_chunk)
+                            receipt = capture_fn(_chunker)
+                            manifest_bytes, digest_hex = _chunker.finish(receipt.root)
+                        else:
+                            buf = bytearray()
+                            def _sink(rec):
+                                nb = rec.name.encode('utf-8')
+                                buf.extend(_struct.pack('<II', len(nb), len(rec.payload)))
+                                buf.extend(nb)
+                                buf.extend(rec.payload)
+                            receipt = capture_fn(_sink)
+                            digest_hex = receipt.root.hex()
+                            writer.enqueue_chunk('mlx_checkpoint.bin', bytes(buf))
                         ensure_fn = getattr(attached_backend, '_ensure_session', None)
                         if callable(ensure_fn):
                             session = ensure_fn()

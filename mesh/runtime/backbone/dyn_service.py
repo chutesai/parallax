@@ -32,6 +32,7 @@ from mesh.wire import cbor, envelope, ids
 from mesh.wire.status import DynError, DynStatus, RefusalReason, SUCCESS, parse_refusal_reason, parse_status
 from . import backbone_pb2, dyn_pb2
 
+from mesh.runtime import said_hooks as _said_hooks
 log = logging.getLogger(__name__)
 S = DynStatus
 
@@ -431,6 +432,11 @@ class DynDispatcher:
             host, port = address.rsplit(':', 1)
             if kind not in {'ipv4', 'ipv6'} or not port.isdecimal() or not 0 < int(port) < 65536:
                 raise ValueError('peer')
+            if kind == 'ipv6':
+                # The library writes an IPv6 peer with its brackets percent-encoded (ipv6:%5B::1%5D:port).
+                # Decode that; a '%' left afterwards is a zone (fe80::1%eth0): still refused below.
+                from urllib.parse import unquote
+                host = unquote(host)
             if '%' in host:
                 raise ValueError('scoped peer')
             ip = ipaddress.ip_address(host.strip('[]'))
@@ -806,6 +812,23 @@ class DynDispatcher:
             return result
         return HandlerResult(result.status, result.body, hint, result.frames, result.refusal_reason)
 
+    def _session_refusal_site_due(self, method, exc, *, every_s=30.0):
+        ro = getattr(getattr(self.context, 'relay_runtime', None), 'ro', None)
+        if not isinstance(ro, dict) or not isinstance(ro.get('relay_tier_policy'), dict):
+            return False
+        import traceback
+        tb = traceback.extract_tb(exc.__traceback__)
+        key = (method, exc.status, tb[-1].name if tb else '', tb[-1].lineno if tb else 0)
+        seen = self.__dict__.setdefault('_session_refusal_sites', {})
+        now = time.monotonic()
+        if now - seen.get(key, float('-inf')) < every_s:
+            return False
+        if len(seen) > 256:
+            seen.clear()
+        seen[key] = now
+        return True
+
+    @_said_hooks.says_dyn_refusals
     def _safe_evaluate(self, *args):
         try:
             result = self._evaluate(*args)
@@ -813,6 +836,7 @@ class DynDispatcher:
             if time.monotonic() >= args[3]:
                 if args[:2]==('DynGrant','Issue'):
                     log.warning('DynGrant.Issue evaluation expired original_status=%s',S(result.status).name)
+                _said_hooks.dyn_expired(self, args, result)
                 return HandlerResult(S.RETRY_UNAVAILABLE)
             return self._issue_retry_hint(args[0], args[1], result)
         except DynError as exc:
@@ -820,6 +844,13 @@ class DynDispatcher:
                 import traceback
                 log.warning('%s.%s refused %s at %s',args[0],args[1],exc.status.name,
                     [(f.name,f.lineno) for f in traceback.extract_tb(exc.__traceback__)])
+            elif args[0] == 'DynSession' and self._session_refusal_site_due(args[1], exc):
+                # Sealed relay_tier_policy only: WHERE a session call (a learner's heartbeat) is refused, one
+                # line per method, status and place every 30 s. A relay that refused every heartbeat of a
+                # learner after a control store stall said only "status=89" (an internal work item, run a2).
+                import traceback
+                log.warning('%s.%s refused %s %s at %s',args[0],args[1],exc.status.name,str(exc)[:200],
+                    [(f.name,f.lineno) for f in traceback.extract_tb(exc.__traceback__)][-6:])
             reply = getattr(exc, 'reply', b'')
             reason = getattr(exc, 'refusal_reason', RefusalReason.UNSPECIFIED)
             return self._issue_retry_hint(args[0], args[1], HandlerResult(
@@ -847,9 +878,17 @@ class DynDispatcher:
             getattr(self.context, 'relay_runtime', None), 'ro', None)
         from mesh.control import request_line as _request_line
         try:
-            return _request_line.settings(ro) is not None
+            if _request_line.settings(ro) is None:
+                return False
         except Exception:
             return False
+        # a run of such failures that lasts over 10 s with no answer of the store in between is an outage:
+        # the error with its traceback again (request_line.StoreTrouble)
+        trouble = getattr(self, '_store_trouble', None)
+        if trouble is None:
+            trouble = self._store_trouble = _request_line.StoreTrouble()
+        # (the control store client is context.control_store; context.store is the relay's own record store)
+        return not trouble.sustained(getattr(getattr(self, 'context', None), 'control_store', None))
 
     @staticmethod
     def _release_once(release_permit):

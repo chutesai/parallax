@@ -42,9 +42,25 @@ def test_the_variant_selects_the_base_values_plus_the_key(base):
 
 def test_no_other_name_selects_the_key_and_every_earlier_name_is_still_a_name():
     # (the seventh scale shift's relay death variants, "_rd" after any scale_1k_v2 name, are later names)
-    later = [n for n in SP.PROFILE_NAMES if n.endswith("_rd")]
-    earlier = [n for n in SP.PROFILE_NAMES if not n.endswith("_pa5") and not n.endswith("_rd")]
-    assert len(earlier) == 36 and len(set(SP.PROFILE_NAMES)) == len(SP.PROFILE_NAMES) == 36 + 32 + len(later)
+    # (and the latency lane's wide area variants, "_wa" after any scale_1k_v2 name and "_nr" after those, later still)
+    # (and the store lane's store recovery variants, "_sr" after any scale_1k_v2 name, the latest)
+    recovery = [n for n in SP.PROFILE_NAMES if n.endswith("_sr")]
+    assert len(recovery) == 512 and all(n[:-3] in SP.PROFILE_NAMES for n in recovery)
+    wide = [n for n in SP.PROFILE_NAMES if n.endswith(("_wa", "_wa_nr"))]
+    assert len(wide) == 2 * 128 and all(n[:-3] in SP.PROFILE_NAMES for n in wide)
+    # (and its voters-in-regions variants, "_vr" after any "_wa" name)
+    regions = [n for n in SP.PROFILE_NAMES if n.endswith("_wa_vr")]      # ("_wa_vr_sr" names are counted above)
+    assert len(regions) == 128 and all(n[:-3] in SP.PROFILE_NAMES for n in regions)
+    wide = wide + recovery + regions
+    names = [n for n in SP.PROFILE_NAMES if n not in wide]
+    # (the relay capacity variants, one suffix after any "_rd" name, are later names again)
+    capacity = [n for n in names if n in getattr(SP, "RELAY_CAPACITY_PROFILES", {})]
+    assert all(SP.RELAY_CAPACITY_PROFILES[n] and n[:-len(SP.RELAY_CAPACITY_PROFILES[n])].endswith("_rd") for n in capacity)
+    later = [n for n in names if n.endswith("_rd")]
+    # (and the two offer path variants of scale_1k_v2_qh_rd, "_oc" and "_ok": test_scale_profile_offer_path.py)
+    earlier = [n for n in names if not n.endswith("_pa5") and not n.endswith("_rd") and n not in capacity
+               and n not in SP.OFFER_PATH_PROFILES]
+    assert len(earlier) == 36 and len(set(SP.PROFILE_NAMES)) == len(SP.PROFILE_NAMES) == 36 + 32 + len(later) + 2 + len(capacity) + len(wide)
     assert len(later) == 64 and all(n[:-3] in SP.PROFILE_NAMES for n in later)
     for must in ("scale_1k_v1", "scale_1k_v2", "scale_1k_v1_diag_no_guards", "scale_1k_v2_w4", "scale_1k_v2_hs",
                  "scale_1k_v2_qh", "scale_1k_v2_w2_hs_qh_pm"):

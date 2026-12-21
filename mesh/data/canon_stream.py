@@ -37,6 +37,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
+from mesh.runtime.backbone import pq_kex as _pq_kex
 from mesh.control import schema as S
 from mesh.data.canon_authority_state import CanonManifestStore, canon_parts_from_interval
 from mesh.data.canon_schedule import (
@@ -380,7 +381,7 @@ class CanonHttpClient:
                         ctx.check_hostname = False
                         ctx.verify_mode = ssl.CERT_NONE
                     self._using_run_ca = False
-                conn = http.client.HTTPSConnection(host, port, timeout=self.timeout_s, context=ctx)
+                conn = http.client.HTTPSConnection(host, port, timeout=self.timeout_s, context=_pq_kex.apply_to_context(ctx))
             else:
                 conn = http.client.HTTPConnection(host, port, timeout=self.timeout_s)
             conns[url_idx] = conn
@@ -649,6 +650,8 @@ class _PreparedBatch:
     served_tokens: int = 0
     row_origins: tuple[dict[str, Any], ...] = ()
 
+
+from mesh.guards.spot_span import note_trained as _span_note_trained  # noqa: E402  (no torch, no stream import at module level there)
 
 ENV_ALLOW_LEGACY_CANON_CURSOR = "MESH_ALLOW_LEGACY_CANON_CURSOR"
 
@@ -2834,6 +2837,7 @@ class CanonFleetStream:
         if prep is None:
             raise DynError(D.REFUSED_BINDING, "note_trained for unknown/duplicate batch")
         self._outstanding = None
+        _span_note_trained(self, prep)  # sealed spot_data_span hook (mesh/guards/spot_span.py): one dictionary read when the key is absent
         self._progress_mono = time.monotonic()
         self.consumed.add(batch.input_tokens, batch.actual_tokens, accepted=True)
         with self._metrics_lock:

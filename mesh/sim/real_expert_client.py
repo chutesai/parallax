@@ -344,6 +344,14 @@ class RealExpertClient:
         out["capture_gates"] = {str(k.wire_key): list(v) for k, v in list((getattr(ctl, "_capture_gates", None) or {}).items())}
         out["controller"] = {k: float(v) for k, v in sorted(dict(ctl._metrics).items())
                              if k.startswith(("captur", "evidence_", "prepare_", "poll_step_failures", "state_"))}
+        # A sealed learner census: the record this client holds and what its cohort rule did with it.
+        provider = getattr(ctl, "expert_census_provider", None)
+        if callable(provider):
+            cur = provider()
+            book = getattr(ctl, "_census_cohort_book", None)
+            out["census"] = {"epoch": int(cur.epoch), "learners": int(cur.learners),
+                             "asked": int(getattr(book, "asked", 0) or 0),
+                             "asked_without_a_census": int(getattr(book, "without_a_census", 0) or 0)}
         # Ownership epochs (when the run seals them): how many epoch records this client applied, and
         # whether its routing record is the epoch chain's block assignment.
         from mesh.runtime import active_assignment as _aa

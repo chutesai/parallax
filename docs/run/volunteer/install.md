@@ -50,7 +50,9 @@ uv run python -m mesh.participant.backends.spark_native.build_native \
 ```
 
 - `CUDA_HOME` must hold CUDA 13.0. `MESH_CUTLASS_DIR` must be a clean git checkout of CUTLASS at the tag `v4.3.6`.
-- One CUTLASS header is replaced by a modified copy kept under `native/cutlass_overrides/` of the backend; [NOTICE.md](../../../mesh/participant/backends/spark_native/NOTICE.md) names the upstream file, version, licence and the change. The kernel build from this layout has not been run on a GB10 machine.
+- One CUTLASS header is replaced by a modified copy kept under `native/cutlass_overrides/` of the backend; [NOTICE.md](../../../mesh/participant/backends/spark_native/NOTICE.md) names the upstream file, version, licence and the change.
+- State of the GB10 build, measured on a GB10 machine: the six kernel modules compile from this layout, the override header is found first, and the kernel tests and the full-shape smoke pass. The build command above stops in its preflight when the installed torch or GCC differ from the `legacy` pins (torch 2.12.1+cu130, GCC 12.3.0), and `mesh.backends.spark_gb10.tools.build_native` stops on four source rows of `TUNED_PROVENANCE.json` that do not match their files. The modules were built by running the same preflight with the row check reported instead of raised.
+- The kernel binaries are not reproducible by file digest: the compiler writes a token derived from its process id into symbol names, so two builds of one tree differ in the symbol string table only.
 - `--expected-source-sha256` is the digest of the backend source that `source_manifest` in [package.py](../../../mesh/participant/backends/spark_native/package.py) computes. The build stops when the tree's digest differs.
 - The script stops with a one-line error at the first version pin that differs (Python, torch, triton, flash-linear-attention, CUDA, GCC, CUTLASS).
 - `--install-dir <new directory>` copies the built extensions there. The directory must not exist yet.

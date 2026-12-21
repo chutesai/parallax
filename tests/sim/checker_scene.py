@@ -1,5 +1,5 @@
 """A real trunk home with the real update guards serving TWO fragments, driven round by round (label
-lane-check). Not a test file: the scene the lane-check tests share.
+an internal lane). Not a test file: the scene the an internal lane tests share.
 
 The home is `TrunkSyncer`, configured from the sealed policy through the environment a home process gets,
 on a transport that only stores; the guards are `TrunkUpdateGuard` built from a sealed block. The driver
@@ -85,7 +85,7 @@ class Scene:
         tp = {n: ThroughputClass(max_tokens_per_step=8192, nominal_tokens_per_step=4096, active_for_mass=True) for n in self.nodes}
         self.home = TrunkSyncer(transport=self.hub, states=self.states, views=views, update_guards=self.guard, roster=roster,
                                 throughput=tp, bounds=gm.load_bounds(None), run_epoch=0, loop_cfg=loop, cfg=cfg, clock=self.clk,
-                                code_version="fx-check")
+                                code_version="check")
         self.home.start(self.clk())
         self.records: dict[int, list] = {0: [], 1: []}
         self.proofs: dict = {}

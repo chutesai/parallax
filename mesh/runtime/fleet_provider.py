@@ -130,6 +130,87 @@ def reclaim_anonymous_state_pages(journal_path: Path) -> dict[str, int]:
     return {"deleted_rows": deleted, "freed_bytes": freed}
 
 
+def _start_reads_on_one_head(keeper, read, *, deadline, cancel):
+    """Make the supervisor's committed start reads on ONE accepted head; follow a newer one.
+
+    ``read`` builds everything from the keeper's current accepted head and ends ``HEAD_BELOW_FLOOR``
+    when that head is no longer the accepted one at its end. Between an accepted boot and the rank
+    launch that used to end the learner (exit 24), although the only thing that had happened was that
+    its own keeper adopted the NEXT head of the relays under the read.
+
+    The read is made again only on positive evidence of exactly that: the keeper's usable accepted
+    head now has a strictly higher sequence in the same lineage than the head the read began on, and
+    it is the acceptor's adopted head and its floor. Nothing is relaxed: every comparison inside the
+    read runs again, in full, on the newer head. A refusal with the head unchanged, with an older
+    head, another lineage, no usable head, or any other status is raised as it was; so is the refusal
+    once the boot deadline has passed or the start is cancelled. Each further pass needs one more
+    head adopted by the acceptor, which alone moves the floor and never moves it back.
+    """
+    log = logging.getLogger(__name__)
+    while True:
+        began = keeper.current()
+        try:
+            return read()
+        except DynError as exc:
+            if exc.status != D.HEAD_BELOW_FLOOR or began is None:
+                raise
+            now = keeper.current()
+            acceptor = getattr(keeper, 'acceptor', None)
+            floor = getattr(acceptor, 'floor', None)
+            moved_forward = (
+                now is not None and now is not began and now.head_cid != began.head_cid
+                and type(now.head.get('seq')) is int and type(began.head.get('seq')) is int
+                and now.head['seq'] > began.head['seq']
+                and now.head.get('lineage_id') == began.head.get('lineage_id')
+                and getattr(acceptor, 'adopted', None) is now
+                and floor is not None and floor.head_cid == now.head_cid)
+            if not moved_forward or time.monotonic() >= deadline or (cancel is not None and cancel.is_set()):
+                raise
+            log.warning("START_READS_AGAIN a head was adopted under the supervisor's start reads "
+                        "(seq %d -> %d): %s; reading again on the newer head",
+                        began.head['seq'], now.head['seq'], exc)
+
+
+def _session_proof_while_the_first_view_is_awaited(session, state, *, every_s=1.0, clock=time.monotonic, say=None):
+    """Called after an attempt to read the supervisor's FIRST view failed with a status that is read again.
+
+    A learner of the learner tier holds one session at a relay, opened by its boot; the supervisor's
+    reports renew it once the rank runs. Until then nothing did: a supervisor that stood still for longer
+    than the session lease between its accepted boot and its rank launch (on macOS a fork made while the
+    networking library creates a connection holds the whole interpreter for 60 s) found its session ended
+    by the relays (``session_expired``), its view request refused (``REFUSED_AUTH``) every time, and waited
+    for its first view until the launch bound.
+
+    Here the supervisor asks its own session client for the session proof, at most once every ``every_s``:
+    the call every later user of the proof makes (``LearnerSessionClient.proof``). It sends nothing while
+    the held session is not within a few seconds of its lease; it renews one that is, and opens a NEW
+    session when the held one has lapsed. The relays judge that request as they judge any other: a
+    revoked or fenced learner is refused as before, and so is its view. Nothing happens in a run without
+    the learner tier (no session client). Never raises: the wait for the view goes on either way.
+    """
+    now = clock()
+    if now - state.get('asked', float('-inf')) < every_s:
+        return False
+    state['asked'] = now
+    try:
+        sink = getattr(session, 'sink', None)
+        client = getattr(sink, 'learner_session_client', None)
+        proof = getattr(sink, 'current_learner_proof', None)
+        if client is None or not callable(proof):
+            return False
+        before = getattr(client, '_nonce', None)
+        proof()
+        opened = getattr(client, '_nonce', None) != before
+        if opened:
+            state['opened'] = state.get('opened', 0) + 1
+            (say or (lambda text: print(text, flush=True)))(
+                f"LEARNER_SESSION_OPENED_AGAIN_BEFORE_THE_RANK opens={state['opened']} (the session the boot "
+                f"opened lapsed before the rank was launched; a new one is opened and the first view is asked for again)")
+        return opened
+    except Exception:
+        return False
+
+
 def supervisor_service(ctx, result):
     """Build one learner from L1's already authenticated in-process session.
 
@@ -222,26 +303,34 @@ def supervisor_service(ctx, result):
         from mesh.runtime.accepted_cut_export import MAX_BYTES
         from mesh.runtime.committed_reads import CidCache
         reads.cache = CidCache(MAX_BYTES)
-    cut = reads.cut()
-    # The member table must be part of the accepted dependency closure (legacy tile runs);
-    # canon_corpus runs bind the corpus by revision id and Merkle root in canon-manifest.
-    accepted = session.keeper.current()
-    bundle = S.HEAD_BUNDLE.decode(cut.blob(accepted.head['head_bundle_cid']))
-    dependencies = cbor.decode(cut.blob(bundle['dependency_vector_cid']))
-    if S.data_source_of(ro) == S.DATA_SOURCE_CANON_SERVER:
-        table_signed = None
-    else:
-        tables = [e['cid'] for e in dependencies if e['record'] == 'corpus-member-table']
-        require(len(tables) == 1, D.REFUSED_RECEIPT, 'one accepted member table required')
-        table = cut.corpus_members(tables[0], seq_len=ro.get('model', {}).get('sequence_length', 4096))
-        table_signed = table.signed
-    learner = JoinedLearner(session, ctx.identity, state_dir=Path(ctx.volume)/'dyn',
-        lookup_range=reads.lookup_range, clock_source=reads.clock_source)
+    def committed_start_inputs():
+        cut = reads.cut()
+        # The member table must be part of the accepted dependency closure (legacy tile runs);
+        # canon_corpus runs bind the corpus by revision id and Merkle root in canon-manifest.
+        accepted = session.keeper.current()
+        bundle = S.HEAD_BUNDLE.decode(cut.blob(accepted.head['head_bundle_cid']))
+        dependencies = cbor.decode(cut.blob(bundle['dependency_vector_cid']))
+        if S.data_source_of(ro) == S.DATA_SOURCE_CANON_SERVER:
+            table_signed = None
+        else:
+            tables = [e['cid'] for e in dependencies if e['record'] == 'corpus-member-table']
+            require(len(tables) == 1, D.REFUSED_RECEIPT, 'one accepted member table required')
+            table = cut.corpus_members(tables[0], seq_len=ro.get('model', {}).get('sequence_length', 4096))
+            table_signed = table.signed
+        learner = JoinedLearner(session, ctx.identity, state_dir=Path(ctx.volume)/'dyn',
+            lookup_range=reads.lookup_range, clock_source=reads.clock_source)
+        return table_signed, learner
+    # The cut, the documents read through it and the join gate each end by comparing the accepted
+    # head with the one they began on. The relays publish a head every few seconds: one adopted
+    # under these reads is the next head, not a fault, and the reads are made again on it.
+    table_signed, learner = _start_reads_on_one_head(session.keeper, committed_start_inputs,
+        deadline=ctx.deadline_monotonic, cancel=ctx.cancel)
     learner.corpus_source = reads.source
     try:
         # JoinedLearner deliberately starts without a view. Observe the
         # original relay-signed committed view before exposing Describe or
         # any rank operation; constructing the adapter grants no permission.
+        session_asked = {}
         def initial_view():
             query_end=min(ctx.deadline_monotonic,
                 time.monotonic()+ro['limits']['rpc_query_deadline_ms']/1000)
@@ -249,6 +338,10 @@ def supervisor_service(ctx, result):
                 with learner._wire.scope(deadline=query_end,cancel=ctx.cancel):
                     return learner.observe_initial(deadline=query_end,cancel=ctx.cancel)
             except DynError as exc:
+                from mesh.runtime.join_provider import _effective_read_transients
+                if exc.status in _effective_read_transients() or exc.status==D.REFUSED_DEADLINE:
+                    # the view is awaited: the learner's session must not lapse (or stay lapsed) meanwhile
+                    _session_proof_while_the_first_view_is_awaited(session, session_asked)
                 if (exc.status==D.REFUSED_DEADLINE and not ctx.cancel.is_set()
                         and time.monotonic()<ctx.deadline_monotonic):
                     # Discard this expired pure observation. A subsequent
@@ -794,12 +887,46 @@ class SupervisorFleetProvider:
                         db.execute('ROLLBACK')
             return dict(signed=signed)
 
+    # Sealed outage.relay_loss_wait_s only: the same refusal of the same question is printed once, and then
+    # one line every this many seconds that says how often it was given since.
+    _REFUSAL_LINE_EVERY_S = 30.0
+
+    def _say_refusal(self, op, exc, *, clock=time.monotonic, out=None):
+        """One plain line per refusal. In a run that seals ``outage.relay_loss_wait_s`` a rank holds its
+        step and asks again for as long as the supervisor has no usable head (minutes after a control
+        store stall): the same line 20 times a second (49,563 lines in the first production run on
+        hardware) says nothing the first did not. There the line is printed when the question or the
+        answer changes, and every 30 s with the number of repeats. Without the sealed key: every time,
+        as before."""
+        import sys as _sys
+        out = _sys.stderr if out is None else out
+        text = f'[supervisor-fleet] {op} refused: {exc.status.name} {exc}'
+        from mesh.runtime.join_provider import _sealed_relay_loss_wait_s
+        if _sealed_relay_loss_wait_s(getattr(self.learner, 'run_object', None)) is None:
+            print(text, file=out, flush=True)
+            return
+        with self._refusal_lines_lock:
+            now = clock()
+            first, count = self._refusal_lines.get(text, (None, 0))
+            if first is not None and now - first < self._REFUSAL_LINE_EVERY_S:
+                self._refusal_lines[text] = (first, count + 1)
+                return
+            if len(self._refusal_lines) > 256:
+                self._refusal_lines.clear()
+            self._refusal_lines[text] = (now, 0)
+        if count:
+            text += (f' (the same answer {count} more times in the last {now - first:.0f} s; '
+                     f'it is printed again every {self._REFUSAL_LINE_EVERY_S:.0f} s while it lasts)')
+        print(text, file=out, flush=True)
+
+    _refusal_lines: dict = {}
+    _refusal_lines_lock = threading.Lock()
+
     def request(self, op, body, *, deadline, cancel):
         try:
             return self._request_inner(op, body, deadline=deadline, cancel=cancel)
         except DynError as exc:
-            import sys as _sys
-            print(f'[supervisor-fleet] {op} refused: {exc.status.name} {exc}', file=_sys.stderr, flush=True)
+            self._say_refusal(op, exc)
             raise
 
     def _request_inner(self, op, body, *, deadline, cancel):
@@ -2333,7 +2460,7 @@ class RankFleetProvider:
     _TRANSIENT_RETRY_BUDGET_S = 25.0
     _TRANSIENT_RETRY_SLEEP_S = 0.25
 
-    def _request_with_transient_retry(self, op, body, *, budget_s=None):
+    def _request_with_transient_retry(self, op, body, *, budget_s=None, slow_statuses=(), slow_sleep_s=None):
         from mesh.runtime.join_provider import _rank_bridge_retry_limit_enabled
         from mesh.wire.stability_switches import transient_refusal_retry_enabled
         transient_statuses = (
@@ -2356,7 +2483,9 @@ class RankFleetProvider:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise
-                if self.client.endpoint.cancel.wait(min(self._TRANSIENT_RETRY_SLEEP_S, remaining)):
+                pause = (float(slow_sleep_s) if slow_sleep_s is not None and exc.status in slow_statuses
+                         else self._TRANSIENT_RETRY_SLEEP_S)
+                if self.client.endpoint.cancel.wait(min(pause, remaining)):
                     raise DynError(D.REVOKED) from None
 
     def require_mounts(self):
@@ -2374,8 +2503,21 @@ class RankFleetProvider:
                 # Sealed outage.relay_loss_wait_s (RELAY_DEATH.md): the supervisor's providers are
                 # "not ready" while it can reach no relay. The step is held and the question asked
                 # again; before, the first "not ready" after an optimizer step ended the rank.
+                refused = {'n': 0}
+
                 def mounts(_deadline):
-                    answer = self._request_with_transient_retry('TrainerMounts', {}, budget_s=1.0)
+                    # Backs off: after five refused reads in a row the answers "no usable head" and "not
+                    # available" are asked about once a second instead of every 250 ms (a supervisor
+                    # without a usable head has none 250 ms later either). Every other transient answer
+                    # (a head that moved under the read) is asked again as before, inside the same budget:
+                    # the wait below does not wait for those.
+                    slow = (D.HEAD_STALE, D.RETRY_UNAVAILABLE) if refused['n'] >= 5 else ()
+                    try:
+                        answer = self._request_with_transient_retry(
+                            'TrainerMounts', {}, budget_s=1.0, slow_statuses=slow, slow_sleep_s=1.0)
+                    except DynError:
+                        refused['n'] += 1
+                        raise
                     require(answer['ready'] is True and answer['missing'] == [], D.RETRY_UNAVAILABLE,
                             'mandatory trainer providers unavailable: '+', '.join(answer['missing']))
                     return answer

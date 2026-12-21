@@ -415,12 +415,8 @@ def serve_validator(
             or os.environ.get(btls.ENV_GRPC_TLS_RUN_GENESIS_ID)
         )
         rg_bytes = btls._normalize_run_genesis_bytes(raw_rg)
-        req_cli = os.environ.get(btls.ENV_GRPC_TLS_REQUIRE_CLIENT_AUTH, "0").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-            "on",
-        )
+        # only relays and operators' tools dial a validator: the sealed mtls_control decides
+        req_cli = btls.require_client_auth_on_server(trusted_peers_only=True)
         if rg_bytes is not None and eff_ca and Path(eff_ca).is_file():
             interceptors.append(
                 btls.make_tls_run_binding_interceptor(
@@ -441,6 +437,7 @@ def serve_validator(
         cert_path=cert_path,
         key_path=key_path,
         ca_path=ca_path,
+        trusted_peers_only=True,
     )
     if not bound:
         raise RuntimeError(f"failed to bind validator server on {listen}")
@@ -758,6 +755,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tls-ca", default="", help="Optional TLS CA certificate path")
     ap.add_argument("--admission-http-bind", default="127.0.0.1", help="Optional host to co-host ValidatorSignerHTTPServer in the same validator process")
     ap.add_argument("--admission-http-port", type=int, default=0, help="Optional port > 0 to co-host ValidatorSignerHTTPServer in the same single-key process")
+    ap.add_argument("--admission-tls-cert", default="", help="The admission signer's run CA leaf (with --tls-ca; required when the run seals tls_required)")
+    ap.add_argument("--admission-tls-key", default="")
     ap.add_argument("--testing", action="store_true")
     ap.add_argument("--production", action="store_true")
     ap.add_argument("--allow-legacy-unmarked-run-object", action="store_true")
@@ -914,10 +913,22 @@ def main(argv: list[str] | None = None) -> int:
                 etcd_store, ro_decoded, partition=admit_signer.partition,
                 hwm_path=state_dir / f"{args.validator_id}.open-admit-hwm.json",
             )
+        from mesh.control.validator_admission_service import signer_listener_tls as _signer_listener_tls
+        try:
+            # a run that seals tls_required gets no plain HTTP signer here either
+            _adm_tls = _signer_listener_tls(
+                ro_decoded, ca_path=(args.tls_ca or None), cert_path=(args.admission_tls_cert or None),
+                key_path=(args.admission_tls_key or None), where="relay_validator_service:admission",
+            ) if (args.admission_tls_cert or args.admission_tls_key or btls.is_sealed_tls_required(ro_decoded)) else None
+        except RuntimeError as exc:
+            server.stop(0)
+            raise SystemExit(str(exc)) from None
         admission_http_server = ValidatorSignerHTTPServer(
             (str(args.admission_http_bind), int(args.admission_http_port)),
             admit_signer,
         )
+        if _adm_tls:
+            admission_http_server.enable_tls(**_adm_tls)
         admission_http_thread = threading.Thread(
             target=admission_http_server.serve_forever,
             name=f"validator-admit-http-{args.validator_id}",

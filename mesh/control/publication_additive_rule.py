@@ -34,6 +34,7 @@ class PublicationAdditive:
     final_exact: int = 0             # 1: the FINAL record states the remainder (final_export.py); not part of the mode
     hot_x8: int = 0                  # 0: off. 9..65536: a block whose threshold is over (hot_x8 / 8) * the median threshold is hot
     hot_per_block: int = 0           # with hot_x8: the values a hot block publishes (per_block < it <= 2048)
+    outlier_floor: int = 0           # with outlier_x8, 1: the outlier bound is measured from the block's SMALLEST selected magnitude, not the lower median
 
     def __post_init__(self) -> None:
         if isinstance(self.per_block, bool) or not isinstance(self.per_block, int) or not 1 <= self.per_block <= 2048:
@@ -50,6 +51,10 @@ class PublicationAdditive:
             raise AdditiveError("publication_additive.hot_x8 must be 9..65536 and hot_per_block over per_block, at most 2048")
         if isinstance(self.final_exact, bool) or self.final_exact not in (0, 1):
             raise AdditiveError("publication_additive.final_exact must be 1 when present")
+        if isinstance(self.outlier_floor, bool) or self.outlier_floor not in (0, 1):
+            raise AdditiveError("publication_additive.outlier_floor must be 1 when present")
+        if self.outlier_floor and not self.outlier_x8:
+            raise AdditiveError("publication_additive.outlier_floor is sealed with outlier_x8 (it says what the bound is measured from)")
         if self.outlier_x8 and not 9 <= self.outlier_x8 <= 65536:
             raise AdditiveError("publication_additive.outlier_x8 must be 9..65536 (eighths of the block's median; over 1.0)")
         if bool(self.remainder_cap_x8) != bool(self.remainder_keep_x256):
@@ -65,11 +70,14 @@ class PublicationAdditive:
     @property
     def mode(self) -> str:
         """The string the engine and a replay pass to ``publish(exact_delta=...)``: two integers for today's
-        rule, five with a parameter of THE BOUND, seven with HOT BLOCKS."""
+        rule, five with a parameter of THE BOUND, seven with HOT BLOCKS, eight with ``outlier_floor`` (the
+        two of the hot blocks are then written whether sealed or not)."""
         base = f"{MODE_PREFIX}{self.per_block}:{self.form}"
         if not self.bounded:
             return base
         base = f"{base}:{self.outlier_x8}:{self.remainder_cap_x8}:{self.remainder_keep_x256}"
+        if self.outlier_floor:
+            return f"{base}:{self.hot_x8}:{self.hot_per_block}:1"
         return f"{base}:{self.hot_x8}:{self.hot_per_block}" if self.hot_x8 else base
 
     def stats(self) -> dict[str, float]:
@@ -80,11 +88,13 @@ class PublicationAdditive:
                        xadd_keep_x256=float(self.remainder_keep_x256))
         if self.hot_x8:
             out.update(xadd_hot_x8=float(self.hot_x8), xadd_hot_per_block=float(self.hot_per_block))
+        if self.outlier_floor:
+            out.update(xadd_outlier_floor=1.0)
         return out
 
     def to_sealed(self) -> dict:
         out = {"v": 1, "per_block": self.per_block, "value_bits": self.form}
-        for name in ("outlier_x8", "remainder_cap_x8", "remainder_keep_x256", "hot_x8", "hot_per_block"):
+        for name in ("outlier_x8", "remainder_cap_x8", "remainder_keep_x256", "hot_x8", "hot_per_block", "outlier_floor"):
             if getattr(self, name):
                 out[name] = getattr(self, name)
         if self.final_exact:
@@ -98,10 +108,11 @@ def is_mode(mode: Any) -> bool:
 
 def parse_mode(mode: str) -> PublicationAdditive:
     parts = str(mode)[len(MODE_PREFIX):].split(":") if is_mode(mode) else []
-    if len(parts) not in (2, 5, 7):
+    if len(parts) not in (2, 5, 7, 8):
         raise AdditiveError(f"not an additive publication mode: {mode!r}")
     try:
-        names = ("per_block", "form", "outlier_x8", "remainder_cap_x8", "remainder_keep_x256", "hot_x8", "hot_per_block")
+        names = ("per_block", "form", "outlier_x8", "remainder_cap_x8", "remainder_keep_x256", "hot_x8", "hot_per_block",
+                 "outlier_floor")
         rule = PublicationAdditive(**{k: int(x) for k, x in zip(names, parts)})
     except ValueError as exc:
         raise AdditiveError(f"not an additive publication mode: {mode!r}") from exc
@@ -120,7 +131,8 @@ def mode_of_record_stats(stats: Mapping[str, Any], prefix: str = "pub.") -> str:
         int(stats.get(f"{prefix}xadd_outlier_x8", 0) or 0), int(stats.get(f"{prefix}xadd_cap_x8", 0) or 0),
         int(stats.get(f"{prefix}xadd_keep_x256", 0) or 0),
         hot_x8=int(stats.get(f"{prefix}xadd_hot_x8", 0) or 0),
-        hot_per_block=int(stats.get(f"{prefix}xadd_hot_per_block", 0) or 0)).mode
+        hot_per_block=int(stats.get(f"{prefix}xadd_hot_per_block", 0) or 0),
+        outlier_floor=int(stats.get(f"{prefix}xadd_outlier_floor", 0) or 0)).mode
 
 
 def validate_sealed(value: Any) -> PublicationAdditive:
@@ -129,7 +141,7 @@ def validate_sealed(value: Any) -> PublicationAdditive:
     if not isinstance(value, Mapping):
         raise AdditiveError("publication_additive must be a map")
     unknown = sorted(set(value) - {"v", "per_block", "value_bits", "outlier_x8", "remainder_cap_x8", "remainder_keep_x256",
-                                   "final_exact", "hot_x8", "hot_per_block"})
+                                   "final_exact", "hot_x8", "hot_per_block", "outlier_floor"})
     if unknown:
         raise AdditiveError(f"publication_additive has unknown keys {unknown}")
     if value.get("v") != 1 or isinstance(value.get("v"), bool):
@@ -145,6 +157,10 @@ def validate_sealed(value: Any) -> PublicationAdditive:
         if isinstance(value["final_exact"], bool) or value["final_exact"] != 1 or not isinstance(value["final_exact"], int):
             raise AdditiveError("publication_additive.final_exact must be 1 when present")
         extra["final_exact"] = 1
+    if "outlier_floor" in value:
+        if isinstance(value["outlier_floor"], bool) or value["outlier_floor"] != 1 or not isinstance(value["outlier_floor"], int):
+            raise AdditiveError("publication_additive.outlier_floor must be 1 when present")
+        extra["outlier_floor"] = 1
     return PublicationAdditive(value["per_block"], value["value_bits"], **extra)
 
 

@@ -283,7 +283,7 @@ def _bootstrap_etcd_authority(
     cidx_cache_dir: Path | None = None,
 ):
     """Start a real local etcd, bootstrap ``grants/0`` + ``members/0`` auth rows, elect ``E(data)``."""
-    from ops.fleet.test_environment import ProcessTable, _allocate, start_local_etcd
+    from ops.launch.fine3.local_env import ProcessTable, _allocate, start_local_etcd
 
     os.environ["DYN_ETCD_BIN"] = etcd_bin
     table = ProcessTable(track_descendants=True)

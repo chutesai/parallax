@@ -2938,19 +2938,21 @@ class BackboneStore:
     def set_sealed_blob_gc(self, enabled: bool | None) -> None:
         """Set sealed RunObject blob-collection policy (Item 3c / U7).
 
-        Explicit ``MESH_RELAY_BLOB_GC`` in ``os.environ`` remains an emergency kill switch.
+        A sealed policy decides: ``MESH_RELAY_BLOB_GC`` in the environment is read only by a relay
+        that holds no sealed policy (design ruling, design ruling: no environment variable
+        decides beside a sealed value; the variable used to switch a sealed collection off).
         """
         self._sealed_blob_gc = None if enabled is None else bool(enabled)
         self._relay_blob_gc_logged = False
 
     def _relay_blob_gc_enabled(self) -> bool:
         raw_env = os.environ.get("MESH_RELAY_BLOB_GC")
-        if raw_env is not None and raw_env.strip() != "":
-            enabled = raw_env.strip().lower() not in ("0", "false", "no", "off")
-            source = "env"
-        elif getattr(self, "_sealed_blob_gc", None) is not None:
+        if getattr(self, "_sealed_blob_gc", None) is not None:
             enabled = bool(self._sealed_blob_gc)
             source = "sealed_policy"
+        elif raw_env is not None and raw_env.strip() != "":
+            enabled = raw_env.strip().lower() not in ("0", "false", "no", "off")
+            source = "env"
         else:
             enabled = False
             source = "default"
@@ -6862,7 +6864,14 @@ class BackboneStore:
             self._record("store_ro_pool_exhausted")
             return False, None
         try:
-            row = conn.execute(query, params).fetchone()
+            # the cursor is closed here, not when the collector gets to it: a query that matches more
+            # than one row leaves a statement open after fetchone, and an open statement of a pooled
+            # connection pins the WAL read mark (as `_ro_fetchall` below closes its own)
+            cursor = conn.execute(query, params)
+            try:
+                row = cursor.fetchone()
+            finally:
+                cursor.close()
         except sqlite3.Error as exc:
             self._record("store_ro_read_failures")
             logger.warning("store read-only read failed: %s", exc)
@@ -8591,6 +8600,86 @@ class BackboneStore:
             ).fetchone()
         return int(row[0])
 
+    _TRUNK_ENV_HELD_DDL = (
+        "CREATE TABLE IF NOT EXISTS trunk_env_held ("
+        "run_id TEXT NOT NULL, fragment_id INTEGER NOT NULL, seq INTEGER NOT NULL, version INTEGER NOT NULL, "
+        "node_id INTEGER NOT NULL, incarnation INTEGER NOT NULL, offer_id TEXT NOT NULL, term INTEGER NOT NULL, "
+        "envelope_json TEXT NOT NULL, packets_json TEXT NOT NULL, nbytes INTEGER NOT NULL, received_at REAL NOT NULL, "
+        "held_at REAL NOT NULL, PRIMARY KEY (run_id, fragment_id, seq))"
+    )
+
+    def _trunk_env_release_held(self, rows) -> set:
+        """Delete held offers ``(run_id, fragment_id, seq)`` and their packet roots (index lock held, in a
+        transaction); returns the packet blob ids to collect."""
+        cids: set = set()
+        for run_id, fragment_id, seq in rows:
+            cids |= {
+                str(r[0]) for r in self._db.execute(
+                    "SELECT cid FROM trunk_packets WHERE run_id=? AND fragment_id=? AND seq=?",
+                    (run_id, int(fragment_id), int(seq)),
+                ).fetchall()
+            }
+            self._db.execute("DELETE FROM trunk_packets WHERE run_id=? AND fragment_id=? AND seq=?",
+                             (run_id, int(fragment_id), int(seq)))
+            self._db.execute("DELETE FROM trunk_env_held WHERE run_id=? AND fragment_id=? AND seq=?",
+                             (run_id, int(fragment_id), int(seq)))
+        return cids
+
+    def trunk_env_collect_held(self, run_id: str, fragment_id: int, below_version: int, *, now: float,
+                               hold_s: float, max_bytes: int) -> dict:
+        """Retention under the sealed offer hold: every envelope of the fragment whose version is below
+        ``below_version`` LEAVES the offer table at once (the home's pulls, the pending caps and the
+        standing-offer lookups no longer see it: exactly as if it had been dropped) and is kept, with its
+        packet roots, in ``trunk_env_held`` for ``hold_s`` seconds for the independent checker's copy. Each
+        call also releases, over every fragment of the run, the held offers older than ``hold_s`` and then
+        the oldest ones until the held bytes are within ``max_bytes``. The table is made here, on first
+        use: a store of a run without the sealed key never has it.
+
+        Returns ``{"collected": n, "released": n, "released_over_cap": n, "held": n, "held_bytes": n}``.
+        """
+        with self._lock, self._db:
+            self._db.execute(self._TRUNK_ENV_HELD_DDL)
+            moved = self._db.execute(
+                "INSERT OR REPLACE INTO trunk_env_held (run_id, fragment_id, seq, version, node_id, incarnation, "
+                "offer_id, term, envelope_json, packets_json, nbytes, received_at, held_at) "
+                "SELECT run_id, fragment_id, seq, version, node_id, incarnation, offer_id, term, envelope_json, "
+                "packets_json, nbytes, received_at, ? FROM trunk_envelopes "
+                "WHERE run_id=? AND fragment_id=? AND version<?",
+                (float(now), run_id, int(fragment_id), int(below_version)),
+            ).rowcount
+            if moved:
+                self._db.execute("DELETE FROM trunk_envelopes WHERE run_id=? AND fragment_id=? AND version<?",
+                                 (run_id, int(fragment_id), int(below_version)))
+            aged = self._db.execute(
+                "SELECT run_id, fragment_id, seq FROM trunk_env_held WHERE run_id=? AND held_at<=?",
+                (run_id, float(now) - float(hold_s)),
+            ).fetchall()
+            cids = self._trunk_env_release_held(aged)
+            over = []
+            total = int(self._db.execute("SELECT COALESCE(SUM(nbytes),0) FROM trunk_env_held WHERE run_id=?",
+                                         (run_id,)).fetchone()[0])
+            if total > int(max_bytes):
+                for r in self._db.execute(
+                        "SELECT run_id, fragment_id, seq, nbytes FROM trunk_env_held WHERE run_id=? "
+                        "ORDER BY held_at ASC, seq ASC", (run_id,)).fetchall():
+                    if total <= int(max_bytes):
+                        break
+                    over.append((r[0], r[1], r[2]))
+                    total -= int(r[3])
+                cids |= self._trunk_env_release_held(over)
+            held = int(self._db.execute("SELECT COUNT(*) FROM trunk_env_held WHERE run_id=?", (run_id,)).fetchone()[0])
+            self._db.commit()
+            self._collect_blobs(cids)
+        if moved:
+            self._record("trunk_env_collected", float(moved))
+            self._record("trunk_env_held", float(moved))
+        if aged:
+            self._record("trunk_env_hold_released", float(len(aged)))
+        if over:
+            self._record("trunk_env_hold_released_over_cap", float(len(over)))
+        return {"collected": int(moved or 0), "released": len(aged), "released_over_cap": len(over),
+                "held": held, "held_bytes": total}
+
     def trunk_env_collect(self, run_id: str, fragment_id: int, below_version: int) -> int:
         """Retention: drop every envelope of the fragment whose version is
         below `below_version` (the syncer's checkpoint covers them), with
@@ -9091,11 +9180,21 @@ class BackboneStore:
         self._record("trunk_mirror_resets")
         return int(n)
 
-    def trunk_version_evict_blobs(self, run_id: str, fragment_id: int, keep: int) -> int:
+    def trunk_version_evict_blobs(self, run_id: str, fragment_id: int, keep: int, *,
+                                  not_past_absolute: bool = False) -> int:
         """KEEP_BLOBS retention: the bytes of committed UPDATE versions older
         than head - keep are released (rows stay: the record history is
         small and a learner that finds no blob hydrates from an absolute).
-        Returns the number of blobs released."""
+        Returns the number of blobs released.
+
+        ``not_past_absolute`` (a mirroring relay's release, sealed
+        relay_mirror_evict): nothing above the newest absolute THIS relay
+        holds is released, whatever ``keep`` says. A joiner builds the head
+        from an absolute and every blob after it; with ``keep`` below the
+        absolute cadence, or with the home's absolutes not arriving here,
+        every relay released blobs no absolute covered yet and a join could
+        not complete (for good, once the fragment was sealed). A relay that
+        holds no absolute releases nothing (the genesis is version 0)."""
         with self._lock, self._db:
             head = self._db.execute(
                 "SELECT version FROM trunk_heads WHERE run_id=? AND fragment_id=?",
@@ -9104,6 +9203,14 @@ class BackboneStore:
             if head is None:
                 return 0
             cutoff = int(head[0]) - max(0, int(keep))
+            if not_past_absolute:
+                newest_abs = self._db.execute(
+                    "SELECT COALESCE(MAX(version), 0) FROM trunk_absolutes WHERE run_id=? AND fragment_id=?",
+                    (run_id, int(fragment_id)),
+                ).fetchone()
+                cutoff = min(cutoff, int(newest_abs[0]))
+                if int(newest_abs[0]) < int(head[0]) - max(0, int(keep)):
+                    self._record("trunk_version_evict_held_for_absolute")
             rows = self._db.execute(
                 "SELECT version, blob_cid FROM trunk_versions WHERE run_id=? AND fragment_id=? "
                 "AND version<=? AND blob_retained=1 AND blob_cid != ''",

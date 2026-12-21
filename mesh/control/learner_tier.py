@@ -20,6 +20,7 @@ Tier split (gated solely behind sealed ``RunObject['learner_tier']``):
 """
 from __future__ import annotations
 
+import logging
 import hashlib
 import os
 import threading
@@ -154,6 +155,11 @@ LEARNER_EXCLUDED_MEMBERS_PREFIXES: tuple[str, ...] = (
 def _require(cond: bool, status: D, detail: str = "") -> None:
     if not cond:
         raise DynError(status, detail)
+
+
+def _attest_service():
+    from mesh.control import attestation_service
+    return attestation_service
 
 
 def _public_from_seed(seed: bytes) -> bytes:
@@ -671,6 +677,9 @@ def verify_expert_evidence_auth(
         seq_out.append(body.get("evidence_seq"))
         seq_out.append(tuple(body.get("grant_ids") or ()))
     return verified
+
+
+_log = logging.getLogger(__name__)
 
 
 class HeadBackedLearnerVerifier:
@@ -2441,6 +2450,7 @@ class RelayVouchPublisher:
         _require(bytes(admit["node_pubkey"]) == bytes(hb["node_pubkey"]), D.REFUSED_BINDING, "admitted key differs from heartbeat key")
         # Fail-closed check: never admit a revoked or fenced learner into this relay's session set.
         self.admission_store.check_not_revoked_or_fenced(pid, inc)
+        _attest_service().relay_on_heartbeat(self, pid, inc, admit, now, nonce)   # sealed attestation only
 
         # Steady-state renewal on the SAME (pid, inc, relay, nonce) writes ZERO store rows.
         # Opening a new session / new incarnation / relay failover atomically claims/supersedes learner-session/<pid>.
@@ -2562,7 +2572,7 @@ class RelayVouchPublisher:
         for e in entries:
             pid = e.leaf["participant_id"]
             inc = int(e.leaf["incarnation"])
-            if self.revocation_cache.is_revoked_or_fenced(pid, inc):
+            if self.revocation_cache.is_revoked_or_fenced(pid, inc) or _attest_service().relay_evicts(self, e):
                 self.table.remove(pid, inc)
                 self._composer_by_pid.pop(pid, None)
                 self.admission_store.delete_session_pointer_if_match(
@@ -2726,16 +2736,33 @@ class RelayVouchPublisher:
                     self.admission_store._txn_write([], chunk_puts)
                 # CAS-delete departed session pointer rows and batch-reclaim their composer ranges (Items 3 & 8).
                 freed_dep: list[tuple[int, int]] = []
-                for ex in departed_entries:
-                    dep_pid = str(ex.leaf["participant_id"])
-                    self._composer_by_pid.pop(dep_pid, None)
+
+                def _delete_pointer(ex) -> None:
                     self.admission_store.delete_session_pointer_if_match(
-                        dep_pid,
+                        str(ex.leaf["participant_id"]),
                         expected_relay_peer_id=self.relay_peer_id,
                         expected_session_epoch=int(ex.leaf["session_epoch"]),
                         expected_incarnation=int(ex.leaf["incarnation"]),
                         freed_out=freed_dep,
                     )
+
+                for ex in departed_entries:
+                    self._composer_by_pid.pop(str(ex.leaf["participant_id"]), None)
+                from . import wide_area as _wide_area
+                _fan = int(_wide_area.value(self.ro, "relay_store_fanout") or 0)
+                if _fan > 1 and len(departed_entries) > 1:
+                    # Sealed relay_tier_policy.wide_area.relay_store_fanout: each departed session's pointer is
+                    # its own key with its own compare-and-delete (a read and a transaction): side by side
+                    # instead of one after the other, all done before this commit returns as before. A relay
+                    # 230 ms from the control store spent 0.46 s per departed session here, with the next
+                    # vouch waiting behind it.
+                    from concurrent.futures import ThreadPoolExecutor
+                    with ThreadPoolExecutor(max_workers=_fan, thread_name_prefix="vouch-departed") as _pool:
+                        for _done in [_pool.submit(_delete_pointer, ex) for ex in departed_entries]:
+                            _done.result()
+                else:
+                    for ex in departed_entries:
+                        _delete_pointer(ex)
                 if freed_dep:
                     try:
                         self.admission_store.release_composer_ranges(freed_dep)
@@ -3197,6 +3224,10 @@ class VerifierWatchCache:
         if key.startswith(d_pfx):
             self._apply_departed_row(key, value, mod_revision=mod_revision)
 
+    # A watch that ended is opened again from the revision after the last one it gave. Further back than
+    # this many store revisions the cache reads everything again instead (the store would have to walk them).
+    RESUME_MAX_REVISIONS = 5_000
+
     def _members_watch_loop(self, start_rev: int) -> None:
         prefix = self.admission_store.partition.prefix
         cur_start = int(start_rev)
@@ -3205,7 +3236,17 @@ class VerifierWatchCache:
             w = None
             try:
                 if need_resync:
-                    cur_start = self.sync_delta() + 1
+                    # The rows written since the cache's revision. This read cannot show a DELETED row (a
+                    # session a relay closed, a fence taken away), so the stream is NOT opened after it: it
+                    # is opened from the revision after the last one a stream gave (``cur_start``), and
+                    # every change since, deletions too, arrives once more in the store's order (a row this
+                    # read already brought is kept by its own revision). Only when that is too far back to
+                    # be given again cheaply is everything read again instead.
+                    synced = self.sync_delta()
+                    if synced + 1 - cur_start > self.RESUME_MAX_REVISIONS:
+                        _log.info("learner verifier cache: the watch would resume %d revisions back; "
+                                  "everything is read again", synced + 1 - cur_start)
+                        cur_start = self.sync_snapshot() + 1
                     need_resync = False
                 w = self.store.watch(prefix, cur_start)
                 with self._lock:
@@ -3238,11 +3279,13 @@ class VerifierWatchCache:
                             self._stream_healthy[name] = False
                     need_resync = True
                     time.sleep(0.2)
-            except Compacted:
+            except Compacted as exc:
                 with self._lock:
                     for name in self._stream_names:
                         self._stream_healthy[name] = False
                 if not self._stop.is_set():
+                    _log.warning("learner verifier cache: the revision to resume the watch from (%d) is "
+                                 "compacted (%s); everything is read again", cur_start, exc)
                     try:
                         cur_start = self.sync_snapshot() + 1
                         need_resync = False

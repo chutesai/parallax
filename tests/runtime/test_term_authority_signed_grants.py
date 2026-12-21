@@ -51,7 +51,7 @@ def _env() -> dict:
 class World:
     def __init__(self, tmp_path: Path, *, threshold: int = 2, run_id: str = RUN_ID, home_seeds: dict | None = None,
                  n_fragments: int = 24, sealed: bool = True):
-        from ops.fleet.test_environment import ProcessTable, _allocate, start_local_etcd
+        from ops.launch.fine3.local_env import ProcessTable, _allocate, start_local_etcd
 
         etcd_bin = _etcd_bin()
         if not etcd_bin:

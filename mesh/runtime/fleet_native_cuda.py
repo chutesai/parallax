@@ -41,6 +41,16 @@ def process_swap():
     return None
 
 
+
+def rendezvous_init_method(path) -> str:
+    """The ``file://`` rendezvous of this process's one-rank collective group. The store takes the text after
+    ``file://`` as the file's name AS IT STANDS: ``Path.as_uri()`` writes a space as ``%20``, the store then
+    waits for ever for a directory of that literal name (a learner whose state is under
+    ``~/Library/Application Support`` never took its handoff). Identical to ``as_uri()`` for a path without
+    characters that are escaped."""
+    return 'file://' + str(Path(path).resolve())
+
+
 class CudaResources:
     """Created only at actual attach, closed with its NativeMount."""
     def __init__(self, state_path, recipe_id, collective_timeout_ms, *, min_available_bytes=110*GIB, allow_cpu=False, force_cpu=False):
@@ -83,7 +93,7 @@ class CudaResources:
                 self.path = parent/('native-gloo-'+uuid.uuid4().hex)
                 from datetime import timedelta
                 require(type(collective_timeout_ms) is int and collective_timeout_ms > 0,D.REFUSED_POLICY)
-                dist.init_process_group('gloo',init_method=self.path.as_uri(),rank=0,world_size=1,
+                dist.init_process_group('gloo',init_method=rendezvous_init_method(self.path),rank=0,world_size=1,
                     timeout=timedelta(milliseconds=collective_timeout_ms))
                 self.owned_group = True
             require(dist.get_world_size() == 1 and dist.get_rank() == 0,D.REFUSED_BINDING)

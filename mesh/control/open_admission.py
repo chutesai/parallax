@@ -162,6 +162,7 @@ def validate_policy(policy: Any, run_object: dict[str, Any] | None = None) -> di
         "attestation_allowlist_mode",
         "max_nodes",
         "class_limits",
+        "class_min_available_gib",
         "allow_zero_learners",
         "revocation_operator_pubkeys",
         "coordinator_pubkeys",
@@ -331,7 +332,44 @@ def validate_policy(policy: Any, run_object: dict[str, Any] | None = None) -> di
                 D.REFUSED_POLICY,
                 f"class_limits[{cls_name!r}] must be in 0..{cap_ceiling}",
             )
+    if CLASS_MIN_AVAILABLE_KEY in policy:
+        from mesh.control import schema as S
+        floors = policy[CLASS_MIN_AVAILABLE_KEY]
+        _require(type(floors) is dict and len(floors) >= 1, D.REFUSED_POLICY,
+                 f"open_admission.{CLASS_MIN_AVAILABLE_KEY} must be non-empty map")
+        for cls_name, gib in floors.items():
+            _require(
+                type(cls_name) is str and cls_name in S.PRODUCTION_CLASSES,
+                D.REFUSED_POLICY,
+                f"unknown capacity_class {cls_name!r} in open_admission.{CLASS_MIN_AVAILABLE_KEY}",
+            )
+            _require(
+                type(gib) is int and CLASS_MIN_AVAILABLE_GIB_RANGE[0] <= gib <= CLASS_MIN_AVAILABLE_GIB_RANGE[1],
+                D.REFUSED_POLICY,
+                f"{CLASS_MIN_AVAILABLE_KEY}[{cls_name!r}] must be in "
+                f"{CLASS_MIN_AVAILABLE_GIB_RANGE[0]}..{CLASS_MIN_AVAILABLE_GIB_RANGE[1]} GiB",
+            )
     return policy
+
+
+# Sealed per capacity class: the available host memory, in GiB, a learner of that class must find
+# at its admission self-check. Absent, or no entry for a class: that class's check is what it was.
+# Only the Mac class reads it today (mesh/participant/backends/mlx.py). The lower bound is the
+# 8 GiB host reserve that class's guard never goes under.
+CLASS_MIN_AVAILABLE_KEY = "class_min_available_gib"
+CLASS_MIN_AVAILABLE_GIB_RANGE = (8, 1024)
+
+
+def class_min_available_gib(run_object: Any, capacity_class: str) -> int | None:
+    """The sealed floor for ``capacity_class`` in GiB, or None when the run seals none for it."""
+    block = run_object.get("open_admission") if isinstance(run_object, dict) else None
+    floors = block.get(CLASS_MIN_AVAILABLE_KEY) if isinstance(block, dict) else None
+    value = floors.get(capacity_class) if isinstance(floors, dict) else None
+    if value is None:
+        return None
+    _require(type(value) is int and CLASS_MIN_AVAILABLE_GIB_RANGE[0] <= value <= CLASS_MIN_AVAILABLE_GIB_RANGE[1],
+             D.REFUSED_POLICY, f"open_admission.{CLASS_MIN_AVAILABLE_KEY}[{capacity_class!r}] is not a sealed GiB value")
+    return value
 
 
 validate_open_admission_policy = validate_policy
@@ -491,13 +529,16 @@ def verify_validator_quorum(
     run_object: dict[str, Any],
     domain: bytes,
     envelope_obj: Any,
+    *,
+    validator_chain: Any = None,
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
     vmap, threshold, _policy = validator_map(run_object)
     if _rotation_sealed(run_object):
         # signers must all belong to one set of the signed chain; an older set only for a record
-        # issued before its successor took effect
+        # issued before its successor took effect (``validator_chain``: the chain of the cut a schema
+        # process is judging instead of this process's own)
         from mesh.control import validator_set as _vs
-        return _vs.verify_quorum(run_object, domain, envelope_obj)
+        return _vs.verify_quorum(run_object, domain, envelope_obj, chain=validator_chain)
     _require(
         type(envelope_obj) is dict and set(envelope_obj) == {"payload", "signatures"},
         D.REFUSED_SIGNATURE,
@@ -1755,9 +1796,9 @@ def build_log_head(
     return cbor.encode(sign_with_validators(DOMAIN_LOG_HEAD, payload, validator_seeds))
 
 
-def verify_log_head(raw: bytes, *, run_object: dict[str, Any]) -> dict[str, Any]:
+def verify_log_head(raw: bytes, *, run_object: dict[str, Any], validator_chain: Any = None) -> dict[str, Any]:
     obj = _decode_bounded_cbor(raw, status=D.REFUSED_DIGEST)
-    payload, _signers = verify_validator_quorum(run_object, DOMAIN_LOG_HEAD, obj)
+    payload, _signers = verify_validator_quorum(run_object, DOMAIN_LOG_HEAD, obj, validator_chain=validator_chain)
     expected_keys = {
         "v", "binding", "seq", "head_digest", "state_root",
         "admitted_count", "revoked_count", "updated_at_ms",
@@ -1994,8 +2035,28 @@ def make_store_head_log_head_provider(
     svc_part = S.Partition(run_id, "services")
     lock = threading.Lock()
     state: dict[str, Any] = {"ts": 0.0, "seq": -1, "raw": None}
+    # Sealed relay_tier_policy.wide_area.anchor_reads_together (store lane's hook; absent: as before, every
+    # caller reads for itself): when the head has changed, ONE caller reads its delivery and the callers
+    # that arrive meanwhile wait for that answer instead of each reading the same documents.
+    from mesh.control import wide_area as _wide_area
+    one_reader = threading.Lock() if _wide_area.value(run_object, "anchor_reads_together") else None
+
+    def _stamp(started: float) -> float:
+        # with one reader the answer's age counts from when it was READ (the waiting callers then take it);
+        # without, from when the call began, as before
+        return time.monotonic() if one_reader is not None else started
 
     def _provide() -> bytes | None:
+        if one_reader is None:
+            return _provide_once()
+        now = time.monotonic()
+        with lock:
+            if state["seq"] >= 0 and (now - state["ts"]) < cache_ttl_s:
+                return state["raw"]
+        with one_reader:
+            return _provide_once()      # the caller before this one filled the cache: answered from it
+
+    def _provide_once() -> bytes | None:
         now = time.monotonic()
         with lock:
             if state["seq"] >= 0 and (now - state["ts"]) < cache_ttl_s:
@@ -2008,7 +2069,7 @@ def make_store_head_log_head_provider(
             seq = int(cur_doc["seq"])
             with lock:
                 if seq == state["seq"]:
-                    state["ts"] = now
+                    state["ts"] = _stamp(now)
                     return state["raw"]
             doc = head_delivery.read(store, svc_part, seq, rev)
             if control_pubkey is not None:
@@ -2023,7 +2084,7 @@ def make_store_head_log_head_provider(
             blobs = {cid: raw for cid, raw in doc["blobs"]}
             found = log_head_anchor_from_head_bundle(blobs.get(head["head_bundle_cid"]), blobs.get)
             with lock:
-                state["ts"] = now
+                state["ts"] = _stamp(now)
                 state["seq"] = seq
                 state["raw"] = found
             return found
@@ -2251,6 +2312,9 @@ class OpenAdmissionStoreReader:
         items: Sequence[tuple[str, bytes]],
         *,
         expect_head_raw: Any = _NO_HEAD_FENCE,
+        also_expect: Sequence[tuple[str, str, Any]] = (),
+        also_put: Sequence[tuple[str, bytes]] = (),
+        also_refused: Any = None,
     ) -> int:
         """Atomically publish multiple suffixes in a single store transaction revision when supported.
 
@@ -2259,6 +2323,11 @@ class OpenAdmissionStoreReader:
         A writer that lost the race (a second coordinator, or one that was paused and resumes with
         an old entry and head) gets REFUSED_PREDECESSOR and writes nothing, so a delayed commit can
         never move the head row back to an older sequence.
+
+        ``also_expect`` and ``also_put`` (both empty unless the caller gives them) put further rows under
+        the SAME transaction: each (suffix, "VERSION" | "MOD", number) must hold for anything to be
+        written, and each (suffix, bytes) is written with the items. When the transaction is refused
+        and the head did not move, the error is ``also_refused()`` (the caller's own refusal by name).
         """
         pairs = [(self.partition.key(str(s)), bytes(v)) for s, v in items]
         if not pairs:
@@ -2273,7 +2342,21 @@ class OpenAdmissionStoreReader:
                         compares = (Cmp(head_key, "VERSION", "EQUAL", 0),)
                     else:
                         compares = (Cmp(head_key, "VALUE", "EQUAL", bytes(expect_head_raw)),)
+                if also_expect or also_put:
+                    compares = compares + tuple(
+                        Cmp(self.partition.key(str(s)), str(target), "EQUAL", int(value)) for s, target, value in also_expect)
+                    pairs = pairs + [(self.partition.key(str(s)), bytes(v)) for s, v in also_put]
                 res = self.store.txn(compares, [Put(k, v) for k, v in pairs])
+                if also_expect and not getattr(res, "succeeded", True):
+                    # which compare refused it: the head (another writer committed first), or a further row
+                    head_moved = False
+                    if expect_head_raw is not _NO_HEAD_FENCE:
+                        now_row, _rev = self._get(KEY_LOG_HEAD)
+                        head_moved = (now_row is not None) if expect_head_raw is None else (
+                            now_row is None or bytes(now_row.value) != bytes(expect_head_raw))
+                    if not head_moved:
+                        raise (also_refused() if also_refused is not None else DynError(
+                            D.RETRY_UNAVAILABLE, "a row this commit depends on changed under it; nothing written"))
                 if compares and not getattr(res, "succeeded", True):
                     raise DynError(
                         D.REFUSED_PREDECESSOR,
@@ -2282,7 +2365,7 @@ class OpenAdmissionStoreReader:
                 _require(getattr(res, "succeeded", True), D.RETRY_UNAVAILABLE, "atomic open admission txn failed")
                 return int(getattr(res, "revision", 0) or 0)
             _require(
-                expect_head_raw is _NO_HEAD_FENCE,
+                expect_head_raw is _NO_HEAD_FENCE and not also_expect and not also_put,
                 D.RETRY_UNAVAILABLE,
                 "store has no transactions: a fenced admission log commit is not possible",
             )
@@ -2325,6 +2408,13 @@ class OpenAdmissionStoreReader:
             if after_seq < s <= target_seq:
                 out[s] = bytes(row.value)
         return out
+
+    def _reads_outside_the_lock(self) -> bool:
+        from mesh.control import wide_area as _wide_area
+        try:
+            return bool(_wide_area.value(self.run_object, "anchor_reads_together"))
+        except Exception:
+            return False
 
     def _has_any_log_entry(self, *, revision: int | None = None) -> bool:
         row1, _ = self._get(log_entry_suffix(1), revision=revision)
@@ -2382,6 +2472,16 @@ class OpenAdmissionStoreReader:
         ctrl_head_doc: dict[str, Any] | None = None
         if ctrl_raw is not None:
             ctrl_head_doc = verify_log_head(ctrl_raw, run_object=self.run_object)
+        # A run whose admission log has no head row yet asks the store, on EVERY check, whether any log entry
+        # exists, and asked it while holding this reader's lock: one store round at a time for the whole
+        # process. With the control store's voters in three regions (a round of 50 ms and more) the corpus
+        # origin's 64 checking threads stood in that line and it answered nobody (its thread stacks:
+        # an unpublished measurement, 50 threads at the lock, the
+        # holder in this read). Sealed relay_tier_policy.wide_area.anchor_reads_together: the same read, at the
+        # same revision, BEFORE the lock is taken; the decision under the lock is unchanged.
+        any_entry_read_outside: bool | None = None
+        if head_row is None and self._reads_outside_the_lock():
+            any_entry_read_outside = self._has_any_log_entry(revision=rev)
 
         with self._log_cache.lock:
             if ctrl_head_doc is not None:
@@ -2409,7 +2509,7 @@ class OpenAdmissionStoreReader:
                     ctrl_head_doc is not None
                     or self._log_cache.hwm_seq > 0
                     or self._log_cache.head_ever_seen
-                    or self._has_any_log_entry(revision=rev)
+                    or (self._has_any_log_entry(revision=rev) if any_entry_read_outside is None else any_entry_read_outside)
                 ):
                     logger.error(
                         "ALARM open-admission log head absent/deleted (hwm_seq=%d head_ever_seen=%s ctrl_anchored=%s)",

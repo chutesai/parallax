@@ -36,11 +36,14 @@ from mesh.node_supervisor.status_codes import (
     FirstContactError,
     FirstContactStatus,
 )
+from mesh.control import wide_area as _wide_area
+from mesh.participant import relay_latency as _relay_latency
 from mesh.participant import session as SS
 from mesh.participant.rpc import (
     MAX_RPC_TIMEOUT_S,
     PROTOCOL_VERSION,
     DynRpcClient,
+    client_factory,
     JoinOutcome,
     RpcReply,
     join_preimage,
@@ -580,12 +583,19 @@ class DynParticipantBoot:
         validate_launch_target(ctx, ro)
         from mesh.runtime.backbone.tls import set_sealed_transport_security
         set_sealed_transport_security(ro)
+        from mesh.participant.protect import start as _protect_start
+        protected = None      # set below for a LEARNER of a run that seals learner_protection
         timing = dict(ro["timing"])
         if int(ro["rank_count"]) != int(ctx.rank_count):
             raise ConfigError(f"rank_count {ctx.rank_count} differs from the run's {ro['rank_count']}")
         pool = SS.RelayPool(accepted.relay_set, selection=ro.get("selection") or None, clock=self.clock,
-                            rpc_factory=self.rpc_factory, seed=int.from_bytes(ids.sha256(pubkey)[:8], "big"),
-                            participant_key=pubkey, run_object=ro)
+                            # the run's sealed connection deadline (relay_tier_policy.wide_area), when the
+                            # caller did not bring a client class of its own
+                            rpc_factory=(client_factory(ro) if self.rpc_factory is DynRpcClient else self.rpc_factory),
+                            seed=int.from_bytes(ids.sha256(pubkey)[:8], "big"),
+                            participant_key=pubkey, run_object=ro,
+                            # sealed wide_area.join_fanout: the pool's first clients connected together
+                            fanout=int(_wide_area.value(ro, "join_fanout") or 0))
         poller = None
         try:
             floor_path = dyn_dir / SS.PARTICIPANT_FLOOR_FILE
@@ -615,7 +625,30 @@ class DynParticipantBoot:
                 signer = SS.make_signer(seed, binding, incarnation=incarnation, package_digest=package)
                 pool.set_signer(signer)
                 raw_peers = list(pool.peers())
+                # Sealed learner_protection only (absent: None, nothing is loaded): THE protected start of
+                # this process: the protection library from the installed bundle, init with the sealed
+                # release pins, startup verification against the signed manifest, the session commitment.
+                # The same function on every platform. For LEARNERS only: an expert owner host is the
+                # operator's own machine and joins the other way. Refuses BY NAME; a learner that is refused
+                # does not train.
+                try:
+                    protected = _protect_start.begin(ro)
+                except _protect_start.ProtectionRefused as exc:
+                    raise DynError(DynStatus.REFUSED_AUTH, str(exc)) from None
+                # Sealed wide_area.relay_band_ms: the session opens on the nearest relay by this learner's own
+                # measurement and fails over nearest first; a full relay refuses and the next is taken.
+                _latency = _relay_latency.for_run(ro, key=bytes(pubkey))
+                if _latency is not None:
+                    _eps = [pool.endpoint(p) for p in raw_peers]
+                    _relay_latency.measure_endpoints(
+                        _latency, _eps, parallel=int(_wide_area.value(ro, "join_fanout") or 8))
+                    raw_peers = _relay_latency.order_peers(_latency, pool, raw_peers)
                 admit_bytes: bytes | None = None
+                # sealed validator rotation only: the validator set links kept beside the admission record
+                # (each verified from the sealed set); nothing happens in any other run
+                from mesh.control import validator_set as _VS
+                if _VS.enabled(ro) and getattr(ctx, "volume", None):
+                    _VS.feed_links_file(ro, Path(str(ctx.volume)) / _VS.LINKS_FILE)
                 if ctx.token and not _OA.is_open_admit_token(ctx.token):
                     _OA.verify_admission_record(
                         bytes(ctx.token),
@@ -626,6 +659,17 @@ class DynParticipantBoot:
                         attestation_verifier=None,
                     )
                     admit_bytes = bytes(ctx.token)
+                if protected is not None and protected.native:
+                    # Sealed learner_protection only: the record must name THIS process's library session.
+                    # The join command's record names the join process's; this process is admitted again
+                    # from inside itself (same validators, same evidence path, its own commitment), binds
+                    # the validators' launch claim, and uses the new record. Refuses by name.
+                    from mesh.participant.attest import client as _attest_client
+                    try:
+                        admit_bytes = _attest_client.admission_in_this_process(
+                            ctx.volume, run_object=ro, node_seed=seed, held_record=admit_bytes)
+                    except _protect_start.ProtectionRefused as exc:
+                        raise DynError(DynStatus.REFUSED_AUTH, str(exc)) from None
                 opened_ms = self.clock()   # before the session nonce is drawn
                 learner_client = LearnerSessionClient(
                     ro,
@@ -636,9 +680,12 @@ class DynParticipantBoot:
                     pool=pool,
                     signer=signer,
                     clock_ms=self.clock,
-                    shuffle_relays=True,
+                    shuffle_relays=_latency is None,
                     composer_count=int(ctx.rank_count),
                 )
+                # sealed attestation only: the session's heartbeats carry this learner's continuity proofs
+                from mesh.participant.attest.client import attach_continuity as _attach_continuity
+                _attach_continuity(learner_client, ctx.volume, run_object=ro, node_seed=seed)
                 # Sealed outage.start_relay_majority and no outside measurement: the session is opened by
                 # the sampling itself (each relay asked once, with a short bound) and the start is judged
                 # on the majority rule. Otherwise everything below is as it was.
@@ -686,6 +733,21 @@ class DynParticipantBoot:
                 )
                 admitted_class = str(admit_payload["capacity_class"])
                 validate_launch_target(ctx, ro, admitted_class)
+                if protected is not None and protected.native:
+                    # The record the RELAY holds for this session must name this process's library session
+                    # wherever the record's class presents one (a class that is never handed the release
+                    # secret presents no commitment and its record names none): checked again here, on the
+                    # record the relay returned, so a learner that could never prove is refused by name
+                    # now and not later as an overdue session.
+                    import hashlib as _hashlib
+                    from mesh.control import attestation as _attestation
+                    from mesh.control import learner_protection as _learner_protection
+                    _ref = _attestation.decode_ref(admit_payload.get("attestation_ref"))
+                    if _learner_protection.secret_may_be_released(ro, str(_ref["class"])) and \
+                            bytes(_ref["runtime"]) != _hashlib.sha256(protected.commitment or b"").digest():
+                        raise DynError(DynStatus.REFUSED_AUTH,
+                                       "learner protection refused: guard_admission_other_process (the admission "
+                                       "record was not obtained by the process that holds the protection library's session)")
                 SS.write_participant_floor(floor_path, binding["run_genesis_id"], incarnation)
                 composer_base = int(learner_client.composer_base)
                 if composer_base < _LT.TIER_COMPOSER_BASE_START:

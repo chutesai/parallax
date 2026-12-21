@@ -1,4 +1,4 @@
-"""A record row cannot carry a guard pin outside the range the guards can produce (label lane-det2, finding C1,
+"""A record row cannot carry a guard pin outside the range the guards can produce (label an internal lane, finding C1,
 third part of the review's smallest fix). A defence that does not depend on signatures: whatever the origin
 of a record, a replay refuses a clip scale outside (0, 1], a negative or non-finite class weight and a
 router mean weight outside [0, 1] when it parses the row, before any arithmetic."""

@@ -131,6 +131,26 @@ def _relay_world_size(run_object: Any, world_size: int) -> int:
     return int(pol.owner_host_slots) if pol is not None else int(world_size)
 
 
+def _bind_expert_census(binding, mesh=None) -> None:
+    """Under a sealed learner census (mesh/runtime/expert_census.py): one verified view of the
+    census for the life of this binding (a new connection to another relay keeps what the last
+    one showed), filled by the client from what its relays show, read by the controller's cohort
+    rule.  Nothing happens unless the sealed expert profile selects the census."""
+    from mesh.runtime import expert_census as _EC
+
+    ro = getattr(binding, "_run_object", None)
+    if not isinstance(ro, dict) or _EC.census_policy(ro) is None:
+        return
+    view = getattr(binding, "_expert_census_view", None)
+    if view is None:
+        view = binding._expert_census_view = _EC.CensusView(None, ro)
+    if mesh is not None:
+        mesh._expert_census_view_obj = view
+    controller = getattr(binding, "controller", None)
+    if controller is not None:
+        controller.expert_census_provider = view.current
+
+
 def _session_provider_of(run_object, learner_proof_provider):
     """The learner's session-proof callable, or None where the run seals no learner tier.
 
@@ -181,6 +201,13 @@ def _sign_register_statement(request, *, proof_provider, learner_seed, learner_p
     if isinstance(node_seed, (bytes, bytearray)) and len(node_seed) == 32:
         return _MA.sign_register_auth(**common, seed=bytes(node_seed))
     return b""
+
+
+def _note_attested_composer(verifier: Any, participant_id: Any, composer_id: int) -> None:
+    """Sealed attestation only: tell the expert lane's class ceilings which admitted participant a composer
+    id is (mesh.control.attestation_guard). A no-op for a run that does not seal attestation."""
+    from mesh.control.attestation_guard import note_expert_composer
+    note_expert_composer(verifier, participant_id, composer_id)
 
 
 class LearnerEvidenceGuard:
@@ -251,6 +278,7 @@ class LearnerEvidenceGuard:
         pid = verified.get("participant_id") if isinstance(verified, dict) else getattr(verified, "participant_id", None)
         if isinstance(pub, (bytes, bytearray)) and len(pub) == 32:
             if cid == int(node_id_for_pubkey(bytes(pub))):
+                _note_attested_composer(self._verifier, pid, cid)
                 return True
         self.last_naming_detail = f"cid={cid} no participant"
         if not pid:
@@ -288,7 +316,10 @@ class LearnerEvidenceGuard:
                 f"cid={cid} participant={str(pid)[:12]} lease={base}+{count} "
                 f"session_epoch={ptr.get('session_epoch')} from={source}"
             )
-            return base > 0 and base <= cid < base + count
+            if base > 0 and base <= cid < base + count:
+                _note_attested_composer(self._verifier, pid, cid)
+                return True
+            return False
         self.last_naming_detail = f"cid={cid} participant={str(pid)[:12]} no session pointer from={source}"
         return False
 
@@ -530,6 +561,7 @@ class SparkLegacyExpertAdapter(LegacyExpertAdapter):
             send_state=self._send_state_with_failover,
             expert_lane_policy=self.expert_lane_policy,
         )
+        _bind_expert_census(self)
         from mesh.guards.engine import ExpertUpdateGuard
         _exp_ug = ExpertUpdateGuard.from_run_object(self._run_object)
         if _exp_ug is not None:
@@ -738,6 +770,7 @@ class SparkLegacyExpertAdapter(LegacyExpertAdapter):
         # Every client holds the sealed run object for the checks of who wrote what it is served
         # (expert state, fold policy responses): they must not depend on the learner tier.
         mesh.sealed_run_object = self._run_object
+        _bind_expert_census(self, mesh)
         _floor_dir = getattr(self, "_author_floor_dir", None)
         if _floor_dir is not None:
             # the floors of who may write an owner slot survive a restart of this learner (its volume)
@@ -1464,6 +1497,11 @@ class SparkLegacyExpertAdapter(LegacyExpertAdapter):
                 "client": {k: float(v) for k, v in sorted(conn.items()) if k.startswith("evidence_") and float(v)},
                 "degraded": bool(self.degraded),
             }
+            _census = getattr(ctl, "expert_census_provider", None)
+            if callable(_census):
+                # a sealed learner census: the record this learner holds (epoch 0: none was shown yet)
+                _cur = _census()
+                summary["census"] = {"epoch": int(_cur.epoch), "learners": int(_cur.learners)}
             print(f"LEGACY_EXPERT_CAPTURE_SUMMARY {json.dumps(summary, sort_keys=True)}", flush=True)
         except Exception as exc:  # noqa: BLE001 - a line of the log, never a failed step
             logger.warning("capture summary failed at step %d (ignored): %s", int(step), exc)
@@ -1700,39 +1738,42 @@ class MLXLegacyExpertAdapter(LegacyExpertAdapter):
             reanchor_tokens=0,
         )
 
+        # The exact codes stay where they already are: packed, two bits per code, in the layer's
+        # device bank.  The state reads an expert's int8 rows from it when a reader asks and keeps
+        # no host copy (mesh/runtime/mlx_expert_bank_state.py).
+        from mesh.runtime import mlx_expert_bank_state as _bank
+        # Host copies of the adapter factors exist while the coordinator may write them (inside an
+        # optimizer boundary); between boundaries an unwritten one is a view of the device array.
+        self.factor_zero_copy = True
+        self._factor_view_versions: dict[int, int] = {}
+        self._factor_sync_versions: dict[int, int] = {}
         runtimes: list[FederatedReLoRALayerRuntime] = []
         for r_idx, layer_idx in enumerate(self._moe_layer_indices):
             exp_layer = session.model.experts[layer_idx]
-            up_rows = []
-            dn_rows = []
-            a_up_vals = []
-            a_dn_vals = []
-            for eid in range(n_experts):
-                u_i8, d_i8, au, ad = _nax.extract_nax_expert_codes(exp_layer, eid)
-                up_rows.append(u_i8)
-                dn_rows.append(d_i8)
-                a_up_vals.append(au)
-                a_dn_vals.append(ad)
-            t_up = torch.from_numpy(np.stack(up_rows, axis=0).copy())
-            t_dn = torch.from_numpy(np.stack(dn_rows, axis=0).copy())
-            a_up = torch.tensor(a_up_vals, dtype=torch.float32)
-            a_dn = torch.tensor(a_dn_vals, dtype=torch.float32)
+            _bank_experts, bank_inter, bank_d_in = _bank.device_bank_geometry(exp_layer)
+            if _bank_experts != n_experts:
+                raise ValueError(f"MLX expert bank of layer {layer_idx} holds {_bank_experts} experts, expected {n_experts}")
+            a_up_np, a_dn_np = _bank.read_device_bank_scales(exp_layer, n_experts)
+            a_up = torch.from_numpy(a_up_np.astype(np.float32, copy=True))
+            a_dn = torch.from_numpy(a_dn_np.astype(np.float32, copy=True))
             owned_e = sorted(eid for (lo, eid) in owned_slots if lo == r_idx)
-            masters_up = {e: (t_up[e].to(torch.float32) * a_up[e]).clone() for e in owned_e}
-            masters_dn = {e: (t_dn[e].to(torch.float32) * a_dn[e]).clone() for e in owned_e}
-            state = OffloadedExpertState(
+            masters_up: dict[int, Any] = {}
+            masters_dn: dict[int, Any] = {}
+            for e in owned_e:
+                up_i8, dn_i8 = _bank.read_device_bank_row(exp_layer, e)
+                masters_up[e] = (torch.from_numpy(up_i8).to(torch.float32) * a_up[e]).clone()
+                masters_dn[e] = (torch.from_numpy(dn_i8).to(torch.float32) * a_dn[e]).clone()
+            state = _bank.MLXBankExpertState(
                 layer_key=f"moe{r_idx}",
-                expert_ids=list(range(n_experts)),
-                n_routed_experts=n_experts,
-                t_up=t_up,
-                t_dn=t_dn,
+                expert_layer=exp_layer,
+                n_experts=n_experts,
+                inter=bank_inter,
+                d_in=bank_d_in,
                 a_up=a_up,
                 a_dn=a_dn,
                 masters_up=masters_up,
                 masters_dn=masters_dn,
-                train_wgrads=False,
                 owned_lids=set(owned_e),
-                need_step_buffers=False,
             )
             rt = FederatedReLoRALayerRuntime(
                 state=state,
@@ -1741,6 +1782,12 @@ class MLXLegacyExpertAdapter(LegacyExpertAdapter):
                 world_size=int(world_size),
                 config=relora_cfg,
             )
+            # The factors' first memory comes from the general allocator, which keeps freed large
+            # blocks; move them to memory that is returned when dropped, layer by layer, so the
+            # block one layer frees is the block the next layer's construction takes.
+            with torch.no_grad():
+                for _factor in (rt.a_up, rt.b_up, rt.a_dn, rt.b_dn):
+                    _factor.data = self._factor_private_copy(_factor.data)
             # Populate initial versions and adapters from live MLX session state.
             for eid in range(n_experts):
                 meta = session.expert_metadata.get((layer_idx, eid))
@@ -1752,7 +1799,9 @@ class MLXLegacyExpertAdapter(LegacyExpertAdapter):
             runtimes.append(rt)
 
         self._sync_adapters_mlx_to_runtimes(runtimes)
-        adapter_opt = FederatedReLoRAAdamW(runtimes, relora_cfg)
+        # This optimizer never steps here (the adapters are stepped on the device): its zero
+        # moments, twice the size of the factors, take memory only where a row reset writes them.
+        adapter_opt = FederatedReLoRAAdamW(runtimes, relora_cfg, zeros_like=_bank.lazy_zeros_like)
         self._coordinator = FederatedReLoRACoordinator(
             runtimes, adapter_opt, composer_id=int(composer_id), world_size=int(world_size)
         )
@@ -1823,6 +1872,7 @@ class MLXLegacyExpertAdapter(LegacyExpertAdapter):
         # Every client holds the sealed run object for the checks of who wrote what it is served
         # (expert state, fold policy responses): they must not depend on the learner tier.
         self.mesh.sealed_run_object = self._run_object
+        _bind_expert_census(self, self.mesh)
         _floor_dir = getattr(self, "_author_floor_dir", None)
         if _floor_dir is not None:
             from pathlib import Path as _FloorPath
@@ -1863,6 +1913,7 @@ class MLXLegacyExpertAdapter(LegacyExpertAdapter):
             send_state=self.mesh.send_state,
             expert_lane_policy=self.expert_lane_policy,
         )
+        _bind_expert_census(self, self.mesh)
         from mesh.guards.engine import ExpertUpdateGuard
         _exp_ug_mlx = ExpertUpdateGuard.from_run_object(self._run_object)
         if _exp_ug_mlx is not None:
@@ -1992,6 +2043,7 @@ class MLXLegacyExpertAdapter(LegacyExpertAdapter):
         self.peer_expert_installs = 0
         self.owned_expert_folds = 0
         self.steps_notified = 0
+        self.unversioned_bank_flushes = 0
         self.sync_events: list[dict[str, Any]] = []
 
     def _snapshot_versions(self) -> dict[tuple[int, int], tuple[int, int]]:
@@ -2022,7 +2074,91 @@ class MLXLegacyExpertAdapter(LegacyExpertAdapter):
                     arr = params[prefix + suffix]
                     mx.eval(arr)
                     src_np = np.asarray(arr, dtype=np.float32)
-                    dst.copy_(torch.from_numpy(src_np).to(dtype=dst.dtype, device=dst.device))
+                    src = torch.from_numpy(src_np).to(dtype=dst.dtype, device=dst.device)
+                    viewed_at = self._factor_view_versions.get(id(dst))
+                    if viewed_at is not None:
+                        # Between two boundaries this tensor was a view of the device array (see
+                        # release_boundary_copies): nothing may have written it.
+                        if dst._version != viewed_at:
+                            self._factor_view_was_written(rts, f"layer {layer_idx} {suffix}")
+                        dst.data = self._factor_private_copy(src)
+                        del self._factor_view_versions[id(dst)]
+                    else:
+                        dst.copy_(src)
+                    self._factor_sync_versions[id(dst)] = dst._version
+
+    def _factor_view_was_written(self, runtimes, where: str) -> None:
+        """A factor tensor was written while it was a view: the write went into the device array.
+
+        Nothing in the product writes these tensors between boundaries (such a write was lost at
+        the next sync when they were copies).  If it happens the session's parameters were
+        changed behind the optimizer: the learner must not train on, checkpoint or report that
+        state.  The participant's fault latch refuses its next step and every capture; the
+        supervisor then ends the process and the learner rejoins from verified state."""
+        import torch
+
+        self.factor_zero_copy = False
+        with torch.no_grad():
+            for rt in runtimes:
+                for tensor in (rt.a_up, rt.b_up, rt.a_dn, rt.b_dn):
+                    if self._factor_view_versions.pop(id(tensor), None) is not None:
+                        tensor.data = self._factor_private_copy(tensor.data)
+        if self._participant is not None and getattr(self._participant, "_fault", None) is None:
+            try:
+                self._participant._fault = "expert-factor-view-written"
+            except Exception:  # noqa: BLE001
+                pass
+        message = (f"expert factor rows ({where}) were written outside the optimizer boundary "
+                   "while they were a view of the device array; the learner is stopped")
+        print(f"LEGACY_EXPERT_FACTOR_VIEW_WRITTEN {json.dumps({'where': where}, sort_keys=True)}", flush=True)
+        raise RuntimeError(message)
+
+    def _factor_private_copy(self, src):
+        """``src`` copied into memory of its own that goes back to the system the moment it is dropped."""
+        from mesh.runtime.mlx_expert_bank_state import lazy_zeros
+        out = lazy_zeros(src.shape, src.dtype)
+        out.copy_(src)
+        return out
+
+    def release_boundary_copies(self) -> int:
+        """End of an optimizer boundary: a factor tensor nothing wrote since the sync becomes a view.
+
+        Inside a boundary the coordinator works on host copies of the adapter factors, exactly
+        as before: it may write rows there, and a row it wrote is pushed to the device.  Between
+        boundaries the copies are only read.  A copy that was not written at this boundary holds
+        the device array's bytes, so it is replaced by a view of that array (4.2 GiB of copies at
+        the launch shape, during the step, when memory is shortest); a tensor that WAS written
+        keeps its copy until the next sync, which is what readers saw before.  Returns the number
+        of tensors now views."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        if not self.factor_zero_copy:
+            return 0
+        params = self._session.model.params
+        count = 0
+        for r_idx, layer_idx in enumerate(self._moe_layer_indices):
+            rt = self._coordinator.runtimes[r_idx]
+            prefix = f"layers.{layer_idx}.experts."
+            for suffix, dst in (("up_A", rt.a_up), ("up_B", rt.b_up), ("dn_A", rt.a_dn), ("dn_B", rt.b_dn)):
+                if id(dst) in self._factor_view_versions:
+                    count += 1
+                    continue
+                if dst._version != self._factor_sync_versions.get(id(dst)):
+                    continue
+                arr = params[prefix + suffix]
+                if not isinstance(arr, mx.array) or arr.dtype != mx.float32 or dst.dtype != torch.float32 \
+                        or tuple(int(n) for n in arr.shape) != tuple(dst.shape):
+                    continue
+                mx.eval(arr)
+                host = np.asarray(arr)
+                if host.dtype != np.float32 or host.flags.owndata:
+                    continue
+                dst.data = torch.from_numpy(host)
+                self._factor_view_versions[id(dst)] = dst._version
+                count += 1
+        return count
 
     def _sync_counts_mlx_to_runtimes(self) -> None:
         import mlx.core as mx
@@ -2050,11 +2186,10 @@ class MLXLegacyExpertAdapter(LegacyExpertAdapter):
         layer_idx = self._moe_layer_indices[r_idx]
         rt = self._coordinator.runtimes[r_idx]
         state = rt.state
-        up_i8 = state.t_up[eid].detach().cpu().to(dtype=__import__("torch").int8).numpy()
-        dn_i8 = state.t_dn[eid].detach().cpu().to(dtype=__import__("torch").int8).numpy()
         a_up = float(state.a_up[eid].item())
         a_dn = float(state.a_dn[eid].item())
-        _nax.update_nax_expert_row(self._session.model.experts[layer_idx], eid, up_i8, dn_i8, a_up, a_dn)
+        # Scales always; the codes when an install of this expert is waiting for the device.
+        state.flush_row(state.lid_of[int(eid)], alpha_up=a_up, alpha_dn=a_dn)
 
         # Copy reset/reanchored LoRA adapter rows from runtime back to MLX params and reset adapter AdamW moments.
         prefix = f"layers.{layer_idx}.experts."
@@ -2137,6 +2272,8 @@ class MLXLegacyExpertAdapter(LegacyExpertAdapter):
             self._poll_ownership_epoch(0)
         except Exception as exc:  # noqa: BLE001
             logger.warning("MLX initial ownership epoch poll on start() failed: %s", exc)
+        with self._safe_lock_ctx():
+            self.release_boundary_copies()
 
     def stop(self) -> None:
         with self._lock:
@@ -2201,8 +2338,17 @@ class MLXLegacyExpertAdapter(LegacyExpertAdapter):
                     self.sync_events.append(event)
                     logger.info("LEGACY_EXPERT_SYNC_EVENT %s", json.dumps(event, sort_keys=True))
                     print(f"LEGACY_EXPERT_SYNC_EVENT {json.dumps(event, sort_keys=True)}", flush=True)
+            # An install that changed codes without moving the row's versions has no event above;
+            # the device bank still follows the state, at this boundary.
+            for r_idx, rt in enumerate(self._coordinator.runtimes):
+                for lid in rt.state.pending_local_ids():
+                    eid = int(rt.state.expert_ids[lid])
+                    rt.state.flush_row(lid, alpha_up=float(rt.state.a_up[eid].item()),
+                                       alpha_dn=float(rt.state.a_dn[eid].item()))
+                    self.unversioned_bank_flushes += 1
             self._last_versions = current
             self.steps_notified += 1
+            self.release_boundary_copies()
         return {
             "step": int(step),
             "poll": poll_stats,
@@ -2356,6 +2502,7 @@ def attach_legacy_expert_adapter(
         learner_evidence_guard=learner_evidence_guard,
     )
     adapter._author_floor_dir = expert_state_dir
+    from mesh.guards.spot_experts import on_expert_adapter as _spot_experts; _spot_experts(adapter, run_object)  # update_guards hook: sealed spot_continuation (absent: nothing)
     if start:
         adapter.start()
     return adapter

@@ -117,6 +117,10 @@ class LearnerSessionClient:
         self.last_attempt_sent_ms: int | None = None
         self.last_attempt_peer: bytes | None = None
         self.last_attempt_opened_session: bool = False
+        # Sealed attestation only: the learner's continuity chain (mesh.participant.attest.client.Continuity),
+        # set by the boot. None: this client sends and expects nothing about attestation.
+        self.attestation: Any = None
+        self.attestation_holds: int = 0
         # Set only inside ``open_on``: one request to the named relay with this many seconds at most,
         # and no failover inside the call. None everywhere else (every request as before).
         self._one_attempt_timeout_s: float | None = None
@@ -326,7 +330,8 @@ class LearnerSessionClient:
             # Sealed validator rotation only (a relay of another run sends no such field): take the signed
             # validator set links. Each is verified from the sealed set; a bad or forked one is ignored.
             from mesh.control import validator_set as _vs
-            _vs.feed_links(self.ro, links)
+            if _vs.feed_links(self.ro, links) > 0:
+                _vs.keep_links(self.ro)          # beside the admission record, for the rank process and later starts
         return doc
 
     def _rotate_session(self) -> None:
@@ -353,6 +358,19 @@ class LearnerSessionClient:
             if len(self._relays) < 2:
                 raise DynError(D.RETRY_UNAVAILABLE, "no other relay to open the session on")
             self._relay_idx = (self._relay_idx + 1) % len(self._relays)
+            self._rotate_session()
+            return self.heartbeat()
+
+    def reopen_on(self, relay: bytes) -> bytes:
+        """Move this session to ``relay`` (one of the list), as a failover does: a fresh session nonce on
+        that relay. Used by a learner whose own measurement says a nearer relay answers again."""
+        with self._lock:
+            relay = bytes(relay)
+            if relay not in self._relays:
+                raise DynError(D.RETRY_UNAVAILABLE, "relay is not in the session's relay list")
+            if relay == self._relays[self._relay_idx] and self._current_proof is not None:
+                return self._current_proof
+            self._relay_idx = self._relays.index(relay)
             self._rotate_session()
             return self.heartbeat()
 
@@ -390,6 +408,7 @@ class LearnerSessionClient:
             n = len(self._relays)
             attempts = n if self._one_attempt_timeout_s is None else 1   # ``open_on``: no failover
             nonce_rotated_same_relay = False
+            attest_overdue = False
             attempt = 0
             while attempt < attempts:
                 target_peer = self._relays[self._relay_idx]
@@ -414,7 +433,12 @@ class LearnerSessionClient:
                     payload["admission_record"] = self._admission_record
                 try:
                     sender = self._send_fn or self._default_send_via_pool
+                    if self.attestation is not None:   # sealed attestation only: a renewal travels with the heartbeat
+                        payload.update(self.attestation.heartbeat_extra(
+                            lambda p, _t=target_peer: sender(_t, p), force=attest_overdue))
                     resp = sender(target_peer, payload)
+                    if self.attestation is not None:
+                        self.attestation.note_reply(resp.get("attest") if isinstance(resp, dict) else None)
                     proof = resp.get("proof") if isinstance(resp, dict) else None
                     if not isinstance(proof, bytes) or not proof:
                         raise DynError(D.RETRY_UNAVAILABLE, "relay reply missing learner session proof")
@@ -439,6 +463,13 @@ class LearnerSessionClient:
                             pass
                     return proof
                 except DynError as exc:
+                    if exc.status == D.REFUSED_DEADLINE and self.attestation is not None and not attest_overdue:
+                        # The relay refused the session because this learner's attestation is overdue. Hold:
+                        # same relay, same session, and present a fresh proof with the next heartbeat.
+                        attest_overdue = True
+                        self.attestation_holds += 1
+                        last_exc = exc
+                        continue
                     if exc.status in (D.REFUSED_REPLAY, D.REFUSED_TERM) and not nonce_rotated_same_relay:
                         # Relay evicted our prior session (e.g. clock skew) and refused nonce reuse loudly:
                         # rotate to a fresh session_nonce and reopen cleanly on this relay.

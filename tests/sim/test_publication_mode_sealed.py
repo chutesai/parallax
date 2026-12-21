@@ -34,7 +34,7 @@ SEALED = {"v": 1, "per_block": 205, "value_bits": 1}
 def _run(tmp_path, *, sealed, home_mode: str, rounds: int = 3):
     """`sealed`: the run's sealed `publication_additive` (None: not sealed). `home_mode`: what the home's
     engine publishes with ("" = the standard blob)."""
-    sc = SC.Scene(tmp_path, NODES, owner=1001, run_id="fx-sec5-pub-mode")
+    sc = SC.Scene(tmp_path, NODES, owner=1001, run_id="sec5-pub-mode")
     if sealed is not None:
         sc.lth["publication_additive"] = dict(sealed)
     sc.home.engine.exact_publication = home_mode

@@ -140,7 +140,7 @@ def gen(case: str, offers_path: str, variant: str = "A") -> None:
     clk, hub = DV.Clock(), DV.Hub()
     st = FragmentSyncState.genesis(0, pub0.clone(), classes=(CLS_RDA, CLS_AVG), digest=d0, views=views)
     home = TrunkSyncer(transport=hub, states={0: st}, roster=dict(roster), throughput=dict(tp), bounds=DV.BOUNDS, run_epoch=0,
-                       loop_cfg=loop, cfg=cfg, views={0: views}, clock=clk, code_version="fx-det",
+                       loop_cfg=loop, cfg=cfg, views={0: views}, clock=clk, code_version="det",
                        **({"update_guards": make_guard()} if use_guards else {}))
     home.start(clk())
     offers = {"genesis_digest": d0, "case": case, "made_with_variant": variant, "rounds": []}
@@ -205,7 +205,7 @@ def home_run(offers, *, arithmetic, shape, loop_extra, zlib=""):
     clk, hub = DV.Clock(), DV.Hub()
     st = FragmentSyncState.genesis(0, pub0.clone(), classes=(CLS_RDA, CLS_AVG), digest=d0, views=views)
     home = TrunkSyncer(transport=hub, states={0: st}, roster=dict(roster), throughput=dict(tp), bounds=DV.BOUNDS, run_epoch=0,
-                       loop_cfg=loop, cfg=cfg, views={0: views}, clock=clk, code_version="fx-det",
+                       loop_cfg=loop, cfg=cfg, views={0: views}, clock=clk, code_version="det",
                        **({"update_guards": make_guard()} if use_guards else {}))
     if zlib:
         home.engine.publication_zstd_library = zlib

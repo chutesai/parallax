@@ -36,7 +36,7 @@ SPARK_ACCUMULATION = 16
 SPARK_MICROBATCH_TOKENS = 4096
 HWFIRST_FAILURE_DOMAIN = "ds"
 HWFIRST_OPERATOR_ID = "parallax"
-HWFIRST_TEMPLATE = "ops/qual/dyn_hardware/hwfirst-spec.json"
+HWFIRST_TEMPLATE = "ops/fleet/artifacts/hwfirst-spec.json"
 # Exact cpu/sim placeholder tuple. Production hwfirst refuses it.
 INVENTED_CLASS_QUALIFIER = (16, 128, 16, 1)
 PEER_LIFETIME_MS = 600_000
@@ -404,6 +404,14 @@ def check_shape(profile: str, spec: dict) -> None:
         raise ArtifactError("production spec.ordered_reductions must be boolean")
     if ord_flag and not opt_flag:
         raise ArtifactError("production spec.ordered_reductions requires optimized_recipe=True")
+    if spec.get("join_transport") is not None:
+        from mesh.control import schema as _schema
+        try:
+            listed = _schema.join_transport_features(spec["join_transport"])
+        except Exception as exc:
+            raise ArtifactError(f"production spec.join_transport: {exc}") from None
+        if not listed:
+            raise ArtifactError("production spec.join_transport must be absent or name a feature")
     shape = spec.get("shape")
     geo = spec.get("geometry") or {}
     if opt_flag:

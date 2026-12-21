@@ -337,7 +337,7 @@ def load_spec(path: Path) -> dict:
 
 
 def hwfirst_template_path() -> Path:
-    return Path(__file__).resolve().parents[2] / "qual" / "dyn_hardware" / "hwfirst-spec.json"
+    return Path(__file__).resolve().with_name("hwfirst-spec.json")
 
 
 def load_hwfirst_template(path: Path | None = None) -> dict:
@@ -771,12 +771,12 @@ def _spec_for_cbor(spec: dict) -> dict:
     for optional in ("m_min", "reserve", "residency_caps", "lead_fleet_tokens",
                      "lead_young_tokens", "lead_young_inc_tokens", "admission_source", "cpu_qualification_hidden",
                      "state_paging", "cpu_execution", "cpu_ownership", "cpu_lifecycle", "bootstrap_contributors",
-                     "optimized_recipe", "ordered_reductions", "native_owner_layout", "max_nodes",
+                     "optimized_recipe", "ordered_reductions", "join_transport", "native_owner_layout", "max_nodes",
                      "native_exports_cid", "native_export_inventory_path", "native_export_objects_dir", "native_capability_v4", "native_training_recipe_raw",
                      "native_initialization", "native_input_completion", "native_faa_paging", "native_faa_seed", "native_departure",
                      "canon_corpus", "data_source", "trunk_authority", "legacy_trunk_home", "native_lr_schedule",
                      "credential_validity", "validator_quorum", "open_admission",
-                     "learner_tier", "ownership_epochs", "relay_tier_policy",
+                     "learner_tier", "ownership_epochs", "relay_tier_policy", "attestation", "release_pins", "learner_protection",
                      "transport_security", "update_guards", "scale_profile", "native_kernels", "production_launch", "proof_run", "join_cert_max_lifetime_ms", "genesis_nonce", "run_mode"):
         if optional in spec:
             out[optional] = spec[optional]

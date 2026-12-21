@@ -26,6 +26,7 @@ from typing import Any, Mapping, Sequence
 
 from nacl.signing import SigningKey
 
+from mesh.node_supervisor import volunteer_says as _volunteer_says
 from mesh.identity.keys import _atomic_write, _encode_node_key, _prepare_volume
 from mesh.wire import cbor, ids
 from ops.launch.fine3.public_params import fetch_and_verify_public_params
@@ -117,6 +118,20 @@ def ensure_local_identity(volume_dir: Path | str) -> dict[str, Any]:
     }
 
 
+def admitted_attestation_class(run_object, volume_dir, attested_digest) -> str:
+    """The attestation class of the admission this join was just given, for the join's own report (the
+    packaged start's ``MESH_LEARNER_JOINED`` line printed an empty class for a learner the control store held
+    as ``software``). The validators admitted the request that named this envelope, so the class is the one
+    the volume's attestation config asked with; a join that attested nothing was admitted as ``none``; a run
+    that does not seal attestation has no classes ("")."""
+    from mesh.control import attestation as _A
+    from mesh.participant.attest.client import volume_config as _volume_config
+    if _A.optional(run_object) is None:
+        return ""
+    cfg = _volume_config(volume_dir, run_object) if attested_digest else None
+    return str((cfg or {}).get("kind") or _A.CLASS_NONE)
+
+
 def _find_join_fleet_callable():
     """Import ``prepare_join_fleet`` / ``join_fleet`` from the admission lane if merged on this branch."""
     for mod_name, attr in (
@@ -135,24 +150,42 @@ def _find_join_fleet_callable():
     return None, None
 
 
-def _post_admit(req, ssl_ctx, *, timeout_s: float = 15.0, budget_s: float | None = None) -> dict:
+def _post_admit(req, ssl_ctx, *, timeout_s: float = 15.0, budget_s: float | None = None, pinned: bool = False,
+                fresh_request=None) -> dict:
     """The ``/admit`` request of the join.  The admission coordinator answers 429 (or 503) to a request
     it has NOT processed when the caller's address is over its admission rate or its workers are busy:
     that answer is waited out and the request made again (the rule and the budget of the join command,
     ``mesh.control.open_admission_cli.call_with_admission_retry``: a wait that doubles, with jitter, a
     wait the service names honoured, 300 s in total).  Any other HTTP error raises as before; a 429 or
-    503 that outlasts the budget raises ``RuntimeError("REFUSED_ADMISSION: ...")``."""
+    503 that outlasts the budget raises ``RuntimeError("REFUSED_ADMISSION: ...")``.
+
+    ``fresh_request()`` (the join gives it) signs the request again with a new nonce. It is used after a
+    503 whose status is RETRY_UNAVAILABLE: that request DID reach the coordinator and some validators
+    (they keep its nonce and refuse the same bytes as a replay); it was not judged because others could
+    not be reached. What is asked again is a new signed request of the same learner."""
     import urllib.error
     import urllib.request
 
     from mesh.control import open_admission_cli as _oac
 
+    held = {"req": req, "renew": False}
+
     def _once():
+        if held["renew"] and fresh_request is not None:
+            held["req"] = fresh_request()
+        held["renew"] = False
+        req = held["req"]
         try:
             with urllib.request.urlopen(req, timeout=float(timeout_s), context=ssl_ctx) as resp:
                 return int(resp.status), json.loads(resp.read().decode("utf-8")), None
         except urllib.error.HTTPError as err:
             if int(err.code) not in _oac.ADMIT_RETRY_STATUSES:
+                # a refusal is an answer: it is not asked again, and what the service said goes with it
+                try:
+                    said = json.loads(err.read().decode("utf-8", errors="replace"))
+                    err.msg = f"{err.msg}: {said.get('status', '')}: {str(said.get('error', ''))[:300]}"
+                except Exception:  # noqa: BLE001 - an answer that is not the service's JSON: the code alone
+                    pass
                 raise
             raw = err.read().decode("utf-8", errors="replace")
             try:
@@ -161,7 +194,12 @@ def _post_admit(req, ssl_ctx, *, timeout_s: float = 15.0, budget_s: float | None
                     body = {"error": raw[:200]}
             except ValueError:
                 body = {"error": raw[:200]}
+            held["renew"] = str(body.get("status") or "") == "RETRY_UNAVAILABLE"
             return int(err.code), body, _oac.retry_after_seconds(err.headers, body)
+        except urllib.error.URLError as err:
+            if pinned:
+                _oac.refuse_unpinned_admission_server(err, req.full_url)
+            raise
 
     def _note(code: int, calls: int, wait: float) -> None:
         print(json.dumps({"stage": "admission_retry", "http": code, "attempt": calls, "wait_s": round(wait, 2)},
@@ -170,7 +208,7 @@ def _post_admit(req, ssl_ctx, *, timeout_s: float = 15.0, budget_s: float | None
     code, body, calls = _oac.call_with_admission_retry(
         _once, on_retry=_note, **({} if budget_s is None else {"budget_s": float(budget_s)}))
     if int(code) in _oac.ADMIT_RETRY_STATUSES:
-        raise RuntimeError(f"REFUSED_ADMISSION: HTTP {code} after {calls} calls: {str(body)[:200]}")
+        raise RuntimeError(f"REFUSED_ADMISSION: HTTP {code} after {calls} calls: {str(body)[:500]}")
     return body
 
 
@@ -232,6 +270,11 @@ def request_admission(
             from mesh.wire import cbor as _cbor
             ro_doc = _cbor.decode(ro_body) if isinstance(ro_body, (bytes, bytearray)) else ro_body
             req_path = trust_dir.parent / "admission_request.cbor"
+            # sealed attestation only: attest first (challenge, envelope, evidence); the request then names
+            # the envelope the validators verified. A volume with no attestation config asks as class none.
+            from mesh.participant.attest.client import join_digest as _join_digest
+            attested = _join_digest(ro_doc, trust_dir.parent / "volume", eff_admit_url, trust_dir / "tls_ca.crt")
+            att = attested or att
             res = join_fleet_fn(
                 run_object=ro_doc,
                 volume_dir=trust_dir.parent / "volume",
@@ -239,31 +282,84 @@ def request_admission(
                 attestation_digest=att,
                 request_out=req_path,
             )
-            out: dict[str, Any] = {"mode": "join_fleet", "callable": attr_name, "result": res, "participant_id": participant_id}
+            out: dict[str, Any] = {"mode": "join_fleet", "callable": attr_name, "result": res, "participant_id": participant_id,
+                                   "attestation_class": admitted_attestation_class(ro_doc, trust_dir.parent / "volume", attested)}
             if eff_admit_url:
                 import base64
                 import ssl
                 import urllib.request
 
                 ca_file = trust_dir / "tls_ca.crt"
-                ssl_ctx = ssl.create_default_context(cafile=str(ca_file)) if ca_file.is_file() else None
-                req_raw = req_path.read_bytes()
-                payload = json.dumps({
-                    "admission_request_b64": base64.b64encode(req_raw).decode("ascii"),
-                }).encode("utf-8")
-                req = urllib.request.Request(
-                    eff_admit_url.rstrip("/") + "/admit",
-                    data=payload,
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                admit_reply = _post_admit(req, ssl_ctx, budget_s=admit_retry_budget_s)
+                # sealed tls_required: https only, and only the run CA the run object pins
+                from mesh.control import open_admission_cli as _oac_tls
+                _pinned_ctx = _oac_tls.admission_tls_context(eff_admit_url, ro_doc, ca_file=ca_file)
+                ssl_ctx = _pinned_ctx if _pinned_ctx is not None else (
+                    ssl.create_default_context(cafile=str(ca_file)) if ca_file.is_file() else None)
+                # The admission request (node key, attestation digest) goes out only on a link
+                # under the sealed transport_security.pq_kex of the run object this join holds.
+                from mesh.runtime.backbone import pq_kex as _pq_kex
+                _kex_mode = _pq_kex.mode_from_run_object(ro_doc)
+                if ssl_ctx is not None:
+                    _pq_kex.apply_to_context(ssl_ctx, mode=_kex_mode, what="admission request")
+                elif _kex_mode != "off" and eff_admit_url.lower().startswith("https://"):
+                    ssl_ctx = _pq_kex.apply_to_context(
+                        ssl.create_default_context(), mode=_kex_mode, what="admission request")
+                def _admit_http_request(again: bool = False):
+                    if again:
+                        # the same learner, the same digest, a NEW nonce and signature
+                        join_fleet_fn(run_object=ro_doc, volume_dir=trust_dir.parent / "volume",
+                                      capacity_class=capacity_class, attestation_digest=att, request_out=req_path)
+                    req_raw = req_path.read_bytes()
+                    payload = json.dumps({
+                        "admission_request_b64": base64.b64encode(req_raw).decode("ascii"),
+                    }).encode("utf-8")
+                    return urllib.request.Request(
+                        eff_admit_url.rstrip("/") + "/admit",
+                        data=payload,
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+
+                # Sealed relay_tier_policy.wide_area.admit_connect_retry_s (latency lane; 0 when not sealed: one
+                # request, as before): a request that got NO answer is followed by a freshly signed one (the
+                # service refuses a repeated request as a replay), after pauses doubling from 1 s.
+                import time as _time
+                import urllib.error as _urlerr
+                from mesh.control import wide_area as _wide_area
+                _retry_until = _time.monotonic() + float(_wide_area.value(ro_doc, "admit_connect_retry_s") or 0)
+                _pause = 1.0
+                _signed_again = False
+                while True:
+                    try:
+                        admit_reply = _post_admit(_admit_http_request(_signed_again), ssl_ctx, budget_s=admit_retry_budget_s,
+                                                  pinned=_pinned_ctx is not None,
+                                                  fresh_request=lambda: _admit_http_request(True))
+                        break
+                    except (_urlerr.URLError, OSError) as _exc:
+                        if isinstance(_exc, _urlerr.HTTPError) or _time.monotonic() + _pause > _retry_until:
+                            raise
+                        _time.sleep(_pause)
+                        _pause = min(30.0, _pause * 2.0)
+                        _signed_again = True      # the next request is signed again (a new nonce) where it is built
                 if not admit_reply.get("ok"):
                     raise RuntimeError(f"REFUSED_ADMISSION: {admit_reply}")
                 tok_b64 = admit_reply.get("join_token_b64")
                 rec_b64 = admit_reply.get("record_b64")
                 from mesh.control import open_admission as _OA
                 refuse_admit_reply_without_record(_OA.is_enabled(ro_doc), rec_b64)
+                _links_b64 = admit_reply.get("validator_set_links_b64")
+                if isinstance(_links_b64, list) and _links_b64:
+                    # A run that seals validator rotation: the record may be signed by a validator set later
+                    # than the sealed one. The coordinator hands the signed links from the sealed set on; each
+                    # is verified here from the sealed set (the coordinator is not trusted for them), and they
+                    # are kept beside the record for this learner's own starts.
+                    from mesh.control import validator_set as _VS
+                    _links = [base64.b64decode(x) for x in _links_b64[:1024] if isinstance(x, str)]
+                    _VS.feed_links(ro_doc, _links)
+                    _chain = _VS.chain_for(ro_doc)
+                    if _chain is not None and _chain.links():
+                        (trust_dir.parent / "volume").mkdir(parents=True, exist_ok=True)
+                        _VS.write_links_file(trust_dir.parent / "volume" / _VS.LINKS_FILE, _chain.links())
                 if rec_b64:
                     rec_raw = base64.b64decode(rec_b64)
                     if _OA.is_enabled(ro_doc):
@@ -378,6 +474,10 @@ def _build_supervisor_argv_and_env(
         "MESH_MULTI_BOOTSTRAP": "1",
         "PARALLAX_BOOTSTRAP_FALLBACKS": ",".join(fallbacks),
         "MESH_TRUNK_AUTH_REQUIRED": "1",
+        # Coordinator 17:59Z ruling 1: every child of node_supervisor/supervisor.py is fork+exec (never a bare
+        # fork child inheriting gRPC channels); disabling gRPC fork handlers avoids WorkStealingThreadPool
+        # PrepareFork() deadlocks on macOS (10/12 batches deadlocked before; 0/1000 on Mac and ds with 0).
+        "GRPC_ENABLE_FORK_SUPPORT": "0",
         **({"PARALLAX_TRUST_ROOT_SHA256": root_pin} if root_pin else {}),
     }
     if cpu_mode:
@@ -470,6 +570,7 @@ def learner_join_prepare(
     stage_service_dir: Path | str | None = None,
     install_service: bool = False,
     platform_override: str = "auto",
+    blob_mirror_urls: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Execute untrusted learner onboarding steps 1-5 cleanly and fail-closed."""
     wdir = Path(work_dir).resolve()
@@ -493,6 +594,11 @@ def learner_join_prepare(
         out_trust_dir=trust_dir,
     )
     cluster_public = fetched["cluster_public"]
+    # The run object is verified and the connection that carried it was judged (first-contact
+    # rule in fetch_and_verify_public_params): from here on every TLS link of this process is
+    # under the sealed transport_security.pq_kex (nothing changes without the key).
+    from mesh.runtime.backbone import tls as _btls
+    _btls.adopt_sealed_pq_kex(fetched["run_object_body"])
     from mesh.control import bootstrap_record as _boot_rec
     _boot_rec.write_onboarding_bundle(trust_dir, cluster_public)   # only when the operator published locations
 
@@ -529,6 +635,13 @@ def learner_join_prepare(
 
     image_class_file = wdir / "IMAGE_CLASS"
     image_class_file.write_text("prod\n", encoding="utf-8")
+
+    if blob_mirror_urls:
+        # A learner-local choice, not a run parameter: untrusted static servers of content-addressed blobs (the
+        # learner checks every blob against its id). Written to the learner's own options file in its volume;
+        # without the flag nothing is written.
+        from mesh.participant import local_options as _local_options
+        _local_options.write(vol_dir, {**_local_options.load(vol_dir), "blob_mirror_urls": [str(u) for u in blob_mirror_urls]})
 
     # 5. Render reboot-surviving supervisor service definition (zero inbound ports)
     eff_python = python_bin or sys.executable
@@ -603,7 +716,85 @@ def learner_join_prepare(
     return summary
 
 
-def main(argv: list[str] | None = None) -> int:
+def run_supervisor_foreground(argv: list[str], env: dict[str, str]) -> int:
+    """Run the supervisor as this process's child until it ends and return its exit code. SIGTERM and SIGINT
+    to this process are passed on to the supervisor (which stops its sidecar and its training process) and
+    this process then waits for it: a learner stopped by the pid of its join client is stopped, not orphaned."""
+    import signal
+
+    proc = subprocess.Popen(argv, env=env)
+
+    def _pass_on(signum, _frame):
+        try:
+            proc.send_signal(signum)
+        except OSError:
+            pass
+
+    old = {sig: signal.signal(sig, _pass_on) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        while True:
+            try:
+                return int(proc.wait())
+            except KeyboardInterrupt:
+                continue
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
+
+
+# Choices a learner makes for its own machine about its own local checkpoint (the same four the hardware
+# driver's `join-node` has): none is sealed, none changes what a trusted host commits. Flag -> the variable the
+# learner's checkpoint writer reads.
+LOCAL_CHECKPOINT_SWITCHES = {
+    "local_fast_restore": "MESH_CKPT_FAST_RESTORE",
+    "local_ckpt_deferred_sync": "MESH_CKPT_NONBLOCKING_WRITE",
+    "local_ckpt_hardlink": "MESH_CKPT_INCREMENTAL_HARDLINK",
+    "local_ckpt_row_checksum_cache": "MESH_CKPT_WRITE_ROW_CHECKSUM_CACHE",
+}
+
+
+def local_checkpoint_environment(args: argparse.Namespace) -> dict[str, str]:
+    """The environment additions of the learner's own checkpoint choices; empty without a flag."""
+    return {name: "1" for attr, name in LOCAL_CHECKPOINT_SWITCHES.items() if getattr(args, attr, False)}
+
+
+def local_checkpoint_options(args: argparse.Namespace) -> dict[str, Any]:
+    """The learner-local options (mesh/participant/local_options.py) of the checkpoint flags; empty without a flag."""
+    options: dict[str, Any] = {}
+    if getattr(args, "reuse_verified_expert_banks", False):
+        options["reuse_verified_expert_banks"] = True
+    if getattr(args, "local_ckpt_link_unchanged_banks", False):
+        options["ckpt_link_unchanged_banks"] = True
+    audit_every = int(getattr(args, "local_ckpt_reuse_audit_every", 0) or 0)
+    if audit_every:
+        if not options.get("ckpt_link_unchanged_banks"):
+            raise SystemExit("--local-ckpt-reuse-audit-every needs --local-ckpt-link-unchanged-banks")
+        options["ckpt_reuse_audit_every"] = audit_every
+    queue_mib = int(getattr(args, "local_ckpt_write_queue_mib", 0) or 0)
+    if queue_mib:
+        options["ckpt_write_queue_mib"] = queue_mib
+    if getattr(args, "local_ckpt_mlx_chunked", False):
+        options["ckpt_mlx_chunked"] = True
+    if getattr(args, "local_ckpt_fallback_previous", False):
+        options["ckpt_fallback_previous"] = True
+    deferred_mib = int(getattr(args, "local_ckpt_deferred_hash_mib", 0) or 0)
+    if deferred_mib:
+        options["ckpt_deferred_hash_mib"] = deferred_mib
+    # the learner's own choices for a join that has to fetch its checkpoint (the same options, written the
+    # same way, as the hardware driver's join-node flags of these names)
+    if getattr(args, "construct_from_checkpoint", False):
+        options["construct_from_checkpoint"] = True
+    if getattr(args, "join_derive_coordinator_banks", False):
+        options["join_derive_coordinator_banks"] = True
+    if getattr(args, "join_spill_dir", ""):
+        options["join_spill_dir"] = str(Path(args.join_spill_dir).resolve())
+    parallel = int(getattr(args, "source_read_parallelism", 0) or 0)
+    if parallel:
+        options["source_read_parallelism"] = parallel
+    return options
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Single-command untrusted learner onboarding")
     parser.add_argument("--name", required=True, help="Logical learner name on this host")
     parser.add_argument("--work-dir", required=True, help="Local learner state directory")
@@ -627,6 +818,55 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--install-service", action="store_true", help="Install systemd user unit or launchd plist")
     parser.add_argument("--start-service", action="store_true", help="Enable & start installed user service")
     parser.add_argument("--run-foreground", action="store_true", help="Run supervisor directly in foreground")
+    parser.add_argument("--local-fast-restore", action="store_true",
+                        help="learner's own choice: restore a local checkpoint in one verified pass and skip the genesis fetch")
+    parser.add_argument("--local-ckpt-deferred-sync", action="store_true",
+                        help="learner's own choice: batch the disk syncs of local checkpoint chunks")
+    parser.add_argument("--local-ckpt-hardlink", action="store_true",
+                        help="learner's own choice: hard-link local checkpoint chunks that did not change since the last one")
+    parser.add_argument("--local-ckpt-row-checksum-cache", action="store_true", help="learner's own choice")
+    parser.add_argument("--blob-mirror-url", action="append", default=[],
+                        help="Untrusted HTTP mirror of content-addressed blobs (repeatable); every blob is checked against its id")
+    # Learner-local options: written to learner_local_options.json in the learner's volume when a flag is
+    # given (the file then holds exactly the flags of this command); without a flag the file is not touched.
+    parser.add_argument("--reuse-verified-expert-banks", action="store_true",
+                        help="learner's own choice: an expert bank the last checkpoint already proved is not derived again "
+                             "(restore read-back and capture)")
+    parser.add_argument("--local-ckpt-link-unchanged-banks", action="store_true",
+                        help="learner's own choice: a capture places the chunk files of an unchanged expert bank from the "
+                             "previous local checkpoint instead of deriving, reading or hashing them again")
+    parser.add_argument("--local-ckpt-reuse-audit-every", type=int, default=0,
+                        help="with --local-ckpt-link-unchanged-banks: every N-th capture derives every bank and compares "
+                             "(default: every 8th)")
+    parser.add_argument("--local-ckpt-write-queue-mib", type=int, default=0,
+                        help="learner's own choice: MiB of packed checkpoint chunks that may wait in memory for the disk "
+                             "before training is held (default: 256)")
+    parser.add_argument("--local-ckpt-deferred-hash-mib", type=int, default=0,
+                        help="learner's own choice: MiB of copied state that may wait in memory to be hashed after "
+                             "training has gone on (default: the training thread is held for the hashing)")
+    parser.add_argument("--local-ckpt-fallback-previous", action="store_true",
+                        help="learner's own choice: a newest local checkpoint this learner cannot load is set aside "
+                             "and the start goes on from the one before it (default: such a start ends)")
+    parser.add_argument("--local-ckpt-mlx-chunked", action="store_true",
+                        help="learner's own choice (native Mac learner): write the local checkpoint as content-addressed chunks")
+    parser.add_argument("--construct-from-checkpoint", action="store_true",
+                        help="learner's own choice: do not fetch the genesis initializer; the verified checkpoint restore "
+                             "fills the model")
+    parser.add_argument("--join-derive-coordinator-banks", action="store_true",
+                        help="learner's own choice, a fetched restore: do not download the coordinator's copy of the expert "
+                             "banks; re-code it from the bank objects and use it only if every chunk has the digest the "
+                             "manifest lists (otherwise the chunks are fetched)")
+    parser.add_argument("--join-spill-dir", default="",
+                        help="learner's own choice, a fetched restore: keep chunks the manifest names more than once in this "
+                             "directory instead of fetching them again (emptied when the restore ends)")
+    parser.add_argument("--source-read-parallelism", type=int, default=0,
+                        help="learner's own choice: concurrent export reads between the training process and its supervisor")
+    return parser
+
+
+@_volunteer_says.join_failures_said   # operations lane: the plain line beside an error; the error is unchanged
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
     args = parser.parse_args(argv)
 
     res = learner_join_prepare(
@@ -650,6 +890,7 @@ def main(argv: list[str] | None = None) -> int:
         stage_service_dir=args.stage_service_dir,
         install_service=args.install_service,
         platform_override=args.platform,
+        blob_mirror_urls=args.blob_mirror_url,
     )
     print(
         f"[learner-join] READY name={args.name} pid={res['identity']['participant_id'][:16]}... "
@@ -664,11 +905,25 @@ def main(argv: list[str] | None = None) -> int:
         elif "launchd_installed" in res["service_files"]:
             plist = res["service_files"]["launchd_installed"]
             subprocess.run(["launchctl", "load", "-w", plist], check=True)
+    local_options = local_checkpoint_options(args)
+    if local_options:
+        from mesh.participant import local_options as LOCAL_OPTIONS
+        sup_argv = list(res["supervisor_argv"])
+        # the file holds exactly the flags of this command: the checkpoint choices, and the blob mirrors this
+        # same command named (written while the volume was prepared; this write replaced them)
+        mirrors = [str(u) for u in (getattr(args, "blob_mirror_url", None) or ())]
+        LOCAL_OPTIONS.write(Path(sup_argv[sup_argv.index("--volume") + 1]),
+                            {**({"blob_mirror_urls": mirrors} if mirrors else {}), **local_options})
+        print(f"[learner-join] LEARNER_LOCAL_CHOICES name={args.name} options={json.dumps(local_options, sort_keys=True)}",
+              flush=True)
     if args.run_foreground:
         env = dict(os.environ)
         env.update(res["supervisor_env"])
-        proc = subprocess.run(res["supervisor_argv"], env=env)
-        return int(proc.returncode)
+        local = local_checkpoint_environment(args)
+        if local:
+            print(f"[learner-join] LEARNER_LOCAL_CHOICES name={args.name} env={json.dumps(local, sort_keys=True)}", flush=True)
+            env.update(local)
+        return run_supervisor_foreground(res["supervisor_argv"], env)
     return 0
 
 

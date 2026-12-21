@@ -11,9 +11,15 @@ class TestScaleRelaySlotsAndLead(unittest.TestCase):
         from mesh.runtime.backbone.dyn_relay.config import S1_ADMISSION_SLOTS, admission_slots
 
         ro = {"v": 2, "open_admission": {"v": 1, "max_nodes": 1024}}
-        # Kill switch OFF -> exact 589306942 default (16)
+        # A run that seals NO open admission: MESH_SCALE_RELAY_SLOTS=0 -> exact 589306942 default (16)
         with patch.dict(os.environ, {"MESH_DYN_MAX_CONCURRENCY": "128", "MESH_SCALE_RELAY_SLOTS": "0"}):
-            self.assertEqual(admission_slots(ro), S1_ADMISSION_SLOTS)
+            self.assertEqual(admission_slots({"v": 2}), S1_ADMISSION_SLOTS)
+            # Sealed open admission scales whatever the variable says (design ruling 4 of
+            # design ruling: no environment variable decides beside a sealed value; this test pinned
+            # the variable as a kill switch of the sealed open admission before).
+            self.assertEqual(admission_slots(ro), 128)
+            # and a sealed admission_slots is not raised by the variable
+            self.assertEqual(admission_slots(dict(ro, admission_slots=32)), 32)
 
         # Enabled -> honors MESH_DYN_MAX_CONCURRENCY up to 1024
         with patch.dict(os.environ, {"MESH_DYN_MAX_CONCURRENCY": "128", "MESH_SCALE_RELAY_SLOTS": "1"}):

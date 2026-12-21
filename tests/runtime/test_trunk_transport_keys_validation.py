@@ -1,4 +1,4 @@
-"""The sealed keys of the trunk transport (lane-trunk4) through the run-object validator itself.
+"""The sealed keys of the trunk transport (an internal lane) through the run-object validator itself.
 
 ``publication_zstd_level``, ``offer_coding``, ``relay_egress_budget``, ``history_across_terms``, the new
 limits inside ``trunk_swarm``, and the rule between ``keep_blobs`` and ``relay_keep_blobs``: a run object

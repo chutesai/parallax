@@ -17,6 +17,20 @@ calibration keys may differ within reviewed ranges, among them `tokens_per_step`
 and the four norm priors (`UG_PRODUCTION_CALIBRATION_RANGES` in
 [production_policy.py](../../mesh/control/production_policy.py)).
 
+A production launch also requires a calibration record for the shape under
+`ops/launch/fine3/guard_calibration/<shape>.json` (provisional records for `fine3_p20_e96_k10_f7168` and
+`fine3_p2_e8_k2_d128_cpu` are checked in). Operators build new records from ended-run data with
+[extract_run_records.py](../../scripts/extract_run_records.py) (or
+[extract_kit_run_records.py](../../scripts/extract_kit_run_records.py) for the one-machine CPU kit) and
+[derive_calibration.py](../../scripts/derive_calibration.py).
+
+`legacy_trunk_home.guard_windows_live_only` is ALLOWED and sealed true by the production-shape template so
+fragment checkpoints store only live pending and disputed duplicate-assignment windows.
+
+Two further guard features live in the tree and stay **PROOF-ONLY** (refused in production): synchronous
+small-cohort screening (`update_guards.small_cohort_reference_*`) and data-span spot auditing
+(`update_guards.spot_data_span`, `update_guards.spot_audit_steps`, `update_guards.spot_continuation`).
+
 ## The layers
 
 The code labels the contributor ledger layer 2, the loss probe layer 3 and duplicate assignment layer 4.
@@ -88,12 +102,14 @@ The home writes requests into a spool directory (`--reference-spool`) and the re
 | Backend | State |
 |---|---|
 | `synthetic` | Implemented. The simulator's learner, with no model. |
+| `native_cpu` | Implemented for the small CPU kit shape (`fine3_p2_e8_k2_d128_cpu`). Replays signed `data_span` offers across worker processes (`--workers N`) for small-cohort and window checks; `loss_probe` is not implemented for `native_cpu`. |
 | `spark` | Not implemented. Every request is answered `backend_not_implemented`. |
 | `mlx` | Not implemented. Every request is answered `backend_not_implemented`. |
 
 With a `spark` or `mlx` backend the worker starts and answers, the home leaves each check open, and nobody is
-struck. In a run on real hardware layers 3 and 4 therefore catch nothing: an update that stays inside the
-bounds of layers 1 and 2 is merged.
+struck. In a run on real GPU hardware layers 3 and 4 therefore catch nothing: an update that stays inside the
+bounds of layers 1 and 2 is merged. `update_guards.small_cohort_reference_*` is PROOF-ONLY until GPU
+reference backends exist and are calibrated on hardware rounds.
 
 ## The recorded ledger
 
@@ -122,8 +138,9 @@ records and the checkpoint it adopts.
 
 Limits that the code states:
 
-- `verify_fleet_independent` in the trunk checker is a library function and has no command line. It loads fragment
-  layouts with the simulator's layout module, and the simulator is its caller in this tree.
+- `verify_fleet_independent` in the trunk checker loads fragment layouts with the simulator's layout module. The
+  simulator calls it, and [check_run_trunk.py](../../ops/launch/fine3/check_run_trunk.py) runs it read-only
+  against the work directory of a live run.
 - `prodshape_ctl.py check-folds` recomputes owner host folds with the fold checker's functions from the
   sealed genesis bank and the owner slots' journals, and compares the result with the checksums the owner
   published and the learners hold. It takes the evidence bytes from the owner's journal and verifies no

@@ -58,6 +58,17 @@ def physical_update_norm_bound(
     return max(float(floor), s * float(h) * eta * math.sqrt(float(p)))
 
 
+def e_norm_reference(g_norm: float, policy: UpdateGuardsPolicy) -> float:
+    """What an rda lane's error memory is measured against: the lane's own g_norm, and with the sealed
+    key e_norm_ratio_floor_prior never less than the sealed rda prior. The error memory holds the
+    rounding of the published state and the unsent work of earlier windows: it does not shrink with the
+    learning rate, g_norm does, so the plain ratio has no bound at the start of a warm-up or re-warm."""
+    ref = max(float(g_norm), 1e-6)
+    if bool(getattr(policy, "e_norm_ratio_floor_prior", False)):
+        ref = max(ref, float(getattr(policy, "norm_prior_rda", 0.0) or 0.0))
+    return ref
+
+
 def _expert_evidence_preimage(manifest: Any, *, row_bytes: bytes) -> bytes:
     layer_id = int(getattr(manifest.key, "layer_index", getattr(manifest.key, "layer", 0)))
     expert_id = int(getattr(manifest.key, "expert_id", getattr(manifest.key, "expert_index", getattr(manifest.key, "expert", 0))))
@@ -676,8 +687,31 @@ class GrantScopeRegistry:
                 completed_tokens=int(doc["token_count"]) - int(doc["remaining_tokens"]),
                 completed_parts=0,
                 completed=False,
+                visit_interval=(dict(doc["visit_interval"]) if getattr(self, "span_intervals", False) and isinstance(doc.get("visit_interval"), Mapping) else None),  # sealed spot_data_span hook: a span may name a grant still being trained
                 source="live-range",
             )
+
+        # 2b. Linearizability re-check: if Complete committed atomically between step 1
+        # (`get(completed-grant)`) and step 2 (`get(range)`), `range/` was deleted and
+        # `completed-grant/` now exists. One point re-read closes that race window completely.
+        if schema is not None:
+            row, _rev = store.get(part.key(S.rest("completed-grant", gid)))
+            if row is not None:
+                doc = schema.decode(row.value)
+                tokens = int(doc["tokens"])
+                return CompletedGrantRecord(
+                    range_id=gid,
+                    participant_id=str(doc["participant_id"]),
+                    incarnation=int(doc["incarnation"]),
+                    token_count=tokens,
+                    completed_tokens=tokens,
+                    completed_parts=0,
+                    completed=tokens > 0,
+                    completion_order=int(doc.get("completed_unix_ms", 0)),
+                    visit_interval=dict(doc["visit_interval"]) if isinstance(doc.get("visit_interval"), Mapping) else None,
+                    source="completed-grant",
+                    schedule_pos=int(doc.get("schedule_pos", 0)),
+                )
 
         # 3. The claimant's saved Issue reply (live window, then archive). These are prefix
         # scans: the caller budgets them per claimant.
@@ -1210,7 +1244,14 @@ class IntakeRateLimiter:
         self._hourly: dict[tuple[str, str], deque[float]] = {}
         # (scope_key, round_id, identity) -> count
         self._per_round: dict[tuple[str, int, str], int] = {}
+        # (scope_key, round_id, identity) -> count of valid router-capture replacements
+        self._router_replacements_per_round: dict[tuple[str, int, str], int] = {}
         self._max_round_seen: dict[str, int] = {}
+
+    def charge_round(self, *, scope: str, round_id: int, identity: str) -> None:
+        """Charge one per-round slot (e.g. when a router-replacement offer fails post-rate-limit validation)."""
+        rk = (scope, int(round_id), str(identity))
+        self._per_round[rk] = self._per_round.get(rk, 0) + 1
 
     def check_and_record(
         self,
@@ -1221,6 +1262,7 @@ class IntakeRateLimiter:
         max_per_round: int,
         max_per_hour: int,
         now_s: float | None = None,
+        skip_round_cap: bool = False,
     ) -> tuple[bool, str]:
         t = time.monotonic() if now_s is None else float(now_s)
         sid = str(identity)
@@ -1232,11 +1274,19 @@ class IntakeRateLimiter:
             stale_cutoff = round_id - 8
             for k in [k for k in self._per_round if k[0] == scope and k[1] < stale_cutoff]:
                 del self._per_round[k]
+            for k in [k for k in self._router_replacements_per_round if k[0] == scope and k[1] < stale_cutoff]:
+                del self._router_replacements_per_round[k]
 
         rk = (scope, int(round_id), sid)
         cur_r = self._per_round.get(rk, 0)
+        # Always enforce cur_r < max_per_round so an already-capped identity cannot bypass via replacement.
         if cur_r >= int(max_per_round):
             return False, f"guard_round_cap:{cur_r}>={max_per_round}"
+        if skip_round_cap:
+            max_rep = max(16, int(max_per_round) * 8)
+            cur_rep = self._router_replacements_per_round.get(rk, 0)
+            if cur_rep >= max_rep:
+                return False, f"guard_round_cap:router_replacements={cur_rep}>={max_rep}"
 
         relay_b = (scope, sid)
         dq = self._hourly.get(relay_b)
@@ -1249,7 +1299,10 @@ class IntakeRateLimiter:
         if len(dq) >= int(max_per_hour):
             return False, f"guard_hourly_cap:{len(dq)}>={max_per_hour}"
 
-        self._per_round[rk] = cur_r + 1
+        if skip_round_cap:
+            self._router_replacements_per_round[rk] = self._router_replacements_per_round.get(rk, 0) + 1
+        else:
+            self._per_round[rk] = cur_r + 1
         dq.append(t)
         return True, ""
 
@@ -1515,6 +1568,7 @@ def check_trunk_offer_intake(
     now_s: float | None = None,
     decoded_contribs: Mapping[tuple[str, str], wire.Contribution] | None = None,
     base_pub: torch.Tensor | None = None,
+    skip_round_cap: bool = False,
 ) -> GuardVerdict:
     """Run all cheap O(size) intake guards (2a, 2b, 2f) on one trunk offer."""
     ident = str(env.node_id) if identity is None else str(identity)
@@ -1553,17 +1607,26 @@ def check_trunk_offer_intake(
         }
 
     # 2f. Per-identity round & hourly submission caps
+    rate_scope = f"trunk:f{int(env.fragment_id)}"
     if rate_limiter is not None:
         ok_r, why_r = rate_limiter.check_and_record(
-            scope=f"trunk:f{int(env.fragment_id)}",
+            scope=rate_scope,
             round_id=int(env.version),
             identity=ident,
             max_per_round=policy.max_submissions_per_round,
             max_per_hour=policy.max_submissions_per_hour,
             now_s=now_s,
+            skip_round_cap=bool(skip_round_cap),
         )
         if not ok_r:
             return GuardVerdict.reject(why_r)
+
+    def _reject_after_rate(reason: str) -> GuardVerdict:
+        # An invalid router-replacement offer does NOT earn the per-round cap exemption:
+        # charge the per-round counter so invalid replacement floods hit guard_round_cap.
+        if skip_round_cap and rate_limiter is not None:
+            rate_limiter.charge_round(scope=rate_scope, round_id=int(env.version), identity=ident)
+        return GuardVerdict.reject(reason)
 
     # 2a + 2b. Per-lane finiteness, strict codec range, sparsity, g_norm/e_norm integrity
     lane_norms: dict[str, float] = {}
@@ -1571,9 +1634,9 @@ def check_trunk_offer_intake(
     for lp in env.lanes:
         cls = lp.cls
         if not (math.isfinite(lp.g_norm) and lp.g_norm >= 0.0):
-            return GuardVerdict.reject(f"guard_nonfinite:g_norm_{cls}")
+            return _reject_after_rate(f"guard_nonfinite:g_norm_{cls}")
         if not (math.isfinite(lp.e_norm) and lp.e_norm >= 0.0):
-            return GuardVerdict.reject(f"guard_nonfinite:e_norm_{cls}")
+            return _reject_after_rate(f"guard_nonfinite:e_norm_{cls}")
 
         fresh_b = lanes_bytes.get((cls, "fresh"), b"")
         debt_b = lanes_bytes.get((cls, "debt"), b"")
@@ -1583,12 +1646,12 @@ def check_trunk_offer_intake(
             try:
                 vals = router_avg.validate_packet(env, fresh_b, view).float().reshape(-1)
             except Exception as exc:
-                return GuardVerdict.reject(f"guard_router_invalid:{exc}")
+                return _reject_after_rate(f"guard_router_invalid:{exc}")
             if not bool(torch.isfinite(vals).all()):
-                return GuardVerdict.reject("guard_nonfinite:router_vals")
+                return _reject_after_rate("guard_nonfinite:router_vals")
             m_abs = float(vals.abs().max().item()) if vals.numel() else 0.0
             if m_abs > policy.max_elem_abs:
-                return GuardVerdict.reject(f"guard_elem_abs:router_{m_abs:.3g}>{policy.max_elem_abs:.3g}")
+                return _reject_after_rate(f"guard_elem_abs:router_{m_abs:.3g}>{policy.max_elem_abs:.3g}")
             if base_pub is not None:
                 # C4 fix: record DISPLACEMENT norm (same quantity as publish_router_mean), never snapshot norm!
                 pub_f = base_pub.detach().cpu().float().reshape(-1)
@@ -1607,6 +1670,9 @@ def check_trunk_offer_intake(
                 auth_work = grant_registry.authorized_trunk_work(ident, int(env.fragment_id))
                 if auth_work is not None and auth_work[1] > 0:
                     eff_steps = min(eff_steps, int(auth_work[1]))
+            # Sealed physical_window_steps: the update an offer carries is the learner's whole window since
+            # the fragment's last install; the steps it claims are those of the one grant it cites.
+            eff_steps = max(eff_steps, int(getattr(policy, "physical_window_steps", 0) or 0))
             phys_bound = physical_update_norm_bound(
                 c_steps=eff_steps,
                 param_count=p_count,
@@ -1623,7 +1689,7 @@ def check_trunk_offer_intake(
             if phys_bound is not None and lp.g_norm > phys_bound:
                 return GuardVerdict.reject(f"guard_physical_norm:{lp.g_norm:.3g}>{phys_bound:.3g}")
             # Fix e_norm blowup DoS: bound e_norm / max(g_norm, 1e-6) and physical cap
-            e_ratio = lp.e_norm / max(lp.g_norm, 1e-6)
+            e_ratio = lp.e_norm / e_norm_reference(lp.g_norm, policy)
             if lp.e_norm > 0.0 and e_ratio > policy.max_e_norm_ratio:
                 return GuardVerdict.reject(f"guard_e_norm_ratio:{e_ratio:.3g}>{policy.max_e_norm_ratio:.3g}")
             if phys_bound is not None and lp.e_norm > phys_bound * policy.max_e_norm_ratio:

@@ -36,6 +36,18 @@ uv run python -u ops/launch/fine3/learner_join.py \
 
 The argument parser is `main` in [learner_join.py](../../../ops/launch/fine3/learner_join.py).
 
+## Cold-join and local checkpoint options
+
+`learner_join.py` accepts learner-local options (not sealed in the run object; written to `learner_local_options.json` in the learner's volume) that cut cold-join memory and download size and harden restart:
+
+- `--construct-from-checkpoint`: build the model from the downloaded checkpoint instead of initializing a second copy of the expert banks first.
+- `--join-derive-coordinator-banks`: reconstruct the coordinator's expert bank view locally from verified bank objects instead of downloading it separately (falling back to network fetch on any digest mismatch).
+- `--join-spill-dir <dir>`: cache repeated manifest chunks on local disk during restore (cleared when restore finishes; allow about 20 GiB at the launch shape).
+- `--reuse-verified-expert-banks`: skip re-deriving a bank that was already verified during read-back.
+- `--local-ckpt-fallback-previous`: if the newest local checkpoint cannot be loaded after an abrupt stop, rename it `refused_step_*` and resume from the previous local checkpoint.
+
+Every chunk is still verified against the signed manifest. Without these flags a cold join at the launch shape pulled 55.95 GB on a GB10 over Wi-Fi; with them the estimated download is 23.7 GB by arithmetic (measured on hardware only at the small CPU shape so far, not yet at the launch shape). The sealed export transport `template.join_transport` stays **PROOF-ONLY** and is refused in a production run.
+
 ## What the command does
 
 ```mermaid

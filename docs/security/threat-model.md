@@ -77,8 +77,9 @@ availability.
 - `run.learner_tier` is classed REQUIRED, and no production run has been started with it.
 - Promotion of learners to expert writers through ownership epochs is not proven; expert writers run on
   trusted owner hosts ([expert_owner_hosts.py](../../mesh/runtime/expert_owner_hosts.py)).
-- Re-entry after every relay was down longer than the staleness limit needs a record signed with the root
-  seed ([blackout_resume.py](../../mesh/control/blackout_resume.py)).
+- Re-entry after every relay was down longer than the staleness limit needs a signed record
+  ([blackout_resume.py](../../mesh/control/blackout_resume.py)): signed with the root seed in a proof run, or
+  authorized with the operator key when `relay_tier_policy.blackout_reentry` is sealed.
 - Some switches on trusted hosts are still environment variables, for example
   `MESH_CANON_REPLICA_VERIFY` in [canon_server.py](../../mesh/data/canon_server.py). A production run
   refuses a fixed list of them (`_PRODUCTION_REFUSED_ENV`); that variable is not on the list.

@@ -40,6 +40,7 @@ def _run_packed_worker(args: argparse.Namespace) -> int:
         dist_registrar=str(ep_d.get("dist_registrar") or ""),
         dist_serve_pid_dir=str(ep_d.get("dist_serve_pid_dir") or ""),
         bench_relay=str(ep_d.get("bench_relay") or ""),
+        learner_relays_only=bool(ep_d.get("learner_relays_only", False)),
     )
     behaviors = [LearnerBehavior(**b) for b in spec["behaviors"]]
     stop_event = threading.Event()

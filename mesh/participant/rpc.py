@@ -18,6 +18,7 @@ can tell apart from a completed RPC with a nonzero status (B6.3).
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 import time
 from dataclasses import dataclass
@@ -118,7 +119,7 @@ def multiaddr_hostport(multiaddr: bytes) -> str:
 class DynRpcClient:
     """One relay's dyn services over plaintext gRPC (C-RC2-18: application-signed payloads)."""
 
-    def __init__(self, endpoint: str):
+    def __init__(self, endpoint: str, *, connect_deadline_ms: int | None = None, extra_options=()):
         import grpc
 
         from mesh.runtime.backbone import dyn_pb2_grpc
@@ -126,12 +127,20 @@ class DynRpcClient:
 
         self.endpoint = endpoint
         self._grpc = grpc
-        self._channel = make_grpc_channel(endpoint, options=[
+        options = [
             # C-RC2-58.3: returned relays must reconnect in seconds, not minutes.
             ("grpc.initial_reconnect_backoff_ms", 250),
             ("grpc.min_reconnect_backoff_ms", 250),
             ("grpc.max_reconnect_backoff_ms", 5000),
-        ])
+        ]
+        if connect_deadline_ms is not None:
+            # The library takes the time ONE connection attempt is given from the "min" value above and
+            # the wait between attempts from the other two: the sealed connection deadline replaces only
+            # the first (relay_tier_policy.wide_area, mesh/control/wide_area.py). A refused connection is
+            # still tried again after 250 ms.
+            options[1] = ("grpc.min_reconnect_backoff_ms", int(connect_deadline_ms))
+        options.extend(extra_options)       # the run's sealed keepalive (relay_tier_policy.wide_area), if any
+        self._channel = make_grpc_channel(endpoint, options=options)
         self._join = dyn_pb2_grpc.DynJoinStub(self._channel)
         self._session = dyn_pb2_grpc.DynSessionStub(self._channel)
         self._probe = dyn_pb2_grpc.DynProbeStub(self._channel)
@@ -140,6 +149,22 @@ class DynRpcClient:
 
     def close(self) -> None:
         self._channel.close()
+
+    @property
+    def channel(self):
+        """This client's channel: a caller may put another service's stub on it (one connection per relay)."""
+        return self._channel
+
+    def wait_ready(self, timeout_s: float) -> bool:
+        """Start connecting now and wait at most ``timeout_s`` for the connection (true when it is up)."""
+        future = self._grpc.channel_ready_future(self._channel)
+        try:
+            future.result(timeout=max(0.0, float(timeout_s)))
+            return True
+        except self._grpc.FutureTimeoutError:
+            return False
+        finally:
+            future.cancel()
 
     def _call(self, method, message, timeout_s: float, cancel=None) -> RpcReply:
         """One unary call bounded by ``timeout_s``; ``cancel`` aborts the in-flight RPC (P1-4)."""
@@ -190,6 +215,18 @@ class DynRpcClient:
 
         msg = pb.Rpc(signed_rpc_auth=signed_rpc_auth, protocol_version=PROTOCOL_VERSION, body=body)
         return self._call(method, msg, timeout_s, cancel)
+
+
+def client_factory(run_object):
+    """The relay client class for a run: ``DynRpcClient`` itself unless the run seals a connection deadline
+    (relay_tier_policy.wide_area.connect_deadline_ms), in which case every client is built with it."""
+    from mesh.control import wide_area
+
+    deadline_ms = wide_area.value(run_object, "connect_deadline_ms")
+    keepalive = wide_area.keepalive_options(run_object)
+    if deadline_ms is None and not keepalive:
+        return DynRpcClient
+    return functools.partial(DynRpcClient, connect_deadline_ms=deadline_ms, extra_options=tuple(keepalive))
 
 
 def join_preimage(join_request: bytes, join_token: bytes) -> bytes:

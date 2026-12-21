@@ -101,6 +101,7 @@ from mesh.runtime.backbone import blob_url as _blob_url
 from mesh.runtime.backbone import csrda_wire
 from mesh.runtime.backbone.csrda_merge import CsrdaAccumulator
 
+from mesh.runtime import said_hooks as _said_hooks
 logger = logging.getLogger(__name__)
 
 _MAX_MESSAGE = 256 * 1024 * 1024
@@ -1108,6 +1109,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
     def _record(self, name: str, value: float = 1.0) -> None:
         with self._metrics_lock:
             self._metrics[name] = self._metrics.get(name, 0.0) + float(value)
+        if "refused" in name or "rejected" in name or "dropped" in name: _said_hooks.relay_counted(self, name, value)
 
     def _note_stale_reject(self, exc: "StaleGenerationError", method: str) -> None:
         """First rejection per (stale-gen, method) logs; the rest count.
@@ -2227,6 +2229,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                 context, rpc=rpc, run_id=run_id, holder_id=home_auth_claimed_holder(context), detail=detail,
             )
         except TrunkAuthError as exc:
+            _said_hooks.who_peer(context, rpc)
             self._record("trunk_private_read_refused")
             return f"auth_rejected:{exc}" + (f" (relay_caller_auth:{relay_err})" if relay_err else "")
         return ""
@@ -2256,6 +2259,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
         relay whose run is open to the public (a relay policy OR open
         admission sealed): no such lane has a caller a relay could verify."""
         if self._relay_caller_runtime() is not None or self._public_run_sealed():
+            _said_hooks.who_peer(context, lane)
             self._record("unauthenticated_lane_refused")
             self._record(f"unauthenticated_lane_refused:{lane}")
             context.abort(
@@ -2269,6 +2273,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
         trunk verifier requires signatures (a run that signs its trunk uses the trunk home, not
         this lane) they are closed, whether or not a relay policy is sealed."""
         if bool(getattr(self._trunk_auth(), "require_auth", False)):
+            _said_hooks.who_peer(context, lane)
             self._record("unauthenticated_lane_refused")
             context.abort(
                 grpc.StatusCode.PERMISSION_DENIED,
@@ -2692,6 +2697,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                     raise _MA.MailboxAuthError(
                         "not_composer_owner", "no admitted member with this key holds the composer id")
         except _MA.MailboxAuthError as exc:
+            _said_hooks.who_peer(context, f"composer{int(request.composer_id)}")
             self._record(f"register_refused_{exc.reason}")
             return f"register_refused:{exc}"
         return ""
@@ -2936,10 +2942,12 @@ class BackboneServicer(pb_grpc.BackboneServicer):
             # flag is honoured only for a proven relay.
             enforced, caller, err = self._verify_relay_caller(context, "Register", request)
             if enforced and caller is None:
+                _said_hooks.who_peer(context, f"composer{int(request.composer_id)}")
                 self._record("register_refused_relay_caller")
                 return pb.MembershipResponse(accepted=False, error=f"relay_caller_auth:{err}")
         _oh_reg = self._owner_host_register_check(request, context)
         if _oh_reg:
+            _said_hooks.who_peer(context, f"composer{int(request.composer_id)}")
             self._record("register_refused_owner_slot")
             return pb.MembershipResponse(accepted=False, error=_oh_reg)
         if _oh_reg is None:
@@ -2954,6 +2962,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
             # learner's mail.
             _reg_why = self._register_caller_refusal(request, context)
             if _reg_why:
+                _said_hooks.who_peer(context, f"composer{int(request.composer_id)}")
                 self._record("register_refused_caller")
                 return pb.MembershipResponse(accepted=False, error=_reg_why)
         oa_ok, oa_bound, oa_err = self._verify_open_admission_register(
@@ -2968,11 +2977,13 @@ class BackboneServicer(pb_grpc.BackboneServicer):
             if oa_bound is None:
                 oa_bound = max(int(request.world_size or 0), 1)
         if not oa_ok:
+            _said_hooks.who_peer(context, f"composer{int(request.composer_id)}")
             self._record("register_refused_open_admission")
             return pb.MembershipResponse(accepted=False, error=oa_err)
         state = self._run(request.run_id)
         with state.lock:
             if int(request.composer_id) in self._retired_composers(state):
+                _said_hooks.who_peer(context, f"composer{int(request.composer_id)}")
                 self._record("register_refused_retired")
                 return pb.MembershipResponse(
                     accepted=False,
@@ -7011,6 +7022,81 @@ class BackboneServicer(pb_grpc.BackboneServicer):
         except Exception:
             return None
 
+    # -- evidence cohort at ingress (sealed owner_verify_cohort, trusted owner hosts) -------------------
+    def _owner_verify_cohort_sealed(self) -> bool:
+        """The run object's expert profile NAMES ``MESH_FEDERATED_RELORA_OWNER_VERIFY_COHORT`` as on (the
+        default of a profile that does not name it is the owner slot's own check and nothing here)."""
+        elc = self._sealed_expert_lane_config()
+        env = elc.get("env") if isinstance(elc, dict) else None
+        return isinstance(env, dict) and str(env.get("MESH_FEDERATED_RELORA_OWNER_VERIFY_COHORT", "")).strip() == "1"
+
+    def _evidence_cohort_member(self, run_id: str, manifest, dest_slot: int):
+        """THE INTERFACE of the cohort rule at a relay: whether the learner that made this evidence row is
+        in the cohort of the row's expert and base version, as the owner slot ``dest_slot`` will judge
+        it; None when no rule applies here. A relay must never be stricter than the slot: where it
+        cannot know what the slot knows it answers True.
+
+        This is the rule of ``SlotWorker._offer`` (mesh/runtime/expert_owner_host.py) with the same
+        numbers: the sealed sample size and the fleet size every party resolves the same way. A rule
+        that draws the cohort from something else (a signed learner census) replaces this method's body
+        and keeps its contract."""
+        pol = self._sealed_expert_lane_policy()
+        if int(getattr(pol, "sample_k", 0) or 0) <= 0 or str(getattr(pol, "owner_hosting", "") or "") != "trusted_hosts":
+            return None
+        elc = self._sealed_expert_lane_config()
+        env = elc.get("env") if isinstance(elc, dict) else None
+        if isinstance(env, dict) and str(env.get("MESH_EVL_CENSUS", "")).strip() not in ("", "0"):
+            # the run draws its cohorts from a signed learner census, with a cohort that widens while a
+            # version stands: the relay's side of THAT rule (evidence_cohort_census.py), which takes for
+            # everything the relay cannot know the value that admits more. None (no rule) where the
+            # census module, the relay's census view or a first census is not there.
+            return self._evidence_census_cohort_member(run_id, manifest)
+        from mesh.runtime.expert_sync_scale import hash_sample_cohort_member, resolve_sampling_fleet_size
+
+        slots = int(getattr(pol, "owner_host_slots", 0) or 0)
+        fleet = resolve_sampling_fleet_size(pol, fallback_world_size=max(1, slots))
+        if int(pol.sample_k) >= fleet - 1:
+            return True
+        return bool(hash_sample_cohort_member(
+            layer_ordinal=int(manifest.key.layer_index), expert_id=int(manifest.key.expert_id),
+            base_version=int(manifest.base_version), composer_id=int(manifest.composer_id),
+            owner_id=int(dest_slot), sample_k=int(pol.sample_k), fleet_size=fleet))
+
+    def _evidence_census_cohort_member(self, run_id: str, manifest):
+        """The census rule at this relay (see ``_evidence_cohort_member`` for the contract)."""
+        try:
+            from mesh.runtime import expert_census as _EC      # the census lane's module
+        except ImportError:
+            return None
+        view_of = getattr(self, "_expert_census_view", None)
+        view = view_of(str(run_id)) if callable(view_of) else None
+        rule = _EC.census_policy(self._sealed_run_object()) if view is not None else None
+        if view is None or rule is None:
+            return None
+        from . import evidence_cohort_census as _ECC
+
+        return _ECC.relay_cohort_member(
+            _EC, rule, view.current(), layer_ordinal=int(manifest.key.layer_index), expert_id=int(manifest.key.expert_id),
+            base_version=int(manifest.base_version), composer_id=int(manifest.composer_id),
+            start_epoch=None)       # the slot's start epoch of a version is in no signed head yet
+
+    def _evidence_cohort_refusal(self, run_id: str, manifest, dest_slot: int) -> str:
+        """Why a learner's evidence row is refused at ingress for its cohort ("" when it is not).
+        Nothing runs unless the run seals owner_verify_cohort; a rule that cannot be evaluated refuses
+        nothing here (the owner slot still judges the row)."""
+        if not self._owner_verify_cohort_sealed():
+            return ""
+        try:
+            member = self._evidence_cohort_member(run_id, manifest, int(dest_slot))
+        except Exception as exc:  # noqa: BLE001
+            self._record("evidence_cohort_rule_failed")
+            logger.warning("evidence cohort rule could not be evaluated at ingress: %s", str(exc)[:160])
+            return ""
+        if member is not False:
+            return ""
+        return (f"expert=moe{int(manifest.key.layer_index)}.expert{int(manifest.key.expert_id)}"
+                f",base_version={int(manifest.base_version)},composer={int(manifest.composer_id)}")
+
     def _legacy_expert_lane_authorized(self) -> bool:
         """True only when the authenticated dyn run_object explicitly enables
         ``trunk_authority == 'legacy_home'`` with ``legacy_trunk_home.expert_lane == True``.
@@ -9637,8 +9723,24 @@ class BackboneServicer(pb_grpc.BackboneServicer):
         )
         if root_match:
             self._record("evl_sync_root_matches")
-            head.done = True
+            # A reader that holds everything still learns of a new census (the census moves on
+            # exactly when versions do not): the record follows the header, then the trailer.
+            _census_item = None
+            if self._expert_census_view(str(request.run_id)) is not None:
+                _rm_md = {}
+                for _m in (context.invocation_metadata() if hasattr(context, "invocation_metadata") else None) or ():
+                    try:
+                        _rm_md[str(_m[0]).lower()] = _m[1].decode("utf-8", "ignore") if isinstance(_m[1], bytes) else str(_m[1])
+                    except Exception:  # noqa: BLE001
+                        continue
+                _census_item = self._expert_census_item(str(request.run_id), _rm_md)
+            if _census_item is None:
+                head.done = True
+                yield head
+                return
             yield head
+            yield pb.SyncExpertsResponse(items=[_census_item])
+            yield pb.SyncExpertsResponse(done=True, truncated=False)
             return
         yield head
         inv_md = context.invocation_metadata() if hasattr(context, "invocation_metadata") else None
@@ -9657,6 +9759,14 @@ class BackboneServicer(pb_grpc.BackboneServicer):
 
         _ws_wanted = _EWS.wanted(md_dict) and self._owner_host_view(str(request.run_id)) is not None
         _ws_sent_maps = _EWS.known_maps(md_dict) if _ws_wanted else set()
+        if "x-mesh-evl-census-known" in md_dict:
+            # the validators' learner census, to a reader that said which epoch it holds
+            _census_item = self._expert_census_item(str(request.run_id), md_dict)
+            if _census_item is not None:
+                yield pb.SyncExpertsResponse(items=[_census_item])
+            if md_dict.get("x-mesh-evl-census-only") == "1":
+                yield pb.SyncExpertsResponse(done=True)
+                return
         if md_dict.get("x-mesh-evl-metadata-only") == "1":
             # Metadata-only paged listing for failover/adoption digest verification (zero payload I/O,
             # no 64 MiB payload cap, scales to 1,920+ experts at launch shape).
@@ -9762,6 +9872,9 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                     self._sealed_expert_lane_policy(),
                     fallback_world_size=max(1, _ws),
                 )
+                _census_fleet = self._expert_census_plan_fleet(_req_run_id)
+                if _census_fleet:
+                    _eff_fleet = _census_fleet
                 plan_kwargs["fleet_size"] = _eff_fleet
                 _owner_cache: dict[tuple[int, int], int] = {}
 
@@ -9771,10 +9884,8 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                     if cached is not None:
                         return cached
                     ow = self._evl_key_owner(_req_run_id, f"moe{l_idx}.expert{e_idx}")
-                    if ow is None and _eff_fleet > 0:
-                        from mesh.runtime.active_assignment import physical_owner as _phys_owner
-
-                        ow = int(_phys_owner(e_idx, _eff_fleet, layer_index=l_idx))
+                    if ow is None:
+                        ow = self._evl_plan_owner_fallback(_req_run_id, l_idx, e_idx, _eff_fleet)
                     res = int(ow) if ow is not None else -1
                     _owner_cache[ck] = res
                     return res
@@ -10085,6 +10196,25 @@ class BackboneServicer(pb_grpc.BackboneServicer):
             )
             return self._trunk_auth_verifier
 
+    @staticmethod
+    def _sealed_trunk_home_env(ro) -> dict:
+        """The settings a relay's trunk home reads as variables, as the verified run object seals them
+        (the launcher hands the same values to the relay as variables; here the relay takes them from
+        the run object itself, so a variable that differs does not decide)."""
+        if not isinstance(ro, dict) or not isinstance(ro.get("legacy_trunk_home"), dict):
+            return {}
+        from mesh.control import trunk_authority as _TA
+
+        names = ("MESH_TRUNK_KEEP_ABSOLUTES", "MESH_TRUNK_KEEP_CHECKPOINTS", "MESH_TRUNK_ENVELOPE_REPLICATE",
+                 "MESH_TRUNK_DYNAMIC_HOMES", "MESH_TRUNK_N_HOMES", "MESH_TRUNK_HOME_MAX_INC_PER_LEARNER_ROUND",
+                 "MESH_TRUNK_HOME_MAX_BYTES_PER_LEARNER_ROUND", "MESH_TRUNK_HOME_MAX_PENDING_ENVELOPES",
+                 "MESH_TRUNK_HOME_MAX_PENDING_BYTES")
+        try:
+            env = {**_TA.sealed_scale_env(ro), **_TA.sealed_relay_storage_env(ro)}
+        except Exception:  # noqa: BLE001 - a block that cannot be read seals nothing here
+            return {}
+        return {k: v for k, v in env.items() if k in names}
+
     def trunk_home(self):
         """This relay's TrunkHome (mesh/runtime/backbone/trunk_home.py):
         home for ``home_of(p, self.backbones) == self.backbone_self``,
@@ -10122,17 +10252,32 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                 max_envelope_bytes=int(self.config.csrda_max_contrib_bytes),
                 max_blob_bytes=int(self.config.trunk_max_blob_bytes),
                 keep_blobs=sealed_keep_blobs,
+                sealed_env=self._sealed_trunk_home_env(ro),
             )
             self._trunk_home._auth_verifier = self._trunk_auth()
             if isinstance(ro, dict) and isinstance(ro.get("legacy_trunk_home"), dict) \
                     and ro["legacy_trunk_home"].get("relay_mirror_evict") is True:
                 self._trunk_home.mirror_evict = True   # sealed: a mirror keeps keep_blobs blobs per fragment
+            if isinstance(ro, dict):
+                from mesh.control import trunk_authority as _ta_hold
+                _hold_s, _hold_bytes = _ta_hold.sealed_relay_offer_hold(ro)
+                if _hold_s > 0:     # sealed: a covered offer is kept this long for the independent checker's copy
+                    self._trunk_home.offer_hold_s = _hold_s
+                    self._trunk_home.offer_hold_max_bytes = _hold_bytes
             _ro = self._sealed_run_object()
+            from mesh.control import trunk_outage as _trunk_outage
+            if _trunk_outage.sealed_true(_ro, "start_relay_majority"):
+                # sealed: a head whose home relay does not answer is answered stale, not with an exception
+                self._trunk_home.stale_head_when_home_silent = True
             if isinstance(_ro, dict) and isinstance(_ro.get("relay_tier_policy"), dict):
                 self._trunk_home.single_head_check = True
                 from mesh.control import request_line as _request_line    # sealed request_line only
                 if _request_line.settings(_ro) is not None and hasattr(self.store, "trunk_ro_reads"):
                     self.store.trunk_ro_reads = True
+                from mesh.control import relay_capacity as _relay_capacity    # sealed relay_capacity only
+                _pull_s = _relay_capacity.mirror_pull_min_s(_ro)
+                if _pull_s is not None:
+                    self._trunk_home.mirror_pull_min_s = max(float(self._trunk_home.mirror_pull_min_s), _pull_s)
             if isinstance(_ro, dict) and isinstance(_ro.get("legacy_trunk_home"), dict):
                 self._trunk_home._dynamic_homes_enabled = bool(
                     _ro["legacy_trunk_home"].get("dynamic_homes", False)
@@ -10142,6 +10287,8 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                     # the relay serves a seat only while the signed record names ITS key as the holder,
                     # and the control store, not this relay's disk, decides lease terms
                     self._trunk_home.attach_seats(_seat_dir, self._seat_self_relay_id())
+            # sealed offers_stay_compact: asked per run when this relay copies retained offers from another
+            self._trunk_home._offers_stay_compact = self._trunk_offers_stay_compact_sealed
             return self._trunk_home
 
     @staticmethod
@@ -10231,6 +10378,27 @@ class BackboneServicer(pb_grpc.BackboneServicer):
             peer = ""
         return _egress.caller_keys(peer, self._context_meta_map(context).get(_egress.READER_HEADER, ""))
 
+    def _trunk_sealed_serve(self):
+        """The sealed-envelope serving state (sealed_serve.py) when the run object this relay follows
+        seals ``transport_security.content_keys``, else None: nothing is sealed, counted or refused."""
+        ro = self._sealed_run_object()
+        hit = self.__dict__.get("_trunk_sealed_serve_hit")
+        if hit is not None and hit[0] is ro:
+            return hit[1]
+        if not isinstance(ro, dict) or not isinstance(ro.get("transport_security"), dict):
+            state = None
+        else:
+            from . import sealed_serve as _sealed_serve
+            with self._trunk_lock:
+                hit = self.__dict__.get("_trunk_sealed_serve_hit")
+                if hit is not None and hit[0] is ro:
+                    return hit[1]
+                state = _sealed_serve.for_relay(self, ro)
+                self._trunk_sealed_serve_hit = (ro, state)
+                return state
+        self._trunk_sealed_serve_hit = (ro, state)
+        return state
+
     def _trunk_absolute_zstd_level(self, run_id: str, context) -> int:
         """The zstd level an absolute is served at to THIS caller: the run's sealed
         ``legacy_trunk_home.publication_zstd_level`` when the caller asked for it with the
@@ -10265,6 +10433,24 @@ class BackboneServicer(pb_grpc.BackboneServicer):
             return False
         lth = ro.get("legacy_trunk_home")
         return isinstance(lth, dict) and lth.get("offer_coding") == "compact1"
+
+    def _trunk_offers_stay_compact_sealed(self, run_id: str) -> bool:
+        """True only when the run object this relay follows seals
+        ``legacy_trunk_home.offers_stay_compact`` (with ``offer_coding``): the
+        relay still expands a compact offer frame in memory and makes every
+        check on the expanded frame, then stores, copies and hands on the
+        frame AS UPLOADED. Otherwise the expanded frame is kept, as before."""
+        try:
+            _rt, ro = self._dyn_relay_runtime_for_run(run_id)
+            if not isinstance(ro, dict):
+                ro = self._sealed_run_object()
+        except Exception:  # noqa: BLE001
+            return False
+        if not isinstance(ro, dict) or str(ro.get("run_id", "")) != str(run_id):
+            return False
+        lth = ro.get("legacy_trunk_home")
+        return (isinstance(lth, dict) and lth.get("offers_stay_compact") is True
+                and lth.get("offer_coding") == "compact1")
 
     def _dynamic_homes_sealed_enabled(self, home, run_id: str) -> bool:
         """Fail-closed check that dynamic homes is enabled on this relay AND
@@ -10614,6 +10800,9 @@ class BackboneServicer(pb_grpc.BackboneServicer):
             self._record("trunk_env_lane_fenced")
             return pb.TrunkEnvelopeAck(accepted=False, reason=str(_fence))
         pkts = [(str(m.cls), str(m.kind), data) for m, data in zip(header.packets, packets)]
+        # Sealed offers_stay_compact: the frames as uploaded, kept beside their expansion. Empty in
+        # every other run and for an offer that carries no compact frame: nothing below changes then.
+        _kept_kw: dict = {}
         if self._trunk_offer_coding_sealed(header.run_id):
             # Sealed offer_coding: a frame uploaded in the compact coding is expanded to the standard
             # frame here, before the signature, the content ids and everything after them look at it.
@@ -10633,11 +10822,16 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                     self._record("trunk_env_auth_rejected")
                     self._record("trunk_env_refused_before_expand")
                     return pb.TrunkEnvelopeAck(accepted=False, reason=f"auth_rejected:{exc}")
+            _uploaded = pkts
             try:
                 pkts, _n_expanded, _wire_bytes = _cc.expand_offer_packets(pkts, max_total=int(home.max_envelope_bytes))
             except _cc.CompactError:
                 self._record("trunk_env_compact_malformed")
                 return pb.TrunkEnvelopeAck(accepted=False, reason="malformed")
+            if _n_expanded and self._trunk_offers_stay_compact_sealed(header.run_id):
+                # every check below still reads the expanded frames; only what is stored, copied to
+                # the other relays and forwarded is the upload
+                _kept_kw = {"wire_packets": _uploaded}
             if _n_expanded:
                 self._record("trunk_env_frames_expanded", _n_expanded)
                 self._record("trunk_env_compact_wire_bytes", _wire_bytes)
@@ -10687,6 +10881,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                 from_peer=True,
                 auth_md=auth_md,
                 learner_tier_enabled=_lt_enabled,
+                **_kept_kw,
             )
         elif home.is_home(env["fragment_id"]):
             # The author's verified statement stays with the stored offer in EVERY
@@ -10703,9 +10898,12 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                 auth_md=(auth_md or None),
                 learner_tier_enabled=_lt_enabled,
                 **_closed_kw,
+                **_kept_kw,
             )
         else:
-            ack = home.forward_submit(header.run_id, env, pkts, metadata=auth_md)
+            # forwarded as uploaded under the sealed key: the home relay then does what this relay
+            # just did (the author's signature over the upload, expansion, every check on the frames)
+            ack = home.forward_submit(header.run_id, env, _kept_kw.get("wire_packets", pkts), metadata=auth_md)
         if ack.get("accepted"):
             self._note_progress(header.run_id, int(env["node_id"]), "trunk_envelope")
         return pb.TrunkEnvelopeAck(**ack)
@@ -11010,6 +11208,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
         if _meter is not None:
             _why = _meter.refuse_now(_caller)
             if _why:
+                _said_hooks.who(_why)
                 self._record("trunk_egress_budget_refused")
                 context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, _why)
                 return
@@ -11032,10 +11231,28 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                 # flight together cannot all pass a check made before any was counted
                 _why = _meter.admit(_caller, _served)
                 if _why:
+                    _said_hooks.who(_why)
                     self._record("trunk_egress_budget_refused")
                     context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, _why)
                     return
                 self._record("trunk_egress_metered_bytes", _served)
+        if request.include_blobs and any(r.get("blob") is not None for r in records):
+            # Sealed transport_security.content_keys: a reader that is not a proven relay or home gets each
+            # blob as a sealed envelope, named by the envelope's own content id (the signed record keeps the
+            # plaintext id, which the reader checks after opening). None without the key: served as stored.
+            from . import sealed_serve as _sealed_serve
+            _sealed = _sealed_serve.serve_mode(
+                self, context, rpc="TrunkFetchVersion", run_id=request.run_id, request=request,
+                detail={"fragment_id": int(request.fragment_id), "since_version": int(request.since_version)})
+            if _sealed is not None:
+                _sealed_out = []
+                for _r in records:
+                    if _r.get("blob") is not None:
+                        _env, _env_cid = _sealed_serve.seal_or_abort(
+                            _sealed[0], context, _sealed_serve.KIND_VERSION, str(_r["blob_cid"]), _r["blob"], _sealed[1])
+                        _r = {**_r, "blob": _env, "blob_cid": _env_cid, "blob_bytes": len(_env)}
+                    _sealed_out.append(_r)
+                records = _sealed_out
         proofs = self._trunk_auth().proofs_for_records(request.run_id, [r["record"] for r in records])
         if proofs and hasattr(context, "set_trailing_metadata"):
             from mesh.runtime.backbone.trunk_auth import RECORD_PROOFS_TRAILER
@@ -11052,9 +11269,17 @@ class BackboneServicer(pb_grpc.BackboneServicer):
         self._refuse_unknown_fragments(context, [request.fragment_id])
         home = self._require_trunk_home(context)
         try:
+            _stale_ok = False
+            if getattr(home, "stale_head_when_home_silent", False):   # sealed outage.start_relay_majority only
+                try:
+                    _stale_ok = any(str(k) == th.TrunkHome.STALE_HEAD_OK_METADATA
+                                    for k, _v in (context.invocation_metadata() or ()))
+                except Exception:  # noqa: BLE001 - no metadata: the caller did not ask
+                    _stale_ok = False
             _head = home.head(request.run_id, int(request.fragment_id),
                 protocol_revision=int(request.protocol_revision),
-                successor_config_sha256=str(request.successor_config_sha256))
+                successor_config_sha256=str(request.successor_config_sha256),
+                **({"stale_if_home_silent": True} if _stale_ok else {}))
             self._trunk_head_grants(context, [(int(request.fragment_id), int(_head.get("term", 0)))])
             return pb.TrunkHeadResponse(**_head)
         except th.MirrorRegressed as exc:
@@ -11170,6 +11395,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
             _charged = int(_row.get("nbytes", 0) or 0) if _row is not None else 0
             _why = _meter.admit(_caller, _charged)
             if _why:
+                _said_hooks.who(_why)
                 self._record("trunk_egress_budget_refused")
                 context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, _why)
                 return
@@ -11212,6 +11438,17 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                         self._record("trunk_absolute_zstd_served")
                         self._record("trunk_absolute_zstd_bytes_saved", len(found["blob"]) - len(_z))
                         found = {**found, "blob": _z, "cid": _zcid, "nbytes": len(_z)}
+                if found is not None and found.get("blob") is not None:
+                    # Sealed transport_security.content_keys: as for a version blob, after the zstd container
+                    # (compress, then seal). None without the key.
+                    from . import sealed_serve as _sealed_serve
+                    _sealed = _sealed_serve.serve_mode(
+                        self, context, rpc="TrunkFetchAbsolute", run_id=request.run_id, request=request,
+                        detail={"fragment_id": f, "version": int(request.version)})
+                    if _sealed is not None:
+                        _env, _env_cid = _sealed_serve.seal_or_abort(
+                            _sealed[0], context, _sealed_serve.KIND_ABSOLUTE, str(found["cid"]), found["blob"], _sealed[1])
+                        found = {**found, "blob": _env, "cid": _env_cid, "nbytes": len(_env)}
                 if found is not None and found.get("blob") is not None:
                     _sent = len(found["blob"])
                     if _meter is not None:
@@ -11636,6 +11873,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                 context, rpc="TrunkGetCheckpoint", home=home, run_id=request.run_id, message=request,
             )
             if _peer_refusal:
+                _said_hooks.who_peer(context, "TrunkGetCheckpoint")
                 self._record("trunk_get_ckpt_peer_auth_rejected")
                 self._record("trunk_private_read_refused")
                 context.abort(grpc.StatusCode.PERMISSION_DENIED, _peer_refusal)
@@ -11652,6 +11890,13 @@ class BackboneServicer(pb_grpc.BackboneServicer):
             if _refusal:
                 context.abort(grpc.StatusCode.PERMISSION_DENIED, _refusal)
                 return
+            if not request.metadata_only:
+                # sealed transport_security.content_keys: a checkpoint's payloads are model state with no
+                # envelope form: a PROVEN relay or home only, also in a run without a relay policy
+                from . import sealed_serve as _sealed_serve
+                _sealed_serve.require_trusted(
+                    self, context, rpc="TrunkGetCheckpoint", run_id=request.run_id, request=request,
+                    detail={"fragment_id": f, "version": int(request.version), "metadata_only": False})
         if request.metadata_only:
             found = home.get_checkpoint_manifest(
                 request.run_id, f, version, ensure_blobs=False, allow_peer_sync=allow_peer_sync,
@@ -11834,6 +12079,14 @@ class BackboneServicer(pb_grpc.BackboneServicer):
             return
         self._record("trunk_home_blob_fetches")
         self._record("trunk_home_blob_bytes", float(len(blob)))
+        # Sealed transport_security.content_keys: plaintext by id only to a PROVEN relay or home (the check
+        # above lets everyone through in a run without a relay policy); anyone else gets the envelope when
+        # it announced sealed support and is refused by name otherwise. None without the key.
+        from . import sealed_serve as _sealed_serve
+        _sealed = _sealed_serve.serve_mode(
+            self, context, rpc="TrunkHomeFetchBlob", run_id=request.run_id, request=request, detail={"cid": cid})
+        if _sealed is not None:
+            blob, _env_cid = _sealed_serve.seal_or_abort(_sealed[0], context, _sealed_serve.KIND_BLOB, cid, blob, _sealed[1])
         yield from th.blob_chunks(blob)
 
     def _note_step_heartbeat(self, payload: bytes) -> None:
@@ -12332,6 +12585,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                             _st_why, _st_digest, _st_mode = self._state_author_before_body(
                                 guard, header, context, relayed=relayed)
                             if _st_why:
+                                _said_hooks.who_header(header, context)
                                 self._record("state_deliver_refused_before_body")
                                 if _st_why.startswith("owner_hosting_requires_publish_state"):
                                     self._record("state_deliver_refused_owner_hosting")
@@ -12381,6 +12635,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                 if _is_ctl:
                     _cap = min(_cap, self._MAILBOX_CONTROL_MAX_BYTES) if _cap > 0 else self._MAILBOX_CONTROL_MAX_BYTES
                 if _cap > 0 and (int(header.total_bytes or 0) > _cap or received_bytes > _cap):
+                    _said_hooks.who_header(header, context)
                     self._record("mailbox_oversized_refused")
                     return pb.DeliverAck(
                         accepted=False,
@@ -12402,6 +12657,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                                 # No exception on a run that is open to the public: authenticated
                                 # senders only (a per-address limit does not bound the sum over
                                 # many addresses).  Refused here, on the header, on every leg.
+                                _said_hooks.who_header(header, context)
                                 self._record(_refused)
                                 self._record("pubsub_unsigned_refused_public_run")
                                 return pb.DeliverAck(
@@ -12416,6 +12672,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                         else:
                             _ctl_unsigned = False
                             if not _auth0:
+                                _said_hooks.who_header(header, context)
                                 self._record(_refused)
                                 return pb.DeliverAck(
                                     accepted=False,
@@ -12428,6 +12685,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                                 guard, header, _claimed if _claimed is not None else bytes(32), control=_is_ctl,
                             )
                             if _ver0 is None:
+                                _said_hooks.who_header(header, context)
                                 self._record(_refused)
                                 return pb.DeliverAck(accepted=False, error=f"{_refused}:{_why0}")
                         if _claimed is not None:
@@ -12450,6 +12708,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                 if _is_ctl:
                     _cap = min(_cap, self._MAILBOX_CONTROL_MAX_BYTES) if _cap > 0 else self._MAILBOX_CONTROL_MAX_BYTES
                 if _cap > 0 and received_bytes > _cap:
+                    _said_hooks.who_header(header, context)
                     self._record("mailbox_oversized_refused")
                     return pb.DeliverAck(
                         accepted=False,
@@ -12469,9 +12728,11 @@ class BackboneServicer(pb_grpc.BackboneServicer):
             # header was checked when it arrived: a header that differs from the one
             # checked first is checked again above).
             if _state_pre is None:
+                _said_hooks.who_header(header, context)
                 self._record("state_deliver_refused_before_body")
                 return pb.DeliverAck(accepted=False, error="state_sender_refused:no_verifiable_author")
             if _state_pre[2] is not None and hashlib.sha256(payload).digest() != _state_pre[2]:
+                _said_hooks.who_header(header, context)
                 self._record("state_deliver_refused_wrong_body")
                 return pb.DeliverAck(
                     accepted=False, error="state_sender_refused:REFUSED_DIGEST: the body is not the one the author signed",
@@ -12493,6 +12754,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                              str(header.idempotency_key))
                 if _pre is not None and _pre[0] == _auth_now and _pre[1] == _bind_now:
                     if _pre[2] != _digest:
+                        _said_hooks.who_header(header, context)
                         self._record(_refused)
                         return pb.DeliverAck(
                             accepted=False,
@@ -12505,6 +12767,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                     # be stored.
                     _ev_verified, _why = self._verify_evidence_author(guard, header, _digest, control=_is_ctl)
                     if _ev_verified is None:
+                        _said_hooks.who_header(header, context)
                         self._record(_refused)
                         return pb.DeliverAck(accepted=False, error=f"{_refused}:{_why}")
                 _ver_ev = _ev_verified if not _is_ctl else None   # the transfer note below is for evidence
@@ -12561,6 +12824,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                 # single item as for a batch; a batch is also opened and every
                 # row checked.
                 if callable(may_name) and not may_name(_ev_verified, int(header.composer_id)):
+                    _said_hooks.who_header(header, context)
                     self._record("learner_evidence_refused")
                     self._record("evidence_signer_mismatch_refused")
                     return pb.DeliverAck(
@@ -12577,6 +12841,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                     try:
                         inner_frames = list(unpack_evidence_batch(payload))
                     except Exception as exc:
+                        _said_hooks.who_header(header, context)
                         self._record("learner_evidence_refused")
                         return pb.DeliverAck(
                             accepted=False,
@@ -12586,6 +12851,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                         try:
                             art = FederatedHeadEvidence.from_bytes(raw_frame)
                         except Exception as exc:
+                            _said_hooks.who_header(header, context)
                             self._record("learner_evidence_refused")
                             return pb.DeliverAck(
                                 accepted=False,
@@ -12596,6 +12862,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                         if not may_name(_ev_verified, m_cid) or (
                             parts and any(not may_name(_ev_verified, int(p)) for p in parts)
                         ):
+                            _said_hooks.who_header(header, context)
                             self._record("learner_evidence_refused")
                             self._record("evidence_signer_mismatch_refused")
                             return pb.DeliverAck(
@@ -12605,6 +12872,19 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                                     f"manifest={m_cid},participants={list(parts)}"
                                 ),
                             )
+                        if not relayed and _member_key is None:
+                            # Sealed owner_verify_cohort with trusted owner hosts: a learner's row for a
+                            # version whose cohort it is not in is refused HERE, before it takes a place
+                            # in a mailbox and a poll of the owner slot (the slot refuses it anyway).
+                            _why_cohort = self._evidence_cohort_refusal(
+                                str(header.run_id), art.manifest, int(header.dest_composer))
+                            if _why_cohort:
+                                self._record("learner_evidence_refused")
+                                self._record("evidence_outside_the_cohort_refused")
+                                return pb.DeliverAck(
+                                    accepted=False,
+                                    error=f"learner_evidence_refused:outside_the_cohort:{_why_cohort}",
+                                )
             if not (relayed and _peer_proven) and not self._check_evidence_sender_rate(
                 str(header.run_id), sender_rate_key, len(payload)
             ):
@@ -12626,6 +12906,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                 else:
                     _ctl_may = getattr(guard, "signer_may_name", None)
                     if not callable(_ctl_may) or not _ctl_may(_ev_verified, int(header.composer_id)):
+                        _said_hooks.who_header(header, context)
                         self._record("mailbox_sender_refused")
                         return pb.DeliverAck(
                             accepted=False,
@@ -13425,6 +13706,83 @@ class BackboneServicer(pb_grpc.BackboneServicer):
                 view = _OH.OwnerHostMapView(None, ro, slots=int(pol.owner_host_slots))
         self._owner_host_view_cache = (id(ro), view)
         return view
+
+    def _evl_plan_owner_fallback(self, run_id: str, l_idx: int, e_idx: int, eff_fleet: int):
+        """The owner of an expert for a sync plan's hint when the relay's records name none.
+        Trusted owner hosts sealed: the expert's owner slot (expert e belongs to slot
+        e % slots).  Otherwise as before: the sampling fleet size taken as the ownership
+        modulus.  The sampling fleet size is not a number of owners: sealed, or under a learner
+        census, it is the number of learners."""
+        view = self._owner_host_view(run_id)
+        if view is not None and int(view.slots) > 0:
+            return int(e_idx) % int(view.slots)
+        if int(eff_fleet) > 0:
+            from mesh.runtime.active_assignment import physical_owner as _phys_owner
+
+            return int(_phys_owner(int(e_idx), int(eff_fleet), layer_index=int(l_idx)))
+        return None
+
+    def _expert_census_view(self, run_id: str):
+        """The verified view of the validators' learner census for ``run_id`` when the sealed
+        expert profile selects it (mesh/runtime/expert_census.py); None otherwise (and at
+        defaults), so nothing below runs."""
+        ro = self._sealed_run_object()
+        if not isinstance(ro, dict) or str(ro.get("run_id", "")) != str(run_id):
+            return None
+        cached = getattr(self, "_expert_census_view_cache", None)
+        if cached is not None and cached[0] == id(ro):
+            return cached[1]
+        from mesh.runtime import expert_census as _EC
+
+        view = None
+        if _EC.census_policy(ro) is not None:
+            dyn_ctx = getattr(getattr(self, "dyn_dispatcher", None), "context", None)
+            dyn_rt = getattr(dyn_ctx, "relay_runtime", None) if dyn_ctx is not None else None
+            store = getattr(dyn_rt, "store", None) if dyn_rt is not None else None
+            if store is None:
+                store = getattr(self, "_owner_host_store", None)
+            view = _EC.CensusView(store, ro)
+        self._expert_census_view_cache = (id(ro), view)
+        return view
+
+    def _expert_census_item(self, run_id: str, md_dict: dict):
+        """The census record to put at the head of a ``SyncExperts`` answer: the stored bytes
+        (validator quorum included) when the reader said which epoch it holds and this relay
+        holds a newer one; else None.  The reader verifies it with its own run object."""
+        from mesh.runtime import expert_census as _EC
+
+        known = md_dict.get(_EC.REQUEST_METADATA_KEY)
+        if known is None:
+            return None
+        view = self._expert_census_view(run_id)
+        if view is None:
+            return None
+        cur = view.current()
+        try:
+            known_epoch = int(known)
+        except ValueError:
+            known_epoch = 0
+        raw = view.raw()
+        if not raw or int(cur.epoch) <= known_epoch:
+            return None
+        self._record("evl_census_served")
+        return pb.ServeItem(wire_key="", kind=_EC.KIND_CENSUS, cid="", base_version=0, new_version=int(cur.epoch),
+                            new_checksum="", nbytes=len(raw), inline=True, payload=raw, url="")
+
+    def _expert_census_plan_fleet(self, run_id: str) -> int:
+        """Under a sealed census: the fleet size at which the plan's cohort hint (which versions
+        a reader gets without the staleness wait) draws the census's first cohort; 0 otherwise
+        or while no census was issued."""
+        view = self._expert_census_view(run_id)
+        if view is None:
+            return 0
+        from mesh.runtime import expert_census as _EC
+
+        cur = view.current()
+        rule = _EC.census_policy(self._sealed_run_object())
+        if rule is None or cur.epoch <= 0:
+            return 0
+        return max(2, (int(cur.learners) * 1000 + rule.oversample_milli - 1) // rule.oversample_milli + 1)
 
     def _owner_host_slot_pubkey(self, run_id: str, composer_id: int) -> bytes | None:
         """Key of the host holding owner slot ``composer_id`` (b"" when the
@@ -17150,6 +17508,7 @@ class BackboneServicer(pb_grpc.BackboneServicer):
         # ZERO errors anywhere -- the only honest signal was how long the run
         # lock was being held, and nothing reported it.
         metrics.update(lock_stats)
+        metrics.update(_said_hooks.relay_said_flat(self))
         home = getattr(self, "_trunk_home", None)
         if home is not None:
             # Per-home round periods for the ACTIVE runs, recomputed at most every 30 s from
@@ -18079,9 +18438,11 @@ def apply_sealed_switch_interval(run_object):
     if not (isinstance(run_object, dict) and isinstance(run_object.get("relay_tier_policy"), dict)):
         return None
     import sys as _sys
-    _sys.setswitchinterval(SEALED_RELAY_SWITCH_INTERVAL_S)
-    logger.info("RELAY_SWITCH_INTERVAL sealed relay tier policy: interpreter switch interval %.4f s", SEALED_RELAY_SWITCH_INTERVAL_S)
-    return SEALED_RELAY_SWITCH_INTERVAL_S
+    from mesh.control import relay_capacity as _relay_capacity    # sealed relay_capacity.switch_interval_us only
+    _interval_s = _relay_capacity.switch_interval_s(run_object) or SEALED_RELAY_SWITCH_INTERVAL_S
+    _sys.setswitchinterval(_interval_s)
+    logger.info("RELAY_SWITCH_INTERVAL sealed relay tier policy: interpreter switch interval %.4f s", _interval_s)
+    return _interval_s
 
 
 def _sealed_relay_tier(runtime) -> bool:
@@ -18182,7 +18543,8 @@ def serve(
                     require_client_cert=req_cli,
                 )
             )
-            _tls_binding = {"run_genesis_hex": run_gen_bytes.hex(), "ca_path": ca_path, "require_client_cert": bool(req_cli)}
+            _tls_binding = {"run_genesis_hex": run_gen_bytes.hex(), "ca_path": ca_path, "require_client_cert": bool(req_cli),
+                            "pq_kex": __import__("mesh.runtime.backbone.pq_kex", fromlist=["sealed_mode"]).sealed_mode()}
     if _n_workers:
         interceptors = [_rw.make_forward_interceptor(_rw.local_handler(servicer)), *interceptors]
     if classed_active:
@@ -18242,6 +18604,11 @@ def serve(
         if _n_workers:
             _local_target, _worker_sup = _rw.attach_writer(
                 server, servicer, config, _n_workers, listen_host=listen_host, tls_binding=_tls_binding)
+            from mesh.control import relay_capacity as _relay_capacity    # sealed relay_capacity.switch_interval_us only
+            if _relay_capacity.switch_interval_s(_sealed_ro) is not None:
+                _worker_sup.spec["switch_interval_s"] = _relay_capacity.switch_interval_s(_sealed_ro)
+            if _relay_capacity.worker_health_probe_s(_sealed_ro) is not None:
+                _worker_sup.spec["health_probe_s"] = _relay_capacity.worker_health_probe_s(_sealed_ro)
             bound_port = int(config.port)
         else:
             bound_port = add_grpc_server_port(server, f"{listen_address}:{config.port}")

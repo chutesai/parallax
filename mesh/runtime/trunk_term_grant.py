@@ -1347,6 +1347,12 @@ class HomeTermClaimer:
         _vmap, threshold = _validators(self.run_object)
         held = self.held_term(frags)
         if held:
+            # A validator that did not ANSWER one question (no connection, no reply inside the bound) is not
+            # asked again for the other fragments of this renewal: each further question would run into the
+            # same bound (5 s a fragment: 40 s for eight fragments, more than a renewal period). The next
+            # renewal asks it again. A validator that answered with a refusal was quick and is asked on.
+            import urllib.error as _urlerr
+            silent: set[int] = set()
             for f in frags:
                 # the store's grant of the SAME term must be the one this home holds: another one is the
                 # proof that the validators granted the term twice (this home then leads nothing)
@@ -1363,9 +1369,13 @@ class HomeTermClaimer:
                         raise
                 known: list[int] = []
                 for one in ask:
+                    if id(one) in silent:
+                        continue
                     try:
                         known.append(int(one.current(f)))
-                    except Exception:  # noqa: BLE001 - that validator does not answer
+                    except Exception as exc:  # noqa: BLE001 - that validator does not answer
+                        if isinstance(exc, (OSError, TimeoutError)) and not isinstance(exc, _urlerr.HTTPError):
+                            silent.add(id(one))
                         continue
                 if len(known) < threshold:
                     raise TermRefused(f"only {len(known)} of the {threshold} validators needed answered: "
@@ -1405,6 +1415,11 @@ def attach_to_home_transport(transport, run_object: Mapping[str, Any] | None, *,
     if home_auth is None or store is None:
         raise DynError(DynStatus.REFUSED_POLICY,
                        "legacy_trunk_home.signed_terms is sealed: a trunk home needs its home key and the control store")
+    # Sealed validator rotation as well: the validators a home asks, and whose grants it accepts, are those
+    # of the newest set of the signed chain in the control store, so this process follows the chain
+    # (nothing happens in a run that does not seal rotation; a follower already started is kept).
+    from mesh.control import validator_set as _validator_set
+    _validator_set.follow_if_sealed(store, run_object)
     claimer = HomeTermClaimer(store, run_object, holder_id=int(home_auth.holder_id), home_seed=bytes(home_auth.seed))
     transport.use_term_grants(claimer)
     object.__setattr__(home_auth, "term_grants", claimer.grants)       # rides with every record proof it signs
@@ -1512,6 +1527,13 @@ class GrantBook:
         hands on so that others can verify the term themselves."""
         with self._lock:
             return self._newest.get(int(fragment))
+
+    def grant_bytes(self, fragment: int, term: int) -> bytes | None:
+        """The verified grant of exactly (fragment, term) this process holds, as bytes (None: not held):
+        what a relay hands on with a record of that term whose stored proof does not carry it."""
+        with self._lock:
+            got = self._by_fragment.get(int(fragment), {}).get(int(term))
+            return None if got is None else bytes(got[5])
 
     def term(self, fragment: int) -> int:
         """The highest term verified for ``fragment`` (0: none yet)."""

@@ -47,7 +47,7 @@ def _bad(nid: int, r: int) -> bool:
             or (nid == ON_PROBATION and r in (12, 13, 14, 15)))
 
 
-def _scene(tmp_path, nodes, *, cheat=None, overrides=None, run_id="fx-sec5r2-ledger"):
+def _scene(tmp_path, nodes, *, cheat=None, overrides=None, run_id="sec5r2-ledger"):
     sc = SC.Scene(tmp_path, nodes, owner=1001, run_id=run_id, cheat=cheat,
                   guard_overrides=(SEALED if overrides is None else overrides))
     if sc.guard.recorded is not None:

@@ -24,12 +24,21 @@ RECONNECT_OPTIONS = (
 )
 
 
+def reconnect_options(connect_deadline_ms=None):
+    """RECONNECT_OPTIONS, with the sealed connection deadline (relay_tier_policy.wide_area) in the place of
+    the 250 ms one attempt is given; the wait between attempts stays 250 ms to 5 s."""
+    if connect_deadline_ms is None:
+        return RECONNECT_OPTIONS
+    return tuple((k, int(connect_deadline_ms)) if k == "grpc.min_reconnect_backoff_ms" else (k, v)
+                 for k, v in RECONNECT_OPTIONS)
+
+
 class _Generation:
-    def __init__(self, target):
+    def __init__(self, target, connect_deadline_ms=None):
         from ..tls import make_grpc_channel
         # Both local pooling and a distinct argument prevent C-core from
         # reusing an aged subchannel, including across runtimes in one process.
-        self.channel = make_grpc_channel(target, options=RECONNECT_OPTIONS + (
+        self.channel = make_grpc_channel(target, options=reconnect_options(connect_deadline_ms) + (
             ("mesh.dyn_relay.channel_generation", uuid.uuid4().hex),))
         self.users = 0
         self.retired = False
@@ -38,11 +47,27 @@ class _Generation:
 class RelayChannel:
     """One target's serialized generations; retired handles drain before close."""
 
-    def __init__(self, target):
+    # Sealed relay_tier_policy.relay_capacity.forward_close_grace_ms only (0.0: closed at once, as before): a
+    # retired channel is closed this long after its last user returned it, when the network library's
+    # connectivity thread for that user's last readiness question has ended (it dies on a closed channel
+    # with a traceback of its own otherwise: tests/dyn/test_forward_channel_close.py).
+    close_grace_s = 0.0
+
+    def _close_retired(self, channel):
+        grace = float(self.close_grace_s)
+        if grace <= 0.0:
+            channel.close()
+            return
+        timer = threading.Timer(grace, channel.close)
+        timer.daemon = True
+        timer.start()
+
+    def __init__(self, target, *, connect_deadline_ms=None):
         self.target = target
+        self._connect_deadline_ms = connect_deadline_ms
         self._lock = threading.Lock()
         self._refresh_lock = threading.Lock()
-        self._current = _Generation(target)
+        self._current = _Generation(target, connect_deadline_ms)
         self._closed = False
         self._refresh_after = 0.0
 
@@ -60,7 +85,7 @@ class RelayChannel:
                 generation.users -= 1
                 close = generation.retired and not generation.users
             if close:
-                generation.channel.close()
+                self._close_retired(generation.channel)
 
     def ready(self, deadline, *, observe_failure=False, refused=None):
         with self.borrow() as channel:
@@ -125,13 +150,13 @@ class RelayChannel:
                 # Even a failing replacement cannot spin up channels faster
                 # than the sealed initial/minimum reconnect interval.
                 if old.channel is failed and time.monotonic() >= self._refresh_after:
-                    self._current = _Generation(self.target)
+                    self._current = _Generation(self.target, self._connect_deadline_ms)
                     self._refresh_after = time.monotonic() + .250
                     old.retired = True
                     if not old.users:
                         close = old.channel
             if close is not None:
-                close.close()
+                self._close_retired(close)
             if window is not None:
                 # Lock contention is not fresh-generation observation time.
                 deadline = min(deadline, time.monotonic() + window)
@@ -150,7 +175,7 @@ class RelayChannel:
             generation.retired = True
             close = not generation.users
         if close:
-            generation.channel.close()
+            self._close_retired(generation.channel)
 
 
 def channel_for(runtime, target):
@@ -159,7 +184,9 @@ def channel_for(runtime, target):
             raise DynError(D.RETRY_UNAVAILABLE, "forward runtime stopped")
         channel = runtime._forward_channels.get(target)
         if channel is None:
-            channel = RelayChannel(target)
+            from mesh.control import wide_area
+            channel = RelayChannel(target, connect_deadline_ms=wide_area.value(
+                getattr(runtime, "ro", None), "connect_deadline_ms"))
             runtime._forward_channels[target] = channel
         return channel
 
@@ -191,6 +218,22 @@ def _refused_probe(runtime, target, deadline):
             return exc.code() == grpc.StatusCode.UNAVAILABLE and _connection_refused(exc, target)
         return False
     return refused
+
+
+def probe_floor_s(runtime) -> float:
+    """The least time a first probe of a peer relay is given: 0.25 s, or the sealed
+    relay_tier_policy.wide_area.peer_probe_ms (a relay in another region answers a first request on a new
+    connection after four round trips: 0.92 s at 230 ms)."""
+    from mesh.control import wide_area
+    sealed = wide_area.value(getattr(runtime, "ro", None), "peer_probe_ms")
+    return .25 if sealed is None else sealed / 1000.0
+
+
+def first_ping_timeout(half, remaining, query_window, floor):
+    """The first Ping's time: half of what is left, but no more than what leaves a full query window (and a
+    quarter second) for a fresh connection afterwards, and never under ``floor``. A longer floor takes from
+    that reserve: the outcome can then be "unknown" (the caller retries), never "dead" sooner."""
+    return min(half, max(floor, remaining - query_window - .25))
 
 
 def peer_alive(runtime, accepted, peer, deadline, *, recovery=None, require_fresh=True):
@@ -232,8 +275,8 @@ def peer_alive(runtime, accepted, peer, deadline, *, recovery=None, require_fres
                     if not recovery["refreshed"] or recovery["refreshed_target"] == target:
                         # Reserve a full fresh Ping and fence/readback only
                         # when this target can still receive a fresh probe.
-                        probe_timeout = min(probe_timeout,
-                                            max(.25, remaining - query_window - .25))
+                        probe_timeout = first_ping_timeout(probe_timeout, remaining, query_window,
+                                                           probe_floor_s(runtime))
                     reply = rpc.BackboneStub(channel).Ping(request, timeout=min(
                         probe_timeout if attempt == 0 else remaining,
                         query_window))

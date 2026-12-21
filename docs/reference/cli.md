@@ -20,6 +20,8 @@ root. See [the start ceremony](../run/operator/start-ceremony.md) for the order 
 | [Reference worker](#reference-worker) | `python -m mesh.guards.reference_worker` |
 | [Validator set](#validator-set) | `python -m mesh.control.validator_set` |
 | [Bootstrap record](#bootstrap-record) | `python -m mesh.control.bootstrap_record` |
+| [Store recovery](#store-recovery) | `python -m mesh.control.store_recovery` |
+| [Store replica](#store-replica) | `ops/launch/fine3/store_replica.py` |
 | [Simulator](#simulator) | `python -m mesh.sim` |
 
 ## Launcher
@@ -28,7 +30,7 @@ root. See [the start ceremony](../run/operator/start-ceremony.md) for the order 
 
 ```text
 usage: launch_common.py [-h]
-                        {etcd,etcd-voter,prepare,finalize,relays,supervisor,mint-token,handout-reserved,gen-roster,gen-genesis,trunk-home,trunk-rebalance,refresh-peers,canon-server,canon-replica,verify-canon-servers,canon-quarantine-status,reset-canon-quarantine-halt,auto-reset-canon-quarantine-halt,ownership-validator,relay-validator,source-reissue,init-validator,admission-signer,admission-coordinator}
+                        {etcd,etcd-voter,prepare,finalize,relays,supervisor,mint-token,handout-reserved,gen-roster,gen-genesis,trunk-home,trunk-rebalance,refresh-peers,authorize-reentry,canon-server,canon-replica,verify-canon-servers,canon-quarantine-status,reset-canon-quarantine-halt,auto-reset-canon-quarantine-halt,ownership-validator,relay-validator,source-reissue,init-validator,admission-signer,term-floor,term-signer,term-status,validator-rotate,validator-set,content-key-deal,admission-coordinator}
                         ...
 
 Shared production launch driver for ops/launch/fine3/ role scripts. Parameterized by --shape
@@ -37,7 +39,10 @@ control plane, ceremony, relays, pxp2p, authenticated NAS tile stream, superviso
 native backends. No harness sockets, no authentication bypass, no test-only runtime branches.
 
 positional arguments:
-  {etcd,etcd-voter,prepare,finalize,relays,supervisor,mint-token,handout-reserved,gen-roster,gen-genesis,trunk-home,trunk-rebalance,refresh-peers,canon-server,canon-replica,verify-canon-servers,canon-quarantine-status,reset-canon-quarantine-halt,auto-reset-canon-quarantine-halt,ownership-validator,relay-validator,source-reissue,init-validator,admission-signer,admission-coordinator}
+  {etcd,etcd-voter,prepare,finalize,relays,supervisor,mint-token,handout-reserved,gen-roster,gen-genesis,trunk-home,trunk-rebalance,refresh-peers,authorize-reentry,canon-server,canon-replica,verify-canon-servers,canon-quarantine-status,reset-canon-quarantine-halt,auto-reset-canon-quarantine-halt,ownership-validator,relay-validator,source-reissue,init-validator,admission-signer,term-floor,term-signer,term-status,validator-rotate,validator-set,content-key-deal,admission-coordinator}
+    authorize-reentry   OPERATOR: authorize the relays to re-enter after a control store stall,
+                        with the run's operator key (sealed relay_tier_policy.blackout_reentry);
+                        the relays may be running; holds no root key
     ownership-validator
                         Run one independent trusted validator process with its own key and host
                         dir
@@ -49,6 +54,19 @@ positional arguments:
                         (public key exported for finalize)
     admission-signer    Run ONE isolated open-admission validator signer process (refuses dir with
                         >1 seed)
+    term-floor          Write ONE validator's term record file, the operator's step (term 0 at
+                        genesis; refuses to replace a file)
+    term-signer         Run ONE validator's trunk term signer (sealed
+                        legacy_trunk_home.signed_terms): the term authority is the validators
+    term-status         Read the term authority from the control store: signer addresses and the
+                        grant of every fragment, each verified
+    validator-rotate    The operator's step of a run that seals validator rotation: one validator
+                        out, one in, ordered with the operator key and signed by a quorum of the
+                        CURRENT validators in their own processes
+    validator-set       Read the validator set the control store holds now (the sealed set and
+                        every committed link, each verified)
+    content-key-deal    Deal one epoch content key to the validators through the gateway (sealed
+                        transport_security.content_keys); rotation is dealing the next epoch
     admission-coordinator
                         Run stateless open-admission quorum coordinator (holds zero validator
                         keys)
@@ -147,7 +165,9 @@ usage: launch_common.py prepare [-h] --work-dir WORK_DIR [--shape SHAPE] [--sing
                                 [--canon-root CANON_ROOT] [--canon-manifest CANON_MANIFEST]
                                 [--val-dir VAL_DIR] [--cidx-cache-dir CIDX_CACHE_DIR]
                                 [--block-server-urls BLOCK_SERVER_URLS]
-                                [--tls-san-ips TLS_SAN_IPS] [--mix-weights-json MIX_WEIGHTS_JSON]
+                                [--tls-san-ips TLS_SAN_IPS]
+                                [--per-host-certs-json PER_HOST_CERTS_JSON]
+                                [--mix-weights-json MIX_WEIGHTS_JSON]
                                 [--signed-mix-weights SIGNED_MIX_WEIGHTS]
                                 [--stage-tokens STAGE_TOKENS]
                                 [--blocks-per-grant BLOCKS_PER_GRANT]
@@ -165,6 +185,7 @@ usage: launch_common.py prepare [-h] --work-dir WORK_DIR [--shape SHAPE] [--sing
                                 [--open-admission-require-attestation]
                                 [--open-admission-max-nodes OPEN_ADMISSION_MAX_NODES]
                                 [--open-admission-class-limits OPEN_ADMISSION_CLASS_LIMITS]
+                                [--open-admission-class-min-available-gib OPEN_ADMISSION_CLASS_MIN_AVAILABLE_GIB]
                                 [--class-template-classes CLASS_TEMPLATE_CLASSES]
                                 [--shard-tokens SHARD_TOKENS]
                                 [--lr-warmup-tokens LR_WARMUP_TOKENS]
@@ -174,7 +195,7 @@ usage: launch_common.py prepare [-h] --work-dir WORK_DIR [--shape SHAPE] [--sing
                                 [--journal-verify JOURNAL_VERIFY] [--pxp2p PXP2P] [--stage-only]
                                 [--profile {scale_1k_v1,scale_1k_v2}]
                                 [--expected-learners EXPECTED_LEARNERS]
-                                [--placement {spec_hosts,one_host,relay_bench}]
+                                [--placement {spec_hosts,one_host,relay_bench,spec_hosts_r16,spec_hosts_cv}]
                                 [--native-kernels NATIVE_KERNELS] [--proof-run]
 
 options:
@@ -196,6 +217,11 @@ options:
                         Comma-separated pinned canon server/replica HTTPS URLs
   --tls-san-ips TLS_SAN_IPS
                         Comma-separated SAN IPs for canon server TLS cert
+  --per-host-certs-json PER_HOST_CERTS_JSON
+                        File {v:1, self, hosts:[{name, addresses, corpus}]}: one control store
+                        client certificate per host and one corpus server certificate per corpus
+                        host (ops/launch/fine3/fleet/hostcerts.py); absent: one of each for the
+                        whole fleet, as before
   --mix-weights-json MIX_WEIGHTS_JSON
                         Owner per-member mix weights JSON to sign and bind
   --signed-mix-weights SIGNED_MIX_WEIGHTS
@@ -243,6 +269,11 @@ options:
   --open-admission-class-limits OPEN_ADMISSION_CLASS_LIMITS
                         Optional comma-separated class=limit caps (e.g. spark-
                         gb10-128=500,m5max-128=500)
+  --open-admission-class-min-available-gib OPEN_ADMISSION_CLASS_MIN_AVAILABLE_GIB
+                        Optional comma-separated class=GiB: seals
+                        open_admission.class_min_available_gib, the available host memory a
+                        learner of that class must find at its admission self-check (e.g.
+                        m5max-128=100); omitted: not sealed, every class checks what it did before
   --class-template-classes CLASS_TEMPLATE_CLASSES
                         Comma-separated capacity classes for emitted class templates
   --shard-tokens SHARD_TOKENS
@@ -269,7 +300,7 @@ options:
                         --expected-learners
   --expected-learners EXPECTED_LEARNERS
                         Expected fleet size used by the profile formulas
-  --placement {spec_hosts,one_host,relay_bench}
+  --placement {spec_hosts,one_host,relay_bench,spec_hosts_r16,spec_hosts_cv}
                         Sealed with the profile: host counts of the specification, or all trusted
                         processes on one host
   --native-kernels NATIVE_KERNELS
@@ -285,7 +316,7 @@ options:
 ```text
 usage: launch_common.py finalize [-h] [--profile {scale_1k_v1,scale_1k_v2}]
                                  [--expected-learners EXPECTED_LEARNERS]
-                                 [--placement {spec_hosts,one_host,relay_bench}]
+                                 [--placement {spec_hosts,one_host,relay_bench,spec_hosts_r16,spec_hosts_cv}]
                                  [--native-kernels NATIVE_KERNELS] [--proof-run] --work-dir
                                  WORK_DIR [--shape SHAPE] [--single-node] [--template TEMPLATE]
                                  [--production] [--rate-mib-s RATE_MIB_S]
@@ -308,7 +339,7 @@ usage: launch_common.py finalize [-h] [--profile {scale_1k_v1,scale_1k_v2}]
                                  [--journal-verify JOURNAL_VERIFY]
                                  [--trunk-publication-zstd-level TRUNK_PUBLICATION_ZSTD_LEVEL]
                                  [--trunk-publication-zstd-library TRUNK_PUBLICATION_ZSTD_LIBRARY]
-                                 [--trunk-outer-arithmetic {0,1}]
+                                 [--trunk-outer-arithmetic {0,1}] [--validator-rotation]
                                  [--trunk-halt-resume-pubkey HEX|FILE|generate]
                                  [--trunk-publication-grid BITS:HYSTERESIS[:FLOOR]]
                                  [--trunk-publication-additive PER_BLOCK:BITS]
@@ -317,7 +348,13 @@ usage: launch_common.py finalize [-h] [--profile {scale_1k_v1,scale_1k_v2}]
                                  [--trunk-fixed-round-clock-s TRUNK_FIXED_ROUND_CLOCK_S]
                                  [--trunk-home-flag NAME[=N]] [--trunk-offer-coding {compact1}]
                                  [--lead-fleet-tokens LEAD_FLEET_TOKENS]
-                                 [--experimental-learner-tier] [--grant-target-s GRANT_TARGET_S]
+                                 [--control-port-offset CONTROL_PORT_OFFSET]
+                                 [--pq-kex {off,preferred,required}]
+                                 [--content-keys {off,required}]
+                                 [--content-key-threshold CONTENT_KEY_THRESHOLD]
+                                 [--content-key-dealer PUBHEX] [--content-key-auditor PUBHEX]
+                                 [--content-key-gateway URL] [--experimental-learner-tier]
+                                 [--grant-target-s GRANT_TARGET_S]
                                  [--validator-quorum-json VALIDATOR_QUORUM_JSON] [--pxp2p PXP2P]
 
 options:
@@ -327,7 +364,7 @@ options:
                         --expected-learners
   --expected-learners EXPECTED_LEARNERS
                         Expected fleet size used by the profile formulas
-  --placement {spec_hosts,one_host,relay_bench}
+  --placement {spec_hosts,one_host,relay_bench,spec_hosts_r16,spec_hosts_cv}
                         Sealed with the profile: host counts of the specification, or all trusted
                         processes on one host
   --native-kernels NATIVE_KERNELS
@@ -401,6 +438,12 @@ options:
                         published bytes on every host type and thread count). 0: not sealed
                         (library reductions: all homes of the run must be one processor family,
                         library build and thread count); proof-only, refused with --production
+  --validator-rotation  Seal validator_quorum.rotation: a lost validator key or host can be
+                        replaced during the run, one a step, ordered with the operator key
+                        (--trunk-halt-resume-pubkey, required with this flag) and signed by a
+                        quorum of the current validators. open_admission then does not repeat the
+                        validator set (the sealed validator_quorum and its signed chain are the
+                        set). Proof-only.
   --trunk-halt-resume-pubkey HEX|FILE|generate
                         Seal legacy_trunk_home.halt_resume_pubkey: the operator's Ed25519 public
                         key (64 hex characters, or a file holding it), or 'generate' for a new key
@@ -455,6 +498,30 @@ options:
   --lead-fleet-tokens LEAD_FLEET_TOKENS
                         Override RunObject lead_fleet_tokens (0 = auto-scale with fleet size for
                         N>2)
+  --control-port-offset CONTROL_PORT_OFFSET
+                        Seal transport_security.control_port_offset: every TLS gRPC server also
+                        listens on port+offset where a run CA client certificate is required
+                        (proof-only)
+  --pq-kex {off,preferred,required}
+                        Seal transport_security.pq_kex: hybrid post-quantum key exchange
+                        (X25519MLKEM768) on every TLS link (proof-only)
+  --content-keys {off,required}
+                        Seal transport_security.content_keys: relays serve learners sealed
+                        envelopes on the trunk reads; epoch keys are released k of n by the
+                        validators (proof-only). The relays' identity keys are sealed as the
+                        publishers
+  --content-key-threshold CONTENT_KEY_THRESHOLD
+                        Seal transport_security.content_key_threshold: k of the k-of-n key release
+                        (2 or more; proof-only)
+  --content-key-dealer PUBHEX
+                        Seal one Ed25519 public key that may deal an epoch (repeatable; proof-
+                        only)
+  --content-key-auditor PUBHEX
+                        Seal one Ed25519 public key that is released to as auditor (repeatable;
+                        proof-only)
+  --content-key-gateway URL
+                        Seal one https URL of the key release gateway, the admission coordinator
+                        (repeatable; proof-only)
   --experimental-learner-tier
                         Explicitly permit sealing learner_tier from a finalize template (needed on
                         a run that is not production; a production run seals the tier, which it
@@ -686,11 +753,35 @@ options:
 ### Launcher: `refresh-peers`
 
 ```text
-usage: launch_common.py refresh-peers [-h] --work-dir WORK_DIR
+usage: launch_common.py refresh-peers [-h] --work-dir WORK_DIR [--root-pub ROOT_PUB]
+                                      [--trust-root-sha256 TRUST_ROOT_SHA256]
 
 options:
-  -h, --help           show this help message and exit
+  -h, --help            show this help message and exit
   --work-dir WORK_DIR
+  --root-pub ROOT_PUB   Operator-provisioned path to root.pub strictly outside the work tree
+  --trust-root-sha256 TRUST_ROOT_SHA256
+                        Pinned 64-hex SHA-256 fingerprint of root.pub
+```
+
+### Launcher: `authorize-reentry`
+
+```text
+usage: launch_common.py authorize-reentry [-h] --work-dir WORK_DIR --operator-key OPERATOR_KEY
+                                          [--etcd-endpoints ETCD_ENDPOINTS] [--root-pub ROOT_PUB]
+                                          [--trust-root-sha256 TRUST_ROOT_SHA256]
+
+options:
+  -h, --help            show this help message and exit
+  --work-dir WORK_DIR
+  --operator-key OPERATOR_KEY
+                        File with the operator's 32-byte key (raw or 64 hex): the key sealed in
+                        legacy_trunk_home.halt_resume_pubkey
+  --etcd-endpoints ETCD_ENDPOINTS
+                        Comma-separated control store endpoints (default: from the work directory)
+  --root-pub ROOT_PUB   Operator-provisioned path to root.pub strictly outside the work tree
+  --trust-root-sha256 TRUST_ROOT_SHA256
+                        Pinned 64-hex SHA-256 fingerprint of root.pub
 ```
 
 ### Launcher: `canon-server`
@@ -981,7 +1072,8 @@ usage: launch_common.py admission-signer [-h] --validator-id VALIDATOR_ID --vali
                                          [--pending-join-ttl-ms PENDING_JOIN_TTL_MS]
                                          [--production] [--allow-legacy-unmarked-run-object]
                                          [--root-pub ROOT_PUB]
-                                         [--trust-root-sha256 TRUST_ROOT_SHA256]
+                                         [--trust-root-sha256 TRUST_ROOT_SHA256] [--tls-ca TLS_CA]
+                                         [--tls-cert TLS_CERT] [--tls-key TLS_KEY]
 
 options:
   -h, --help            show this help message and exit
@@ -1013,6 +1105,152 @@ options:
   --root-pub ROOT_PUB   Operator-provisioned path to root.pub strictly outside the work tree
   --trust-root-sha256 TRUST_ROOT_SHA256
                         Pinned 64-hex SHA-256 fingerprint of root.pub
+  --tls-ca TLS_CA       Run CA; default: the kit work-dir (required when the run seals
+                        tls_required)
+  --tls-cert TLS_CERT   This signer's run CA leaf; default: the one the ceremony issued for
+                        --validator-id
+  --tls-key TLS_KEY
+```
+
+### Launcher: `term-floor`
+
+```text
+usage: launch_common.py term-floor [-h] --work-dir WORK_DIR [--root-pub ROOT_PUB]
+                                   [--trust-root-sha256 TRUST_ROOT_SHA256] --validator-id
+                                   VALIDATOR_ID --validator-dir VALIDATOR_DIR
+                                   [--seed-file SEED_FILE] [--state-file STATE_FILE] --term TERM
+
+options:
+  -h, --help            show this help message and exit
+  --work-dir WORK_DIR   Kit work-dir (run object, control store endpoints and client certificate)
+  --root-pub ROOT_PUB   Operator-provisioned path to root.pub strictly outside the work tree
+  --trust-root-sha256 TRUST_ROOT_SHA256
+                        Pinned 64-hex SHA-256 fingerprint of root.pub
+  --validator-id VALIDATOR_ID
+                        Validator ID sealed in RunObject validator_quorum
+  --validator-dir VALIDATOR_DIR
+                        Dedicated host directory holding ONLY this validator seed
+  --seed-file SEED_FILE
+                        Optional path to this validator 32-byte Ed25519 seed
+  --state-file STATE_FILE
+                        The term record file (default <validator-dir>/term_signer/terms.json)
+  --term TERM           0 at genesis; for a validator that lost its file and cannot learn the
+                        others' floors, a term at or above every term that may have been granted
+```
+
+### Launcher: `term-signer`
+
+```text
+usage: launch_common.py term-signer [-h] --work-dir WORK_DIR [--root-pub ROOT_PUB]
+                                    [--trust-root-sha256 TRUST_ROOT_SHA256] --validator-id
+                                    VALIDATOR_ID --validator-dir VALIDATOR_DIR
+                                    [--seed-file SEED_FILE] [--state-file STATE_FILE]
+                                    [--bind BIND] --port PORT [--advertise-url ADVERTISE_URL]
+
+options:
+  -h, --help            show this help message and exit
+  --work-dir WORK_DIR   Kit work-dir (run object, control store endpoints and client certificate)
+  --root-pub ROOT_PUB   Operator-provisioned path to root.pub strictly outside the work tree
+  --trust-root-sha256 TRUST_ROOT_SHA256
+                        Pinned 64-hex SHA-256 fingerprint of root.pub
+  --validator-id VALIDATOR_ID
+                        Validator ID sealed in RunObject validator_quorum
+  --validator-dir VALIDATOR_DIR
+                        Dedicated host directory holding ONLY this validator seed
+  --seed-file SEED_FILE
+                        Optional path to this validator 32-byte Ed25519 seed
+  --state-file STATE_FILE
+                        The term record file (default <validator-dir>/term_signer/terms.json)
+  --bind BIND
+  --port PORT
+  --advertise-url ADVERTISE_URL
+                        The address homes reach this signer at (default http://<bind>:<port>);
+                        written to the control store signed with the validator key
+```
+
+### Launcher: `term-status`
+
+```text
+usage: launch_common.py term-status [-h] --work-dir WORK_DIR [--root-pub ROOT_PUB]
+                                    [--trust-root-sha256 TRUST_ROOT_SHA256]
+                                    [--require-all-fragments] [--json-out JSON_OUT]
+
+options:
+  -h, --help            show this help message and exit
+  --work-dir WORK_DIR   Kit work-dir (run object, control store endpoints and client certificate)
+  --root-pub ROOT_PUB   Operator-provisioned path to root.pub strictly outside the work tree
+  --trust-root-sha256 TRUST_ROOT_SHA256
+                        Pinned 64-hex SHA-256 fingerprint of root.pub
+  --require-all-fragments
+                        Exit 1 unless every fragment has a verified grant
+  --json-out JSON_OUT
+```
+
+### Launcher: `validator-rotate`
+
+```text
+usage: launch_common.py validator-rotate [-h] --work-dir WORK_DIR [--root-pub ROOT_PUB]
+                                         [--trust-root-sha256 TRUST_ROOT_SHA256] [--remove REMOVE]
+                                         [--add-pubkey-json ADD_PUBKEY_JSON]
+                                         [--validator-url VALIDATOR_URL]
+                                         [--operator-seed-file OPERATOR_SEED_FILE] [--dry-run]
+
+options:
+  -h, --help            show this help message and exit
+  --work-dir WORK_DIR   Kit work-dir (run object, control store endpoints and client certificate)
+  --root-pub ROOT_PUB   Operator-provisioned path to root.pub strictly outside the work tree
+  --trust-root-sha256 TRUST_ROOT_SHA256
+                        Pinned 64-hex SHA-256 fingerprint of root.pub
+  --remove REMOVE       Validator id to take out
+  --add-pubkey-json ADD_PUBKEY_JSON
+                        The <id>.pub.json of the validator to put in (init-validator made it on
+                        that validator's host)
+  --validator-url VALIDATOR_URL
+                        Admission signer address of a CURRENT validator (repeat): each is asked
+                        for its signature of the step
+  --operator-seed-file OPERATOR_SEED_FILE
+                        The operator's key file (the run's operator key,
+                        legacy_trunk_home.halt_resume_pubkey); needed for everything but --dry-run
+  --dry-run
+```
+
+### Launcher: `validator-set`
+
+```text
+usage: launch_common.py validator-set [-h] --work-dir WORK_DIR [--root-pub ROOT_PUB]
+                                      [--trust-root-sha256 TRUST_ROOT_SHA256]
+                                      [--json-out JSON_OUT]
+
+options:
+  -h, --help            show this help message and exit
+  --work-dir WORK_DIR   Kit work-dir (run object, control store endpoints and client certificate)
+  --root-pub ROOT_PUB   Operator-provisioned path to root.pub strictly outside the work tree
+  --trust-root-sha256 TRUST_ROOT_SHA256
+                        Pinned 64-hex SHA-256 fingerprint of root.pub
+  --json-out JSON_OUT
+```
+
+### Launcher: `content-key-deal`
+
+```text
+usage: launch_common.py content-key-deal [-h] --work-dir WORK_DIR --epoch EPOCH --dealer-seed-file
+                                         DEALER_SEED_FILE --admission-url ADMISSION_URL
+                                         [--root-pub ROOT_PUB] [--run-object RUN_OBJECT]
+                                         [--tls-ca TLS_CA]
+
+options:
+  -h, --help            show this help message and exit
+  --work-dir WORK_DIR   Kit work-dir (signed run object, run CA)
+  --epoch EPOCH         Epoch number to deal (1, then 2, ...); an epoch is dealt once
+  --dealer-seed-file DEALER_SEED_FILE
+                        32-byte Ed25519 seed of a dealer sealed in content_key_dealers
+  --admission-url ADMISSION_URL
+                        https URL of the admission coordinator (the gateway)
+  --root-pub ROOT_PUB   Pinned root public key file (outside the work tree)
+  --run-object RUN_OBJECT
+                        Explicit path to signed run-object.cbor (default: <work-dir>/run/run-
+                        object.cbor)
+  --tls-ca TLS_CA       Run CA; default: the one in the kit work-dir
 ```
 
 ### Launcher: `admission-coordinator`
@@ -1036,6 +1274,10 @@ usage: launch_common.py admission-coordinator [-h] [--work-dir WORK_DIR] [--run-
                                               [--allow-legacy-unmarked-run-object]
                                               [--root-pub ROOT_PUB]
                                               [--trust-root-sha256 TRUST_ROOT_SHA256]
+                                              [--tls-ca TLS_CA] [--tls-cert TLS_CERT]
+                                              [--tls-key TLS_KEY]
+                                              [--tls-client-cert TLS_CLIENT_CERT]
+                                              [--tls-client-key TLS_CLIENT_KEY]
 
 options:
   -h, --help            show this help message and exit
@@ -1071,6 +1313,14 @@ options:
   --root-pub ROOT_PUB   Operator-provisioned path to root.pub strictly outside the work tree
   --trust-root-sha256 TRUST_ROOT_SHA256
                         Pinned 64-hex SHA-256 fingerprint of root.pub
+  --tls-ca TLS_CA       Run CA; default: the kit work-dir (required when the run seals
+                        tls_required)
+  --tls-cert TLS_CERT   The coordinator's server leaf; default: the one the ceremony issued
+  --tls-key TLS_KEY
+  --tls-client-cert TLS_CLIENT_CERT
+                        The coordinator's client leaf for the validator signers; default: the
+                        ceremony's
+  --tls-client-key TLS_CLIENT_KEY
 ```
 
 ## Production-shape helper
@@ -1079,7 +1329,7 @@ options:
 
 ```text
 usage: prodshape_ctl.py [-h]
-                        {template,offhost-keys,cpu-inputs,pins,sync,wait,wait-expert-lane,check-folds,summary,policy-readback,stop,start,restart,doc-commands,owner-host-key}
+                        {template,offhost-keys,cpu-inputs,pins,sync,wait,wait-expert-lane,check-folds,library-order,summary,policy-readback,stop,stop-learner,start,restart,doc-commands,owner-host-key}
                         ...
 
 Operator helper for RUN_PRODUCTION_SHAPE.md: the steps of that document an operator would otherwise
@@ -1100,7 +1350,7 @@ It seals nothing itself and starts no role. Subcommands:
 ``stop``         end roles by the exact pids in their pid files, with their children
 
 positional arguments:
-  {template,offhost-keys,cpu-inputs,pins,sync,wait,wait-expert-lane,check-folds,summary,policy-readback,stop,start,restart,doc-commands,owner-host-key}
+  {template,offhost-keys,cpu-inputs,pins,sync,wait,wait-expert-lane,check-folds,library-order,summary,policy-readback,stop,stop-learner,start,restart,doc-commands,owner-host-key}
 
 options:
   -h, --help            show this help message and exit
@@ -1112,8 +1362,11 @@ options:
 usage: prodshape_ctl.py template [-h] [--port-base PORT_BASE] --shape SHAPE --out OUT
                                  --tokens-per-step TOKENS_PER_STEP
                                  [--physical-inner-lr-ppm PHYSICAL_INNER_LR_PPM]
+                                 [--physical-window-steps PHYSICAL_WINDOW_STEPS]
                                  [--checkpoint-min-free-gib CHECKPOINT_MIN_FREE_GIB]
-                                 [--owner-host-slots OWNER_HOST_SLOTS] [--set dotted.key=JSON]
+                                 [--owner-host-slots OWNER_HOST_SLOTS]
+                                 [--owner-fold-lean {on,off}] [--signed-terms]
+                                 [--set dotted.key=JSON]
 
 options:
   -h, --help            show this help message and exit
@@ -1125,10 +1378,24 @@ options:
   --tokens-per-step TOKENS_PER_STEP
                         accum rows x microbatch rows x sequence length of ONE learner step
   --physical-inner-lr-ppm PHYSICAL_INNER_LR_PPM
-                        peak inner learning rate of the sealed LR schedule, in millionths
-                        (default: the public profile's 300)
+                        highest learning rate of the sealed LR schedule, in millionths. A shape
+                        with a guard calibration record: leave it out (the record's value is
+                        sealed) or give the record's value or more. A shape without a record
+                        (proof runs only): required for a bound that fits the shape (default: the
+                        public profile's 300)
+  --physical-window-steps PHYSICAL_WINDOW_STEPS
+                        the learner's fragment period, for a shape WITHOUT a guard calibration
+                        record (proof runs only); a shape with a record seals the record's value
   --checkpoint-min-free-gib CHECKPOINT_MIN_FREE_GIB
   --owner-host-slots OWNER_HOST_SLOTS
+  --owner-fold-lean {on,off}
+                        seal the owner slots' lean fold, MESH_EVL_OWNER_HOST_FOLD_LEAN (default
+                        on: the same bits in about a third of the processor time; off: the kit's
+                        fold, as every template before)
+  --signed-terms        seal legacy_trunk_home.signed_terms: a trunk home leads a fragment only
+                        under a term a quorum of the validators granted to its key; learners and
+                        relays verify the grant offline (REQUIRED before anyone outside is
+                        invited: the owner's ruling of 2026-12-18)
   --set dotted.key=JSON
                         one more template key (the launch policy still judges it at finalize)
 ```
@@ -1175,37 +1442,55 @@ options:
 
 ```text
 usage: prodshape_ctl.py sync [-h] --work-dir WORK_DIR [--to TO] [--list-only]
+                             [--without-trunk-homes] [--host HOST]
 
 options:
-  -h, --help           show this help message and exit
+  -h, --help            show this help message and exit
   --work-dir WORK_DIR
-  --to TO              rsync destination of the work tree on the second host, e.g. host:/path/work
+  --to TO               rsync destination of the work tree on the second host, e.g.
+                        host:/path/work
   --list-only
+  --without-trunk-homes
+                        the second host runs no trunk home (the corpus replica only): no home key,
+                        no trunk genesis
+  --host HOST           the second host's name as `prepare --per-host-certs-json` was told it
+                        (needed for a tree with per-host certificates: that host gets its own
+                        pairs and no other's)
 ```
 
 ### Production-shape helper: `wait`
 
 ```text
-usage: prodshape_ctl.py wait [-h] --work-dir WORK_DIR [--timeout-s TIMEOUT_S] [--urls URLS]
-                             [--url URL] [--trust-root-sha256 TRUST_ROOT_SHA256]
+usage: prodshape_ctl.py wait [-h] [--pin-dir PIN_DIR] --work-dir WORK_DIR [--timeout-s TIMEOUT_S]
+                             [--allow-unbounded-control-store] [--urls URLS] [--url URL]
+                             [--trust-root-sha256 TRUST_ROOT_SHA256]
                              [--tls-ca-sha256 TLS_CA_SHA256] [--validators VALIDATORS]
-                             [--slots SLOTS] [--host-dir HOST_DIR] [--ready-count READY_COUNT]
-                             [--learner-work LEARNER_WORK] [--min-steps MIN_STEPS]
-                             [--min-trunk-updates MIN_TRUNK_UPDATES] [--more-steps MORE_STEPS]
-                             {etcd,canon,relays,public-params,admission,ownership-validators,owner-hosts,trunk-homes,reference-worker,learner}
+                             [--not-before NOT_BEFORE] [--slots SLOTS] [--host-dir HOST_DIR]
+                             [--ready-count READY_COUNT] [--learner-work LEARNER_WORK]
+                             [--min-steps MIN_STEPS] [--min-trunk-updates MIN_TRUNK_UPDATES]
+                             [--more-steps MORE_STEPS]
+                             {term-signers,term-grants,etcd,canon,relays,public-params,admission,ownership-validators,owner-hosts,trunk-homes,reference-worker,learner,learner-start}
 
 positional arguments:
-  {etcd,canon,relays,public-params,admission,ownership-validators,owner-hosts,trunk-homes,reference-worker,learner}
+  {term-signers,term-grants,etcd,canon,relays,public-params,admission,ownership-validators,owner-hosts,trunk-homes,reference-worker,learner,learner-start}
 
 options:
   -h, --help            show this help message and exit
+  --pin-dir PIN_DIR     directory OUTSIDE the work tree holding root.pub (roles term-signers,
+                        term-grants)
   --work-dir WORK_DIR
   --timeout-s TIMEOUT_S
+  --allow-unbounded-control-store
+                        role etcd: accept a control store started with the launcher's short-run
+                        retention
   --urls URLS
   --url URL
   --trust-root-sha256 TRUST_ROOT_SHA256
   --tls-ca-sha256 TLS_CA_SHA256
   --validators VALIDATORS
+  --not-before NOT_BEFORE
+                        role term-grants: an earlier term_status.json; every fragment must have
+                        the same home and no lower term
   --slots SLOTS
   --host-dir HOST_DIR
   --ready-count READY_COUNT
@@ -1246,15 +1531,31 @@ options:
 
 ```text
 usage: prodshape_ctl.py check-folds [-h] --work-dir WORK_DIR [--learner-work LEARNER_WORK]
-                                    [--fold-threads FOLD_THREADS] [--out OUT]
+                                    [--fold-threads FOLD_THREADS] [--library-lanes LIBRARY_LANES]
+                                    [--out OUT]
 
 options:
   -h, --help            show this help message and exit
   --work-dir WORK_DIR
   --learner-work LEARNER_WORK
   --fold-threads FOLD_THREADS
-                        the owner host's --threads (the document starts it with 4)
+                        the owner host's --threads (the document starts it with 4); not used when
+                        the expert profile seals the count
+  --library-lanes LIBRARY_LANES
+                        the order in which the OWNER HOSTS' tensor library adds (the fold's clip
+                        norm and scale mean): `measure` (default) takes this machine's, right when
+                        this runs on an owner host or the same build; else the count
+                        `prodshape_ctl.py library-order` prints on an owner host
   --out OUT
+```
+
+### Production-shape helper: `library-order`
+
+```text
+usage: prodshape_ctl.py library-order [-h]
+
+options:
+  -h, --help  show this help message and exit
 ```
 
 ### Production-shape helper: `summary`
@@ -1273,11 +1574,15 @@ options:
 ### Production-shape helper: `policy-readback`
 
 ```text
-usage: prodshape_ctl.py policy-readback [-h] --work-dir WORK_DIR
+usage: prodshape_ctl.py policy-readback [-h] --work-dir WORK_DIR [--proof-only-key PROOF_ONLY_KEY]
 
 options:
-  -h, --help           show this help message and exit
+  -h, --help            show this help message and exit
   --work-dir WORK_DIR
+  --proof-only-key PROOF_ONLY_KEY
+                        a key this run seals on purpose although the table holds it proof-only (a
+                        variant of the document): the read-back then expects the proof marker and
+                        that key's refusal, by name
 ```
 
 ### Production-shape helper: `stop`
@@ -1295,19 +1600,36 @@ options:
   --keep-pid-file
 ```
 
+### Production-shape helper: `stop-learner`
+
+```text
+usage: prodshape_ctl.py stop-learner [-h] --learner-work LEARNER_WORK
+
+options:
+  -h, --help            show this help message and exit
+  --learner-work LEARNER_WORK
+```
+
 ### Production-shape helper: `start`
 
 ```text
 usage: prodshape_ctl.py start [-h] --work-dir WORK_DIR [--pin-dir PIN_DIR] [--host-a HOST_A]
-                              [--etcd ETCD] [--voter-host VOTER_HOST] [--validators VALIDATORS]
-                              [--reference-backend {synthetic,spark,mlx}]
+                              [--etcd ETCD] [--voter-host VOTER_HOST]
+                              [--etcd-snapshot-count ETCD_SNAPSHOT_COUNT]
+                              [--etcd-max-wals ETCD_MAX_WALS]
+                              [--etcd-auto-compaction-retention ETCD_AUTO_COMPACTION_RETENTION]
+                              [--validators VALIDATORS]
+                              [--reference-backend {synthetic,native_cpu,spark,mlx}]
+                              [--cidx-max-bytes CIDX_MAX_BYTES] [--validator-ids VALIDATOR_IDS]
+                              [--moved]
                               role
 
 positional arguments:
   role                  etcd, canon-origin, canon-replica, relays, public-params, admission-
                         signer:<validator id>, admission-coordinator, ownership-
                         validator:<validator id>, owner-assigner:<validator id>, owner-host,
-                        trunk-homes, reference-worker
+                        trunk-homes, reference-worker, term-signer:<validator id> (a run that
+                        seals signed terms)
 
 options:
   -h, --help            show this help message and exit
@@ -1317,24 +1639,46 @@ options:
   --etcd ETCD           path of the etcd binary (role etcd)
   --voter-host VOTER_HOST
                         address the control store voters listen on (role etcd)
+  --etcd-snapshot-count ETCD_SNAPSHOT_COUNT
+                        role etcd: a raft snapshot every N entries (default 1000)
+  --etcd-max-wals ETCD_MAX_WALS
+                        role etcd: write-ahead log files kept at least (default 2)
+  --etcd-auto-compaction-retention ETCD_AUTO_COMPACTION_RETENTION
+                        role etcd: history kept, a duration (default 30m)
   --validators VALIDATORS
                         number of admission signers (role admission-coordinator)
-  --reference-backend {synthetic,spark,mlx}
+  --reference-backend {synthetic,native_cpu,spark,mlx}
+  --cidx-max-bytes CIDX_MAX_BYTES
+                        cap of the corpus origin's on-disk index cache in bytes (role canon-
+                        origin; default: the server's own, 40 GiB)
+  --validator-ids VALIDATOR_IDS
+                        role admission-coordinator: exactly these validators' signers (a comma
+                        list), in place of the first --validators ones
+  --moved               role term-signer: start it at its second address WITHOUT the record file
+                        it had (a validator host replaced); it recovers its floors from the other
+                        validators
 ```
 
 ### Production-shape helper: `restart`
 
 ```text
 usage: prodshape_ctl.py restart [-h] --work-dir WORK_DIR [--pin-dir PIN_DIR] [--host-a HOST_A]
-                                [--etcd ETCD] [--voter-host VOTER_HOST] [--validators VALIDATORS]
-                                [--reference-backend {synthetic,spark,mlx}]
+                                [--etcd ETCD] [--voter-host VOTER_HOST]
+                                [--etcd-snapshot-count ETCD_SNAPSHOT_COUNT]
+                                [--etcd-max-wals ETCD_MAX_WALS]
+                                [--etcd-auto-compaction-retention ETCD_AUTO_COMPACTION_RETENTION]
+                                [--validators VALIDATORS]
+                                [--reference-backend {synthetic,native_cpu,spark,mlx}]
+                                [--cidx-max-bytes CIDX_MAX_BYTES] [--validator-ids VALIDATOR_IDS]
+                                [--moved]
                                 role
 
 positional arguments:
   role                  etcd, canon-origin, canon-replica, relays, public-params, admission-
                         signer:<validator id>, admission-coordinator, ownership-
                         validator:<validator id>, owner-assigner:<validator id>, owner-host,
-                        trunk-homes, reference-worker
+                        trunk-homes, reference-worker, term-signer:<validator id> (a run that
+                        seals signed terms)
 
 options:
   -h, --help            show this help message and exit
@@ -1344,9 +1688,24 @@ options:
   --etcd ETCD           path of the etcd binary (role etcd)
   --voter-host VOTER_HOST
                         address the control store voters listen on (role etcd)
+  --etcd-snapshot-count ETCD_SNAPSHOT_COUNT
+                        role etcd: a raft snapshot every N entries (default 1000)
+  --etcd-max-wals ETCD_MAX_WALS
+                        role etcd: write-ahead log files kept at least (default 2)
+  --etcd-auto-compaction-retention ETCD_AUTO_COMPACTION_RETENTION
+                        role etcd: history kept, a duration (default 30m)
   --validators VALIDATORS
                         number of admission signers (role admission-coordinator)
-  --reference-backend {synthetic,spark,mlx}
+  --reference-backend {synthetic,native_cpu,spark,mlx}
+  --cidx-max-bytes CIDX_MAX_BYTES
+                        cap of the corpus origin's on-disk index cache in bytes (role canon-
+                        origin; default: the server's own, 40 GiB)
+  --validator-ids VALIDATOR_IDS
+                        role admission-coordinator: exactly these validators' signers (a comma
+                        list), in place of the first --validators ones
+  --moved               role term-signer: start it at its second address WITHOUT the record file
+                        it had (a validator host replaced); it recovers its floors from the other
+                        validators
 ```
 
 ### Production-shape helper: `doc-commands`
@@ -1383,7 +1742,17 @@ usage: learner_join.py [-h] --name NAME --work-dir WORK_DIR --relay-url RELAY_UR
                        [--admit-retry-budget-s ADMIT_RETRY_BUDGET_S] [--cpu]
                        [--platform {auto,linux,macos,both}]
                        [--stage-service-dir STAGE_SERVICE_DIR] [--install-service]
-                       [--start-service] [--run-foreground]
+                       [--start-service] [--run-foreground] [--local-fast-restore]
+                       [--local-ckpt-deferred-sync] [--local-ckpt-hardlink]
+                       [--local-ckpt-row-checksum-cache] [--blob-mirror-url BLOB_MIRROR_URL]
+                       [--reuse-verified-expert-banks] [--local-ckpt-link-unchanged-banks]
+                       [--local-ckpt-reuse-audit-every LOCAL_CKPT_REUSE_AUDIT_EVERY]
+                       [--local-ckpt-write-queue-mib LOCAL_CKPT_WRITE_QUEUE_MIB]
+                       [--local-ckpt-deferred-hash-mib LOCAL_CKPT_DEFERRED_HASH_MIB]
+                       [--local-ckpt-fallback-previous] [--local-ckpt-mlx-chunked]
+                       [--construct-from-checkpoint] [--join-derive-coordinator-banks]
+                       [--join-spill-dir JOIN_SPILL_DIR]
+                       [--source-read-parallelism SOURCE_READ_PARALLELISM]
 
 Single-command untrusted learner onboarding
 
@@ -1419,6 +1788,57 @@ options:
   --install-service     Install systemd user unit or launchd plist
   --start-service       Enable & start installed user service
   --run-foreground      Run supervisor directly in foreground
+  --local-fast-restore  learner's own choice: restore a local checkpoint in one verified pass and
+                        skip the genesis fetch
+  --local-ckpt-deferred-sync
+                        learner's own choice: batch the disk syncs of local checkpoint chunks
+  --local-ckpt-hardlink
+                        learner's own choice: hard-link local checkpoint chunks that did not
+                        change since the last one
+  --local-ckpt-row-checksum-cache
+                        learner's own choice
+  --blob-mirror-url BLOB_MIRROR_URL
+                        Untrusted HTTP mirror of content-addressed blobs (repeatable); every blob
+                        is checked against its id
+  --reuse-verified-expert-banks
+                        learner's own choice: an expert bank the last checkpoint already proved is
+                        not derived again (restore read-back and capture)
+  --local-ckpt-link-unchanged-banks
+                        learner's own choice: a capture places the chunk files of an unchanged
+                        expert bank from the previous local checkpoint instead of deriving,
+                        reading or hashing them again
+  --local-ckpt-reuse-audit-every LOCAL_CKPT_REUSE_AUDIT_EVERY
+                        with --local-ckpt-link-unchanged-banks: every N-th capture derives every
+                        bank and compares (default: every 8th)
+  --local-ckpt-write-queue-mib LOCAL_CKPT_WRITE_QUEUE_MIB
+                        learner's own choice: MiB of packed checkpoint chunks that may wait in
+                        memory for the disk before training is held (default: 256)
+  --local-ckpt-deferred-hash-mib LOCAL_CKPT_DEFERRED_HASH_MIB
+                        learner's own choice: MiB of copied state that may wait in memory to be
+                        hashed after training has gone on (default: the training thread is held
+                        for the hashing)
+  --local-ckpt-fallback-previous
+                        learner's own choice: a newest local checkpoint this learner cannot load
+                        is set aside and the start goes on from the one before it (default: such a
+                        start ends)
+  --local-ckpt-mlx-chunked
+                        learner's own choice (native Mac learner): write the local checkpoint as
+                        content-addressed chunks
+  --construct-from-checkpoint
+                        learner's own choice: do not fetch the genesis initializer; the verified
+                        checkpoint restore fills the model
+  --join-derive-coordinator-banks
+                        learner's own choice, a fetched restore: do not download the coordinator's
+                        copy of the expert banks; re-code it from the bank objects and use it only
+                        if every chunk has the digest the manifest lists (otherwise the chunks are
+                        fetched)
+  --join-spill-dir JOIN_SPILL_DIR
+                        learner's own choice, a fetched restore: keep chunks the manifest names
+                        more than once in this directory instead of fetching them again (emptied
+                        when the restore ends)
+  --source-read-parallelism SOURCE_READ_PARALLELISM
+                        learner's own choice: concurrent export reads between the training process
+                        and its supervisor
 ```
 
 ### Learner join: `auto`
@@ -1434,7 +1854,17 @@ usage: learner_join.py [-h] --name NAME --work-dir WORK_DIR --relay-url RELAY_UR
                        [--admit-retry-budget-s ADMIT_RETRY_BUDGET_S] [--cpu]
                        [--platform {auto,linux,macos,both}]
                        [--stage-service-dir STAGE_SERVICE_DIR] [--install-service]
-                       [--start-service] [--run-foreground]
+                       [--start-service] [--run-foreground] [--local-fast-restore]
+                       [--local-ckpt-deferred-sync] [--local-ckpt-hardlink]
+                       [--local-ckpt-row-checksum-cache] [--blob-mirror-url BLOB_MIRROR_URL]
+                       [--reuse-verified-expert-banks] [--local-ckpt-link-unchanged-banks]
+                       [--local-ckpt-reuse-audit-every LOCAL_CKPT_REUSE_AUDIT_EVERY]
+                       [--local-ckpt-write-queue-mib LOCAL_CKPT_WRITE_QUEUE_MIB]
+                       [--local-ckpt-deferred-hash-mib LOCAL_CKPT_DEFERRED_HASH_MIB]
+                       [--local-ckpt-fallback-previous] [--local-ckpt-mlx-chunked]
+                       [--construct-from-checkpoint] [--join-derive-coordinator-banks]
+                       [--join-spill-dir JOIN_SPILL_DIR]
+                       [--source-read-parallelism SOURCE_READ_PARALLELISM]
 
 Single-command untrusted learner onboarding
 
@@ -1470,6 +1900,57 @@ options:
   --install-service     Install systemd user unit or launchd plist
   --start-service       Enable & start installed user service
   --run-foreground      Run supervisor directly in foreground
+  --local-fast-restore  learner's own choice: restore a local checkpoint in one verified pass and
+                        skip the genesis fetch
+  --local-ckpt-deferred-sync
+                        learner's own choice: batch the disk syncs of local checkpoint chunks
+  --local-ckpt-hardlink
+                        learner's own choice: hard-link local checkpoint chunks that did not
+                        change since the last one
+  --local-ckpt-row-checksum-cache
+                        learner's own choice
+  --blob-mirror-url BLOB_MIRROR_URL
+                        Untrusted HTTP mirror of content-addressed blobs (repeatable); every blob
+                        is checked against its id
+  --reuse-verified-expert-banks
+                        learner's own choice: an expert bank the last checkpoint already proved is
+                        not derived again (restore read-back and capture)
+  --local-ckpt-link-unchanged-banks
+                        learner's own choice: a capture places the chunk files of an unchanged
+                        expert bank from the previous local checkpoint instead of deriving,
+                        reading or hashing them again
+  --local-ckpt-reuse-audit-every LOCAL_CKPT_REUSE_AUDIT_EVERY
+                        with --local-ckpt-link-unchanged-banks: every N-th capture derives every
+                        bank and compares (default: every 8th)
+  --local-ckpt-write-queue-mib LOCAL_CKPT_WRITE_QUEUE_MIB
+                        learner's own choice: MiB of packed checkpoint chunks that may wait in
+                        memory for the disk before training is held (default: 256)
+  --local-ckpt-deferred-hash-mib LOCAL_CKPT_DEFERRED_HASH_MIB
+                        learner's own choice: MiB of copied state that may wait in memory to be
+                        hashed after training has gone on (default: the training thread is held
+                        for the hashing)
+  --local-ckpt-fallback-previous
+                        learner's own choice: a newest local checkpoint this learner cannot load
+                        is set aside and the start goes on from the one before it (default: such a
+                        start ends)
+  --local-ckpt-mlx-chunked
+                        learner's own choice (native Mac learner): write the local checkpoint as
+                        content-addressed chunks
+  --construct-from-checkpoint
+                        learner's own choice: do not fetch the genesis initializer; the verified
+                        checkpoint restore fills the model
+  --join-derive-coordinator-banks
+                        learner's own choice, a fetched restore: do not download the coordinator's
+                        copy of the expert banks; re-code it from the bank objects and use it only
+                        if every chunk has the digest the manifest lists (otherwise the chunks are
+                        fetched)
+  --join-spill-dir JOIN_SPILL_DIR
+                        learner's own choice, a fetched restore: keep chunks the manifest names
+                        more than once in this directory instead of fetching them again (emptied
+                        when the restore ends)
+  --source-read-parallelism SOURCE_READ_PARALLELISM
+                        learner's own choice: concurrent export reads between the training process
+                        and its supervisor
 ```
 
 ### Learner join: `linux`
@@ -1485,7 +1966,17 @@ usage: learner_join.py [-h] --name NAME --work-dir WORK_DIR --relay-url RELAY_UR
                        [--admit-retry-budget-s ADMIT_RETRY_BUDGET_S] [--cpu]
                        [--platform {auto,linux,macos,both}]
                        [--stage-service-dir STAGE_SERVICE_DIR] [--install-service]
-                       [--start-service] [--run-foreground]
+                       [--start-service] [--run-foreground] [--local-fast-restore]
+                       [--local-ckpt-deferred-sync] [--local-ckpt-hardlink]
+                       [--local-ckpt-row-checksum-cache] [--blob-mirror-url BLOB_MIRROR_URL]
+                       [--reuse-verified-expert-banks] [--local-ckpt-link-unchanged-banks]
+                       [--local-ckpt-reuse-audit-every LOCAL_CKPT_REUSE_AUDIT_EVERY]
+                       [--local-ckpt-write-queue-mib LOCAL_CKPT_WRITE_QUEUE_MIB]
+                       [--local-ckpt-deferred-hash-mib LOCAL_CKPT_DEFERRED_HASH_MIB]
+                       [--local-ckpt-fallback-previous] [--local-ckpt-mlx-chunked]
+                       [--construct-from-checkpoint] [--join-derive-coordinator-banks]
+                       [--join-spill-dir JOIN_SPILL_DIR]
+                       [--source-read-parallelism SOURCE_READ_PARALLELISM]
 
 Single-command untrusted learner onboarding
 
@@ -1521,6 +2012,57 @@ options:
   --install-service     Install systemd user unit or launchd plist
   --start-service       Enable & start installed user service
   --run-foreground      Run supervisor directly in foreground
+  --local-fast-restore  learner's own choice: restore a local checkpoint in one verified pass and
+                        skip the genesis fetch
+  --local-ckpt-deferred-sync
+                        learner's own choice: batch the disk syncs of local checkpoint chunks
+  --local-ckpt-hardlink
+                        learner's own choice: hard-link local checkpoint chunks that did not
+                        change since the last one
+  --local-ckpt-row-checksum-cache
+                        learner's own choice
+  --blob-mirror-url BLOB_MIRROR_URL
+                        Untrusted HTTP mirror of content-addressed blobs (repeatable); every blob
+                        is checked against its id
+  --reuse-verified-expert-banks
+                        learner's own choice: an expert bank the last checkpoint already proved is
+                        not derived again (restore read-back and capture)
+  --local-ckpt-link-unchanged-banks
+                        learner's own choice: a capture places the chunk files of an unchanged
+                        expert bank from the previous local checkpoint instead of deriving,
+                        reading or hashing them again
+  --local-ckpt-reuse-audit-every LOCAL_CKPT_REUSE_AUDIT_EVERY
+                        with --local-ckpt-link-unchanged-banks: every N-th capture derives every
+                        bank and compares (default: every 8th)
+  --local-ckpt-write-queue-mib LOCAL_CKPT_WRITE_QUEUE_MIB
+                        learner's own choice: MiB of packed checkpoint chunks that may wait in
+                        memory for the disk before training is held (default: 256)
+  --local-ckpt-deferred-hash-mib LOCAL_CKPT_DEFERRED_HASH_MIB
+                        learner's own choice: MiB of copied state that may wait in memory to be
+                        hashed after training has gone on (default: the training thread is held
+                        for the hashing)
+  --local-ckpt-fallback-previous
+                        learner's own choice: a newest local checkpoint this learner cannot load
+                        is set aside and the start goes on from the one before it (default: such a
+                        start ends)
+  --local-ckpt-mlx-chunked
+                        learner's own choice (native Mac learner): write the local checkpoint as
+                        content-addressed chunks
+  --construct-from-checkpoint
+                        learner's own choice: do not fetch the genesis initializer; the verified
+                        checkpoint restore fills the model
+  --join-derive-coordinator-banks
+                        learner's own choice, a fetched restore: do not download the coordinator's
+                        copy of the expert banks; re-code it from the bank objects and use it only
+                        if every chunk has the digest the manifest lists (otherwise the chunks are
+                        fetched)
+  --join-spill-dir JOIN_SPILL_DIR
+                        learner's own choice, a fetched restore: keep chunks the manifest names
+                        more than once in this directory instead of fetching them again (emptied
+                        when the restore ends)
+  --source-read-parallelism SOURCE_READ_PARALLELISM
+                        learner's own choice: concurrent export reads between the training process
+                        and its supervisor
 ```
 
 ### Learner join: `macos`
@@ -1536,7 +2078,17 @@ usage: learner_join.py [-h] --name NAME --work-dir WORK_DIR --relay-url RELAY_UR
                        [--admit-retry-budget-s ADMIT_RETRY_BUDGET_S] [--cpu]
                        [--platform {auto,linux,macos,both}]
                        [--stage-service-dir STAGE_SERVICE_DIR] [--install-service]
-                       [--start-service] [--run-foreground]
+                       [--start-service] [--run-foreground] [--local-fast-restore]
+                       [--local-ckpt-deferred-sync] [--local-ckpt-hardlink]
+                       [--local-ckpt-row-checksum-cache] [--blob-mirror-url BLOB_MIRROR_URL]
+                       [--reuse-verified-expert-banks] [--local-ckpt-link-unchanged-banks]
+                       [--local-ckpt-reuse-audit-every LOCAL_CKPT_REUSE_AUDIT_EVERY]
+                       [--local-ckpt-write-queue-mib LOCAL_CKPT_WRITE_QUEUE_MIB]
+                       [--local-ckpt-deferred-hash-mib LOCAL_CKPT_DEFERRED_HASH_MIB]
+                       [--local-ckpt-fallback-previous] [--local-ckpt-mlx-chunked]
+                       [--construct-from-checkpoint] [--join-derive-coordinator-banks]
+                       [--join-spill-dir JOIN_SPILL_DIR]
+                       [--source-read-parallelism SOURCE_READ_PARALLELISM]
 
 Single-command untrusted learner onboarding
 
@@ -1572,6 +2124,57 @@ options:
   --install-service     Install systemd user unit or launchd plist
   --start-service       Enable & start installed user service
   --run-foreground      Run supervisor directly in foreground
+  --local-fast-restore  learner's own choice: restore a local checkpoint in one verified pass and
+                        skip the genesis fetch
+  --local-ckpt-deferred-sync
+                        learner's own choice: batch the disk syncs of local checkpoint chunks
+  --local-ckpt-hardlink
+                        learner's own choice: hard-link local checkpoint chunks that did not
+                        change since the last one
+  --local-ckpt-row-checksum-cache
+                        learner's own choice
+  --blob-mirror-url BLOB_MIRROR_URL
+                        Untrusted HTTP mirror of content-addressed blobs (repeatable); every blob
+                        is checked against its id
+  --reuse-verified-expert-banks
+                        learner's own choice: an expert bank the last checkpoint already proved is
+                        not derived again (restore read-back and capture)
+  --local-ckpt-link-unchanged-banks
+                        learner's own choice: a capture places the chunk files of an unchanged
+                        expert bank from the previous local checkpoint instead of deriving,
+                        reading or hashing them again
+  --local-ckpt-reuse-audit-every LOCAL_CKPT_REUSE_AUDIT_EVERY
+                        with --local-ckpt-link-unchanged-banks: every N-th capture derives every
+                        bank and compares (default: every 8th)
+  --local-ckpt-write-queue-mib LOCAL_CKPT_WRITE_QUEUE_MIB
+                        learner's own choice: MiB of packed checkpoint chunks that may wait in
+                        memory for the disk before training is held (default: 256)
+  --local-ckpt-deferred-hash-mib LOCAL_CKPT_DEFERRED_HASH_MIB
+                        learner's own choice: MiB of copied state that may wait in memory to be
+                        hashed after training has gone on (default: the training thread is held
+                        for the hashing)
+  --local-ckpt-fallback-previous
+                        learner's own choice: a newest local checkpoint this learner cannot load
+                        is set aside and the start goes on from the one before it (default: such a
+                        start ends)
+  --local-ckpt-mlx-chunked
+                        learner's own choice (native Mac learner): write the local checkpoint as
+                        content-addressed chunks
+  --construct-from-checkpoint
+                        learner's own choice: do not fetch the genesis initializer; the verified
+                        checkpoint restore fills the model
+  --join-derive-coordinator-banks
+                        learner's own choice, a fetched restore: do not download the coordinator's
+                        copy of the expert banks; re-code it from the bank objects and use it only
+                        if every chunk has the digest the manifest lists (otherwise the chunks are
+                        fetched)
+  --join-spill-dir JOIN_SPILL_DIR
+                        learner's own choice, a fetched restore: keep chunks the manifest names
+                        more than once in this directory instead of fetching them again (emptied
+                        when the restore ends)
+  --source-read-parallelism SOURCE_READ_PARALLELISM
+                        learner's own choice: concurrent export reads between the training process
+                        and its supervisor
 ```
 
 ### Learner join: `both`
@@ -1587,7 +2190,17 @@ usage: learner_join.py [-h] --name NAME --work-dir WORK_DIR --relay-url RELAY_UR
                        [--admit-retry-budget-s ADMIT_RETRY_BUDGET_S] [--cpu]
                        [--platform {auto,linux,macos,both}]
                        [--stage-service-dir STAGE_SERVICE_DIR] [--install-service]
-                       [--start-service] [--run-foreground]
+                       [--start-service] [--run-foreground] [--local-fast-restore]
+                       [--local-ckpt-deferred-sync] [--local-ckpt-hardlink]
+                       [--local-ckpt-row-checksum-cache] [--blob-mirror-url BLOB_MIRROR_URL]
+                       [--reuse-verified-expert-banks] [--local-ckpt-link-unchanged-banks]
+                       [--local-ckpt-reuse-audit-every LOCAL_CKPT_REUSE_AUDIT_EVERY]
+                       [--local-ckpt-write-queue-mib LOCAL_CKPT_WRITE_QUEUE_MIB]
+                       [--local-ckpt-deferred-hash-mib LOCAL_CKPT_DEFERRED_HASH_MIB]
+                       [--local-ckpt-fallback-previous] [--local-ckpt-mlx-chunked]
+                       [--construct-from-checkpoint] [--join-derive-coordinator-banks]
+                       [--join-spill-dir JOIN_SPILL_DIR]
+                       [--source-read-parallelism SOURCE_READ_PARALLELISM]
 
 Single-command untrusted learner onboarding
 
@@ -1623,6 +2236,57 @@ options:
   --install-service     Install systemd user unit or launchd plist
   --start-service       Enable & start installed user service
   --run-foreground      Run supervisor directly in foreground
+  --local-fast-restore  learner's own choice: restore a local checkpoint in one verified pass and
+                        skip the genesis fetch
+  --local-ckpt-deferred-sync
+                        learner's own choice: batch the disk syncs of local checkpoint chunks
+  --local-ckpt-hardlink
+                        learner's own choice: hard-link local checkpoint chunks that did not
+                        change since the last one
+  --local-ckpt-row-checksum-cache
+                        learner's own choice
+  --blob-mirror-url BLOB_MIRROR_URL
+                        Untrusted HTTP mirror of content-addressed blobs (repeatable); every blob
+                        is checked against its id
+  --reuse-verified-expert-banks
+                        learner's own choice: an expert bank the last checkpoint already proved is
+                        not derived again (restore read-back and capture)
+  --local-ckpt-link-unchanged-banks
+                        learner's own choice: a capture places the chunk files of an unchanged
+                        expert bank from the previous local checkpoint instead of deriving,
+                        reading or hashing them again
+  --local-ckpt-reuse-audit-every LOCAL_CKPT_REUSE_AUDIT_EVERY
+                        with --local-ckpt-link-unchanged-banks: every N-th capture derives every
+                        bank and compares (default: every 8th)
+  --local-ckpt-write-queue-mib LOCAL_CKPT_WRITE_QUEUE_MIB
+                        learner's own choice: MiB of packed checkpoint chunks that may wait in
+                        memory for the disk before training is held (default: 256)
+  --local-ckpt-deferred-hash-mib LOCAL_CKPT_DEFERRED_HASH_MIB
+                        learner's own choice: MiB of copied state that may wait in memory to be
+                        hashed after training has gone on (default: the training thread is held
+                        for the hashing)
+  --local-ckpt-fallback-previous
+                        learner's own choice: a newest local checkpoint this learner cannot load
+                        is set aside and the start goes on from the one before it (default: such a
+                        start ends)
+  --local-ckpt-mlx-chunked
+                        learner's own choice (native Mac learner): write the local checkpoint as
+                        content-addressed chunks
+  --construct-from-checkpoint
+                        learner's own choice: do not fetch the genesis initializer; the verified
+                        checkpoint restore fills the model
+  --join-derive-coordinator-banks
+                        learner's own choice, a fetched restore: do not download the coordinator's
+                        copy of the expert banks; re-code it from the bank objects and use it only
+                        if every chunk has the digest the manifest lists (otherwise the chunks are
+                        fetched)
+  --join-spill-dir JOIN_SPILL_DIR
+                        learner's own choice, a fetched restore: keep chunks the manifest names
+                        more than once in this directory instead of fetching them again (emptied
+                        when the restore ends)
+  --source-read-parallelism SOURCE_READ_PARALLELISM
+                        learner's own choice: concurrent export reads between the training process
+                        and its supervisor
 ```
 
 ## Fleet controller
@@ -1970,18 +2634,20 @@ options:
 `python -m mesh.runtime.expert_owner_host`
 
 ```text
-usage: expert_owner_host.py [-h] {host,slot,keygen} ...
+usage: expert_owner_host.py [-h] {host,slot,compact,keygen} ...
 
 Expert owner host (trusted, operator-run)
 
 positional arguments:
-  {host,slot,keygen}
-    host              keep this host live and run a worker per slot the map gives it
-    slot              one slot's worker (started by the host process)
-    keygen            create the host key and print its public key
+  {host,slot,compact,keygen}
+    host                keep this host live and run a worker per slot the map gives it
+    slot                one slot's worker (started by the host process)
+    compact             a standby's host brings its copy of one slot forward (started by the host
+                        process)
+    keygen              create the host key and print its public key
 
 options:
-  -h, --help          show this help message and exit
+  -h, --help            show this help message and exit
 ```
 
 ### Expert owner host: `host`
@@ -1995,9 +2661,18 @@ usage: expert_owner_host.py host [-h] --run-object RUN_OBJECT --etcd ETCD [--rel
                                  [--checkpoint-every-folds CHECKPOINT_EVERY_FOLDS]
                                  [--checkpoint-every-s CHECKPOINT_EVERY_S]
                                  [--folds-per-pass FOLDS_PER_PASS] [--genesis-bank GENESIS_BANK]
-                                 [--merge {kit,stream}] [--allocator {keep,default}]
-                                 [--journal-history {drop,keep}]
+                                 [--merge {kit,stream}] [--bank-memory {mapped,resident}]
+                                 [--allocator {keep,default}]
+                                 [--replica-journal-keep-mb REPLICA_JOURNAL_KEEP_MB]
+                                 [--journal-history {drop,keep,verified}]
                                  [--slot-worker-module SLOT_WORKER_MODULE]
+                                 [--replica-listen REPLICA_LISTEN]
+                                 [--replica-advertise REPLICA_ADVERTISE]
+                                 [--replica-first-copies REPLICA_FIRST_COPIES]
+                                 [--replica-compactors REPLICA_COMPACTORS]
+                                 [--replica-compact-records REPLICA_COMPACT_RECORDS]
+                                 [--replica-compact-nice REPLICA_COMPACT_NICE]
+                                 [--replica-compact-s REPLICA_COMPACT_S]
                                  [--slots-below SLOTS_BELOW]
 
 options:
@@ -2032,17 +2707,50 @@ options:
   --merge {kit,stream}  stream (the default): merge a fold's contributors one at a time, bit-
                         identical to the kit's merge (mesh/runtime/expert_owner_host_merge.py),
                         with far less memory per fold; kit: the kit's own merge
+  --bank-memory {mapped,resident}
+                        where the masters and codes of a slot's experts live: 'mapped' (files
+                        under --work-dir, released after every fold: an idle expert costs no
+                        process memory) or 'resident' (the process's memory, as before). The same
+                        fold results, bit for bit
   --allocator {keep,default}
                         keep (the default, Linux): slot workers keep large buffers instead of
                         mapping and unmapping one per temporary, which halves a fold's processor
                         time on x86_64 Linux; the worker then keeps its high-water memory.
                         default: the C library's own settings
-  --journal-history {drop,keep}
+  --replica-journal-keep-mb REPLICA_JOURNAL_KEEP_MB
+                        sealed journal-only replication: megabytes of journal files a holder keeps
+                        a slot after its own checkpoint covers them, for a standby that was away
+  --journal-history {drop,keep,verified}
                         keep: never delete journal files a checkpoint covers (an auditor
-                        recomputing every fold needs them)
+                        recomputing every fold needs them). verified: delete one only when the
+                        independent check has stated every version in it verified and every in-
+                        sync standby has compacted past it (expert_owner_host_verified.py); with
+                        no statement nothing is deleted
   --slot-worker-module SLOT_WORKER_MODULE
                         module run for each slot worker (proofs substitute a deliberately faulty
                         owner)
+  --replica-listen REPLICA_LISTEN
+                        address:port of this host's owner state receiver (required when the sealed
+                        profile replicates owner state; port 0: any free port)
+  --replica-advertise REPLICA_ADVERTISE
+                        address:port the other owner hosts dial for it (default: the listen
+                        address)
+  --replica-first-copies REPLICA_FIRST_COPIES
+                        sealed journal-only replication: first copies of slots to new standbys
+                        this host sends at once (the slots that folded most recently first); each
+                        runs at the link's speed
+  --replica-compactors REPLICA_COMPACTORS
+                        sealed journal-only replication: compactions of stood-by slots this host
+                        runs at once (0: none)
+  --replica-compact-records REPLICA_COMPACT_RECORDS
+                        compact a stood-by slot once this many journal records arrived since its
+                        last compaction (a pass builds the whole slot: seldom is cheaper; a
+                        takeover replays what is not compacted)
+  --replica-compact-nice REPLICA_COMPACT_NICE
+                        niceness of a compaction: it is the one load of an owner host that can
+                        wait
+  --replica-compact-s REPLICA_COMPACT_S
+                        ... or once its oldest uncompacted record is this many seconds old
   --slots-below SLOTS_BELOW
                         measurement aid: run workers only for assigned slots numbered below this
                         (0 = all)
@@ -2059,10 +2767,14 @@ usage: expert_owner_host.py slot [-h] --run-object RUN_OBJECT --etcd ETCD [--rel
                                  [--checkpoint-every-folds CHECKPOINT_EVERY_FOLDS]
                                  [--checkpoint-every-s CHECKPOINT_EVERY_S]
                                  [--folds-per-pass FOLDS_PER_PASS] [--genesis-bank GENESIS_BANK]
-                                 [--merge {kit,stream}] [--allocator {keep,default}]
-                                 [--journal-history {drop,keep}] --slot SLOT --term TERM
+                                 [--merge {kit,stream}] [--bank-memory {mapped,resident}]
+                                 [--allocator {keep,default}]
+                                 [--replica-journal-keep-mb REPLICA_JOURNAL_KEEP_MB]
+                                 [--journal-history {drop,keep,verified}] --slot SLOT --term TERM
                                  [--replay-fold-timeout-s REPLAY_FOLD_TIMEOUT_S]
                                  [--takeover-fast-clock-s TAKEOVER_FAST_CLOCK_S]
+                                 [--replica-seed-queue REPLICA_SEED_QUEUE]
+                                 [--refused-wait-s REFUSED_WAIT_S]
 
 options:
   -h, --help            show this help message and exit
@@ -2096,20 +2808,111 @@ options:
   --merge {kit,stream}  stream (the default): merge a fold's contributors one at a time, bit-
                         identical to the kit's merge (mesh/runtime/expert_owner_host_merge.py),
                         with far less memory per fold; kit: the kit's own merge
+  --bank-memory {mapped,resident}
+                        where the masters and codes of a slot's experts live: 'mapped' (files
+                        under --work-dir, released after every fold: an idle expert costs no
+                        process memory) or 'resident' (the process's memory, as before). The same
+                        fold results, bit for bit
   --allocator {keep,default}
                         keep (the default, Linux): slot workers keep large buffers instead of
                         mapping and unmapping one per temporary, which halves a fold's processor
                         time on x86_64 Linux; the worker then keeps its high-water memory.
                         default: the C library's own settings
-  --journal-history {drop,keep}
+  --replica-journal-keep-mb REPLICA_JOURNAL_KEEP_MB
+                        sealed journal-only replication: megabytes of journal files a holder keeps
+                        a slot after its own checkpoint covers them, for a standby that was away
+  --journal-history {drop,keep,verified}
                         keep: never delete journal files a checkpoint covers (an auditor
-                        recomputing every fold needs them)
+                        recomputing every fold needs them). verified: delete one only when the
+                        independent check has stated every version in it verified and every in-
+                        sync standby has compacted past it (expert_owner_host_verified.py); with
+                        no statement nothing is deleted
   --slot SLOT
   --term TERM
   --replay-fold-timeout-s REPLAY_FOLD_TIMEOUT_S
   --takeover-fast-clock-s TAKEOVER_FAST_CLOCK_S
                         a holder that took a slot over counts the kit's idle steps once a second
                         for this long (0: never)
+  --replica-seed-queue REPLICA_SEED_QUEUE
+                        directory in which this worker asks its host for a turn to make a
+                        standby's first copy
+  --refused-wait-s REFUSED_WAIT_S
+                        a worker that must not serve the slot from this host's directory waits
+                        this long before it ends
+```
+
+### Expert owner host: `compact`
+
+```text
+usage: expert_owner_host.py compact [-h] --run-object RUN_OBJECT --etcd ETCD [--relay RELAY]
+                                    [--relay-region RELAY_REGION] [--cluster-dir CLUSTER_DIR]
+                                    [--root-pub ROOT_PUB] [--trust-root-sha256 TRUST_ROOT_SHA256]
+                                    --host-key-dir HOST_KEY_DIR --state-dir STATE_DIR --work-dir
+                                    WORK_DIR [--threads THREADS]
+                                    [--status-period-s STATUS_PERIOD_S]
+                                    [--checkpoint-every-folds CHECKPOINT_EVERY_FOLDS]
+                                    [--checkpoint-every-s CHECKPOINT_EVERY_S]
+                                    [--folds-per-pass FOLDS_PER_PASS]
+                                    [--genesis-bank GENESIS_BANK] [--merge {kit,stream}]
+                                    [--bank-memory {mapped,resident}] [--allocator {keep,default}]
+                                    [--replica-journal-keep-mb REPLICA_JOURNAL_KEEP_MB]
+                                    [--journal-history {drop,keep,verified}] --slot SLOT --term
+                                    TERM [--replay-fold-timeout-s REPLAY_FOLD_TIMEOUT_S]
+
+options:
+  -h, --help            show this help message and exit
+  --run-object RUN_OBJECT
+  --etcd ETCD           comma-separated control store endpoints
+  --relay RELAY         relay endpoint this host uses (defaults to first sealed relay)
+  --relay-region RELAY_REGION
+  --cluster-dir CLUSTER_DIR
+                        cluster work directory containing prep_info.json / cluster_info.json
+  --root-pub ROOT_PUB   operator-provisioned root.pub strictly outside the work tree
+  --trust-root-sha256 TRUST_ROOT_SHA256
+                        pinned 64-hex SHA-256 fingerprint of root.pub
+  --host-key-dir HOST_KEY_DIR
+  --state-dir STATE_DIR
+                        durable storage every owner host can reach
+  --work-dir WORK_DIR
+  --threads THREADS
+  --status-period-s STATUS_PERIOD_S
+  --checkpoint-every-folds CHECKPOINT_EVERY_FOLDS
+                        write a slot checkpoint after this many folds (0 = not by count)
+  --checkpoint-every-s CHECKPOINT_EVERY_S
+                        write a slot checkpoint when folds are this many seconds old (0 = not by
+                        time)
+  --folds-per-pass FOLDS_PER_PASS
+                        experts one fold pass may fold before the worker advances its step and
+                        checkpoints (0 = every ready expert, as before)
+  --genesis-bank GENESIS_BANK
+                        directory of the run's first expert versions
+                        (mesh/runtime/expert_owner_host_genesis.py); required when the sealed
+                        profile names one, refused when it names none
+  --merge {kit,stream}  stream (the default): merge a fold's contributors one at a time, bit-
+                        identical to the kit's merge (mesh/runtime/expert_owner_host_merge.py),
+                        with far less memory per fold; kit: the kit's own merge
+  --bank-memory {mapped,resident}
+                        where the masters and codes of a slot's experts live: 'mapped' (files
+                        under --work-dir, released after every fold: an idle expert costs no
+                        process memory) or 'resident' (the process's memory, as before). The same
+                        fold results, bit for bit
+  --allocator {keep,default}
+                        keep (the default, Linux): slot workers keep large buffers instead of
+                        mapping and unmapping one per temporary, which halves a fold's processor
+                        time on x86_64 Linux; the worker then keeps its high-water memory.
+                        default: the C library's own settings
+  --replica-journal-keep-mb REPLICA_JOURNAL_KEEP_MB
+                        sealed journal-only replication: megabytes of journal files a holder keeps
+                        a slot after its own checkpoint covers them, for a standby that was away
+  --journal-history {drop,keep,verified}
+                        keep: never delete journal files a checkpoint covers (an auditor
+                        recomputing every fold needs them). verified: delete one only when the
+                        independent check has stated every version in it verified and every in-
+                        sync standby has compacted past it (expert_owner_host_verified.py); with
+                        no statement nothing is deleted
+  --slot SLOT
+  --term TERM
+  --replay-fold-timeout-s REPLAY_FOLD_TIMEOUT_S
 ```
 
 ### Expert owner host: `keygen`
@@ -2174,8 +2977,13 @@ options:
 `python -m mesh.guards.reference_worker`
 
 ```text
-usage: reference_worker.py [-h] --spool-root SPOOL_ROOT [--backend {synthetic,spark,mlx}]
-                           [--genesis-dir GENESIS_DIR] [--seed SEED] [--poll-s POLL_S]
+usage: reference_worker.py [-h] --spool-root SPOOL_ROOT
+                           [--backend {synthetic,native_cpu,spark,mlx}]
+                           [--genesis-dir GENESIS_DIR] [--work-dir WORK_DIR]
+                           [--corpus-seed-file CORPUS_SEED_FILE] [--cache-dir CACHE_DIR]
+                           [--threads THREADS] [--workers WORKERS] [--shard-index SHARD_INDEX]
+                           [--shard-count SHARD_COUNT] [--max-replay-steps MAX_REPLAY_STEPS]
+                           [--seed SEED] [--poll-s POLL_S]
                            [--synthetic-eval-noise SYNTHETIC_EVAL_NOISE] [--status-out STATUS_OUT]
                            [--once]
 
@@ -2198,22 +3006,51 @@ Backends
 
 ``synthetic``  the simulator's learner (`mesh.participant.backends.synthetic`): no model. Used by
     every test and simulator proof.
+``native_cpu``  the real CPU kit learner (`fine3_p2_e8_k2_d128_cpu`, `mesh.guards.spot_stack.RunStack`
+    + `PubFollower` + `CorpusBlocks`): constructs the exact run model and trunk partition from the
+    run's genesis export (`<work>/export/export_meta.json`), follows published fragment states from the
+    relays (digest-checked against committed records), loads verified corpus blocks for the offer's
+    granted window (`data_span`, `grant_ids`, or `interval`), runs `SparkBackend.step()` on the home's
+    host, and encodes the reference update with `TrunkLearner._build_offer`. Caches replayed windows
+    across all fragments and classes so one replay serves every fragment of a window.
 ``spark`` / ``mlx``  a real GPU learner. NOT IMPLEMENTED here: the command a deployment runs is
 
-        python -m mesh.guards.reference_worker --spool-root <dir shared with the homes>             --backend spark --node-volume <volume of an admitted reference identity>
+        python -m mesh.guards.reference_worker --spool-root <dir shared with the homes>             --backend spark --work-dir <run work dir> --corpus-seed-file <reader key>
 
-    and it needs, from the learner lanes: (1) a way to load the fragment states of a named base
-    version (the learner only keeps the current one; the relays keep absolute checkpoints every
-    few versions plus the update blobs between them), (2) a way to feed exactly the blocks of a
-    grant interval through the training step outside the live data loop, (3) the trunk learner's
-    encode of that window for one fragment. Until those exist this worker refuses such requests
-    with ``backend_not_implemented`` and the home leaves the check open (nobody is struck).
+    and what a GPU home needs beyond ``native_cpu`` (which already solves versioned published-state
+    caching via ``PubFollower``, verified granted-block loading via ``CorpusBlocks``, and exact window
+    recomputation via ``RunStack``):
+      (1) Spark GB10 CUDA: construct ``RunStack`` on ``cuda:0`` for ``fine3_p20_e96_k10_f7168`` with
+          ordered reduction kernels (~34.5 s/step -> ~13.8 min per 24-step window, so synchronous
+          small-cohort pre-merge screening needs either a short K-step prefix K=1..2 on a dedicated
+          GPU alongside an increased ``small_cohort_reference_timeout_ms``, or held-out ``loss_probe``
+          + norm screening synchronously with full-window verification asynchronously via
+          ``spot_validation``);
+      (2) Mac MLX: implement ``RunStack``'s ``reset_to`` / ``train_step`` / ``encode`` over the MLX
+          trainer bindings (``mesh.participant.backends.mlx``) with deterministic RNG and versioned
+          ``PubFollower`` cache in host RAM.
+    Until those GPU backends exist, ``spark`` and ``mlx`` refuse requests with
+    ``backend_not_implemented`` and the home leaves the check open (nobody is struck).
 
 options:
   -h, --help            show this help message and exit
   --spool-root SPOOL_ROOT
-  --backend {synthetic,spark,mlx}
+  --backend {synthetic,native_cpu,spark,mlx}
   --genesis-dir GENESIS_DIR
+  --work-dir WORK_DIR   native_cpu backend: run work directory on the home's host
+  --corpus-seed-file CORPUS_SEED_FILE
+                        native_cpu backend: 32-byte corpus reader seed file
+  --cache-dir CACHE_DIR
+                        native_cpu backend: published trunk version cache dir
+  --threads THREADS     native_cpu backend: torch CPU thread count
+  --workers WORKERS     parallel window-sharded OS worker processes (native_cpu)
+  --shard-index SHARD_INDEX
+                        internal: shard index 0..shard_count-1
+  --shard-count SHARD_COUNT
+                        internal: total shard count
+  --max-replay-steps MAX_REPLAY_STEPS
+                        native_cpu backend: optional cap on steps replayed per window (0 = full
+                        c_steps)
   --seed SEED
   --poll-s POLL_S
   --synthetic-eval-noise SYNTHETIC_EVAL_NOISE
@@ -2226,8 +3063,13 @@ options:
 ### Reference worker: `synthetic`
 
 ```text
-usage: reference_worker.py [-h] --spool-root SPOOL_ROOT [--backend {synthetic,spark,mlx}]
-                           [--genesis-dir GENESIS_DIR] [--seed SEED] [--poll-s POLL_S]
+usage: reference_worker.py [-h] --spool-root SPOOL_ROOT
+                           [--backend {synthetic,native_cpu,spark,mlx}]
+                           [--genesis-dir GENESIS_DIR] [--work-dir WORK_DIR]
+                           [--corpus-seed-file CORPUS_SEED_FILE] [--cache-dir CACHE_DIR]
+                           [--threads THREADS] [--workers WORKERS] [--shard-index SHARD_INDEX]
+                           [--shard-count SHARD_COUNT] [--max-replay-steps MAX_REPLAY_STEPS]
+                           [--seed SEED] [--poll-s POLL_S]
                            [--synthetic-eval-noise SYNTHETIC_EVAL_NOISE] [--status-out STATUS_OUT]
                            [--once]
 
@@ -2250,22 +3092,137 @@ Backends
 
 ``synthetic``  the simulator's learner (`mesh.participant.backends.synthetic`): no model. Used by
     every test and simulator proof.
+``native_cpu``  the real CPU kit learner (`fine3_p2_e8_k2_d128_cpu`, `mesh.guards.spot_stack.RunStack`
+    + `PubFollower` + `CorpusBlocks`): constructs the exact run model and trunk partition from the
+    run's genesis export (`<work>/export/export_meta.json`), follows published fragment states from the
+    relays (digest-checked against committed records), loads verified corpus blocks for the offer's
+    granted window (`data_span`, `grant_ids`, or `interval`), runs `SparkBackend.step()` on the home's
+    host, and encodes the reference update with `TrunkLearner._build_offer`. Caches replayed windows
+    across all fragments and classes so one replay serves every fragment of a window.
 ``spark`` / ``mlx``  a real GPU learner. NOT IMPLEMENTED here: the command a deployment runs is
 
-        python -m mesh.guards.reference_worker --spool-root <dir shared with the homes>             --backend spark --node-volume <volume of an admitted reference identity>
+        python -m mesh.guards.reference_worker --spool-root <dir shared with the homes>             --backend spark --work-dir <run work dir> --corpus-seed-file <reader key>
 
-    and it needs, from the learner lanes: (1) a way to load the fragment states of a named base
-    version (the learner only keeps the current one; the relays keep absolute checkpoints every
-    few versions plus the update blobs between them), (2) a way to feed exactly the blocks of a
-    grant interval through the training step outside the live data loop, (3) the trunk learner's
-    encode of that window for one fragment. Until those exist this worker refuses such requests
-    with ``backend_not_implemented`` and the home leaves the check open (nobody is struck).
+    and what a GPU home needs beyond ``native_cpu`` (which already solves versioned published-state
+    caching via ``PubFollower``, verified granted-block loading via ``CorpusBlocks``, and exact window
+    recomputation via ``RunStack``):
+      (1) Spark GB10 CUDA: construct ``RunStack`` on ``cuda:0`` for ``fine3_p20_e96_k10_f7168`` with
+          ordered reduction kernels (~34.5 s/step -> ~13.8 min per 24-step window, so synchronous
+          small-cohort pre-merge screening needs either a short K-step prefix K=1..2 on a dedicated
+          GPU alongside an increased ``small_cohort_reference_timeout_ms``, or held-out ``loss_probe``
+          + norm screening synchronously with full-window verification asynchronously via
+          ``spot_validation``);
+      (2) Mac MLX: implement ``RunStack``'s ``reset_to`` / ``train_step`` / ``encode`` over the MLX
+          trainer bindings (``mesh.participant.backends.mlx``) with deterministic RNG and versioned
+          ``PubFollower`` cache in host RAM.
+    Until those GPU backends exist, ``spark`` and ``mlx`` refuse requests with
+    ``backend_not_implemented`` and the home leaves the check open (nobody is struck).
 
 options:
   -h, --help            show this help message and exit
   --spool-root SPOOL_ROOT
-  --backend {synthetic,spark,mlx}
+  --backend {synthetic,native_cpu,spark,mlx}
   --genesis-dir GENESIS_DIR
+  --work-dir WORK_DIR   native_cpu backend: run work directory on the home's host
+  --corpus-seed-file CORPUS_SEED_FILE
+                        native_cpu backend: 32-byte corpus reader seed file
+  --cache-dir CACHE_DIR
+                        native_cpu backend: published trunk version cache dir
+  --threads THREADS     native_cpu backend: torch CPU thread count
+  --workers WORKERS     parallel window-sharded OS worker processes (native_cpu)
+  --shard-index SHARD_INDEX
+                        internal: shard index 0..shard_count-1
+  --shard-count SHARD_COUNT
+                        internal: total shard count
+  --max-replay-steps MAX_REPLAY_STEPS
+                        native_cpu backend: optional cap on steps replayed per window (0 = full
+                        c_steps)
+  --seed SEED
+  --poll-s POLL_S
+  --synthetic-eval-noise SYNTHETIC_EVAL_NOISE
+                        synthetic backend: standard deviation of the noise of one held-out
+                        evaluation, in gain units
+  --status-out STATUS_OUT
+  --once
+```
+
+### Reference worker: `native_cpu`
+
+```text
+usage: reference_worker.py [-h] --spool-root SPOOL_ROOT
+                           [--backend {synthetic,native_cpu,spark,mlx}]
+                           [--genesis-dir GENESIS_DIR] [--work-dir WORK_DIR]
+                           [--corpus-seed-file CORPUS_SEED_FILE] [--cache-dir CACHE_DIR]
+                           [--threads THREADS] [--workers WORKERS] [--shard-index SHARD_INDEX]
+                           [--shard-count SHARD_COUNT] [--max-replay-steps MAX_REPLAY_STEPS]
+                           [--seed SEED] [--poll-s POLL_S]
+                           [--synthetic-eval-noise SYNTHETIC_EVAL_NOISE] [--status-out STATUS_OUT]
+                           [--once]
+
+The trusted reference learner: answers the trunk homes' requests.
+
+    python -m mesh.guards.reference_worker --spool-root <dir> --backend synthetic         --genesis-dir <trunk genesis dir> --seed <run seed> [--status-out <file>] [--once]
+
+`--spool-root` holds one spool per trunk home (`<root>/<home>/req|res|done`, see
+`mesh.guards.reference_queue`); a directory that is itself a spool is served too.
+
+Request kinds
+
+``recompute_window`` (layer 4): recompute the update of one granted block window on one base
+    version of one fragment and class, with the SAME learner code a learner runs. The result is
+    the encoded update lane; the home compares it with what the learners sent.
+``loss_probe`` (layer 3): evaluate the held-out objective for a round's merged update and, on a
+    regression, for subsets of its contributors (bisection). See `mesh.guards.loss_probe_service`.
+
+Backends
+
+``synthetic``  the simulator's learner (`mesh.participant.backends.synthetic`): no model. Used by
+    every test and simulator proof.
+``native_cpu``  the real CPU kit learner (`fine3_p2_e8_k2_d128_cpu`, `mesh.guards.spot_stack.RunStack`
+    + `PubFollower` + `CorpusBlocks`): constructs the exact run model and trunk partition from the
+    run's genesis export (`<work>/export/export_meta.json`), follows published fragment states from the
+    relays (digest-checked against committed records), loads verified corpus blocks for the offer's
+    granted window (`data_span`, `grant_ids`, or `interval`), runs `SparkBackend.step()` on the home's
+    host, and encodes the reference update with `TrunkLearner._build_offer`. Caches replayed windows
+    across all fragments and classes so one replay serves every fragment of a window.
+``spark`` / ``mlx``  a real GPU learner. NOT IMPLEMENTED here: the command a deployment runs is
+
+        python -m mesh.guards.reference_worker --spool-root <dir shared with the homes>             --backend spark --work-dir <run work dir> --corpus-seed-file <reader key>
+
+    and what a GPU home needs beyond ``native_cpu`` (which already solves versioned published-state
+    caching via ``PubFollower``, verified granted-block loading via ``CorpusBlocks``, and exact window
+    recomputation via ``RunStack``):
+      (1) Spark GB10 CUDA: construct ``RunStack`` on ``cuda:0`` for ``fine3_p20_e96_k10_f7168`` with
+          ordered reduction kernels (~34.5 s/step -> ~13.8 min per 24-step window, so synchronous
+          small-cohort pre-merge screening needs either a short K-step prefix K=1..2 on a dedicated
+          GPU alongside an increased ``small_cohort_reference_timeout_ms``, or held-out ``loss_probe``
+          + norm screening synchronously with full-window verification asynchronously via
+          ``spot_validation``);
+      (2) Mac MLX: implement ``RunStack``'s ``reset_to`` / ``train_step`` / ``encode`` over the MLX
+          trainer bindings (``mesh.participant.backends.mlx``) with deterministic RNG and versioned
+          ``PubFollower`` cache in host RAM.
+    Until those GPU backends exist, ``spark`` and ``mlx`` refuse requests with
+    ``backend_not_implemented`` and the home leaves the check open (nobody is struck).
+
+options:
+  -h, --help            show this help message and exit
+  --spool-root SPOOL_ROOT
+  --backend {synthetic,native_cpu,spark,mlx}
+  --genesis-dir GENESIS_DIR
+  --work-dir WORK_DIR   native_cpu backend: run work directory on the home's host
+  --corpus-seed-file CORPUS_SEED_FILE
+                        native_cpu backend: 32-byte corpus reader seed file
+  --cache-dir CACHE_DIR
+                        native_cpu backend: published trunk version cache dir
+  --threads THREADS     native_cpu backend: torch CPU thread count
+  --workers WORKERS     parallel window-sharded OS worker processes (native_cpu)
+  --shard-index SHARD_INDEX
+                        internal: shard index 0..shard_count-1
+  --shard-count SHARD_COUNT
+                        internal: total shard count
+  --max-replay-steps MAX_REPLAY_STEPS
+                        native_cpu backend: optional cap on steps replayed per window (0 = full
+                        c_steps)
   --seed SEED
   --poll-s POLL_S
   --synthetic-eval-noise SYNTHETIC_EVAL_NOISE
@@ -2278,8 +3235,13 @@ options:
 ### Reference worker: `spark`
 
 ```text
-usage: reference_worker.py [-h] --spool-root SPOOL_ROOT [--backend {synthetic,spark,mlx}]
-                           [--genesis-dir GENESIS_DIR] [--seed SEED] [--poll-s POLL_S]
+usage: reference_worker.py [-h] --spool-root SPOOL_ROOT
+                           [--backend {synthetic,native_cpu,spark,mlx}]
+                           [--genesis-dir GENESIS_DIR] [--work-dir WORK_DIR]
+                           [--corpus-seed-file CORPUS_SEED_FILE] [--cache-dir CACHE_DIR]
+                           [--threads THREADS] [--workers WORKERS] [--shard-index SHARD_INDEX]
+                           [--shard-count SHARD_COUNT] [--max-replay-steps MAX_REPLAY_STEPS]
+                           [--seed SEED] [--poll-s POLL_S]
                            [--synthetic-eval-noise SYNTHETIC_EVAL_NOISE] [--status-out STATUS_OUT]
                            [--once]
 
@@ -2302,22 +3264,51 @@ Backends
 
 ``synthetic``  the simulator's learner (`mesh.participant.backends.synthetic`): no model. Used by
     every test and simulator proof.
+``native_cpu``  the real CPU kit learner (`fine3_p2_e8_k2_d128_cpu`, `mesh.guards.spot_stack.RunStack`
+    + `PubFollower` + `CorpusBlocks`): constructs the exact run model and trunk partition from the
+    run's genesis export (`<work>/export/export_meta.json`), follows published fragment states from the
+    relays (digest-checked against committed records), loads verified corpus blocks for the offer's
+    granted window (`data_span`, `grant_ids`, or `interval`), runs `SparkBackend.step()` on the home's
+    host, and encodes the reference update with `TrunkLearner._build_offer`. Caches replayed windows
+    across all fragments and classes so one replay serves every fragment of a window.
 ``spark`` / ``mlx``  a real GPU learner. NOT IMPLEMENTED here: the command a deployment runs is
 
-        python -m mesh.guards.reference_worker --spool-root <dir shared with the homes>             --backend spark --node-volume <volume of an admitted reference identity>
+        python -m mesh.guards.reference_worker --spool-root <dir shared with the homes>             --backend spark --work-dir <run work dir> --corpus-seed-file <reader key>
 
-    and it needs, from the learner lanes: (1) a way to load the fragment states of a named base
-    version (the learner only keeps the current one; the relays keep absolute checkpoints every
-    few versions plus the update blobs between them), (2) a way to feed exactly the blocks of a
-    grant interval through the training step outside the live data loop, (3) the trunk learner's
-    encode of that window for one fragment. Until those exist this worker refuses such requests
-    with ``backend_not_implemented`` and the home leaves the check open (nobody is struck).
+    and what a GPU home needs beyond ``native_cpu`` (which already solves versioned published-state
+    caching via ``PubFollower``, verified granted-block loading via ``CorpusBlocks``, and exact window
+    recomputation via ``RunStack``):
+      (1) Spark GB10 CUDA: construct ``RunStack`` on ``cuda:0`` for ``fine3_p20_e96_k10_f7168`` with
+          ordered reduction kernels (~34.5 s/step -> ~13.8 min per 24-step window, so synchronous
+          small-cohort pre-merge screening needs either a short K-step prefix K=1..2 on a dedicated
+          GPU alongside an increased ``small_cohort_reference_timeout_ms``, or held-out ``loss_probe``
+          + norm screening synchronously with full-window verification asynchronously via
+          ``spot_validation``);
+      (2) Mac MLX: implement ``RunStack``'s ``reset_to`` / ``train_step`` / ``encode`` over the MLX
+          trainer bindings (``mesh.participant.backends.mlx``) with deterministic RNG and versioned
+          ``PubFollower`` cache in host RAM.
+    Until those GPU backends exist, ``spark`` and ``mlx`` refuse requests with
+    ``backend_not_implemented`` and the home leaves the check open (nobody is struck).
 
 options:
   -h, --help            show this help message and exit
   --spool-root SPOOL_ROOT
-  --backend {synthetic,spark,mlx}
+  --backend {synthetic,native_cpu,spark,mlx}
   --genesis-dir GENESIS_DIR
+  --work-dir WORK_DIR   native_cpu backend: run work directory on the home's host
+  --corpus-seed-file CORPUS_SEED_FILE
+                        native_cpu backend: 32-byte corpus reader seed file
+  --cache-dir CACHE_DIR
+                        native_cpu backend: published trunk version cache dir
+  --threads THREADS     native_cpu backend: torch CPU thread count
+  --workers WORKERS     parallel window-sharded OS worker processes (native_cpu)
+  --shard-index SHARD_INDEX
+                        internal: shard index 0..shard_count-1
+  --shard-count SHARD_COUNT
+                        internal: total shard count
+  --max-replay-steps MAX_REPLAY_STEPS
+                        native_cpu backend: optional cap on steps replayed per window (0 = full
+                        c_steps)
   --seed SEED
   --poll-s POLL_S
   --synthetic-eval-noise SYNTHETIC_EVAL_NOISE
@@ -2330,8 +3321,13 @@ options:
 ### Reference worker: `mlx`
 
 ```text
-usage: reference_worker.py [-h] --spool-root SPOOL_ROOT [--backend {synthetic,spark,mlx}]
-                           [--genesis-dir GENESIS_DIR] [--seed SEED] [--poll-s POLL_S]
+usage: reference_worker.py [-h] --spool-root SPOOL_ROOT
+                           [--backend {synthetic,native_cpu,spark,mlx}]
+                           [--genesis-dir GENESIS_DIR] [--work-dir WORK_DIR]
+                           [--corpus-seed-file CORPUS_SEED_FILE] [--cache-dir CACHE_DIR]
+                           [--threads THREADS] [--workers WORKERS] [--shard-index SHARD_INDEX]
+                           [--shard-count SHARD_COUNT] [--max-replay-steps MAX_REPLAY_STEPS]
+                           [--seed SEED] [--poll-s POLL_S]
                            [--synthetic-eval-noise SYNTHETIC_EVAL_NOISE] [--status-out STATUS_OUT]
                            [--once]
 
@@ -2354,22 +3350,51 @@ Backends
 
 ``synthetic``  the simulator's learner (`mesh.participant.backends.synthetic`): no model. Used by
     every test and simulator proof.
+``native_cpu``  the real CPU kit learner (`fine3_p2_e8_k2_d128_cpu`, `mesh.guards.spot_stack.RunStack`
+    + `PubFollower` + `CorpusBlocks`): constructs the exact run model and trunk partition from the
+    run's genesis export (`<work>/export/export_meta.json`), follows published fragment states from the
+    relays (digest-checked against committed records), loads verified corpus blocks for the offer's
+    granted window (`data_span`, `grant_ids`, or `interval`), runs `SparkBackend.step()` on the home's
+    host, and encodes the reference update with `TrunkLearner._build_offer`. Caches replayed windows
+    across all fragments and classes so one replay serves every fragment of a window.
 ``spark`` / ``mlx``  a real GPU learner. NOT IMPLEMENTED here: the command a deployment runs is
 
-        python -m mesh.guards.reference_worker --spool-root <dir shared with the homes>             --backend spark --node-volume <volume of an admitted reference identity>
+        python -m mesh.guards.reference_worker --spool-root <dir shared with the homes>             --backend spark --work-dir <run work dir> --corpus-seed-file <reader key>
 
-    and it needs, from the learner lanes: (1) a way to load the fragment states of a named base
-    version (the learner only keeps the current one; the relays keep absolute checkpoints every
-    few versions plus the update blobs between them), (2) a way to feed exactly the blocks of a
-    grant interval through the training step outside the live data loop, (3) the trunk learner's
-    encode of that window for one fragment. Until those exist this worker refuses such requests
-    with ``backend_not_implemented`` and the home leaves the check open (nobody is struck).
+    and what a GPU home needs beyond ``native_cpu`` (which already solves versioned published-state
+    caching via ``PubFollower``, verified granted-block loading via ``CorpusBlocks``, and exact window
+    recomputation via ``RunStack``):
+      (1) Spark GB10 CUDA: construct ``RunStack`` on ``cuda:0`` for ``fine3_p20_e96_k10_f7168`` with
+          ordered reduction kernels (~34.5 s/step -> ~13.8 min per 24-step window, so synchronous
+          small-cohort pre-merge screening needs either a short K-step prefix K=1..2 on a dedicated
+          GPU alongside an increased ``small_cohort_reference_timeout_ms``, or held-out ``loss_probe``
+          + norm screening synchronously with full-window verification asynchronously via
+          ``spot_validation``);
+      (2) Mac MLX: implement ``RunStack``'s ``reset_to`` / ``train_step`` / ``encode`` over the MLX
+          trainer bindings (``mesh.participant.backends.mlx``) with deterministic RNG and versioned
+          ``PubFollower`` cache in host RAM.
+    Until those GPU backends exist, ``spark`` and ``mlx`` refuse requests with
+    ``backend_not_implemented`` and the home leaves the check open (nobody is struck).
 
 options:
   -h, --help            show this help message and exit
   --spool-root SPOOL_ROOT
-  --backend {synthetic,spark,mlx}
+  --backend {synthetic,native_cpu,spark,mlx}
   --genesis-dir GENESIS_DIR
+  --work-dir WORK_DIR   native_cpu backend: run work directory on the home's host
+  --corpus-seed-file CORPUS_SEED_FILE
+                        native_cpu backend: 32-byte corpus reader seed file
+  --cache-dir CACHE_DIR
+                        native_cpu backend: published trunk version cache dir
+  --threads THREADS     native_cpu backend: torch CPU thread count
+  --workers WORKERS     parallel window-sharded OS worker processes (native_cpu)
+  --shard-index SHARD_INDEX
+                        internal: shard index 0..shard_count-1
+  --shard-count SHARD_COUNT
+                        internal: total shard count
+  --max-replay-steps MAX_REPLAY_STEPS
+                        native_cpu backend: optional cap on steps replayed per window (0 = full
+                        c_steps)
   --seed SEED
   --poll-s POLL_S
   --synthetic-eval-noise SYNTHETIC_EVAL_NOISE
@@ -2512,6 +3537,157 @@ options:
   --bundle BUNDLE
 ```
 
+## Store recovery
+
+`python -m mesh.control.store_recovery`
+
+```text
+usage: store_recovery.py [-h] {mark,authorize,log} ...
+
+the control store after the loss of its voters' host
+
+positional arguments:
+  {mark,authorize,log}
+
+options:
+  -h, --help            show this help message and exit
+```
+
+### Store recovery: `mark`
+
+```text
+usage: store_recovery.py mark [-h] --run-dir RUN_DIR --etcd-endpoints ETCD_ENDPOINTS
+                              --content-revision CONTENT_REVISION --bump-revision BUMP_REVISION
+
+options:
+  -h, --help            show this help message and exit
+  --run-dir RUN_DIR     the directory with run-object.cbor and the signed cluster genesis
+  --etcd-endpoints ETCD_ENDPOINTS
+                        client addresses of the RESTORED voters, comma separated
+  --content-revision CONTENT_REVISION
+  --bump-revision BUMP_REVISION
+```
+
+### Store recovery: `authorize`
+
+```text
+usage: store_recovery.py authorize [-h] --run-dir RUN_DIR --etcd-endpoints ETCD_ENDPOINTS
+                                   --operator-key OPERATOR_KEY
+                                   [--last-lost-head-seq LAST_LOST_HEAD_SEQ]
+                                   [--last-lost-revision LAST_LOST_REVISION]
+
+options:
+  -h, --help            show this help message and exit
+  --run-dir RUN_DIR     the directory with run-object.cbor and the signed cluster genesis
+  --etcd-endpoints ETCD_ENDPOINTS
+                        client addresses of the RESTORED voters, comma separated
+  --operator-key OPERATOR_KEY
+                        file with the operator's 32-byte key (raw or 64 hex): the key sealed in
+                        legacy_trunk_home.halt_resume_pubkey
+  --last-lost-head-seq LAST_LOST_HEAD_SEQ
+                        the last head given up (default: one above the restored head: a head
+                        nobody that survived has seen)
+  --last-lost-revision LAST_LOST_REVISION
+                        the last store revision given up (default: the store's revision now, which
+                        the restore raised)
+```
+
+### Store recovery: `log`
+
+```text
+usage: store_recovery.py log [-h] --run-dir RUN_DIR --etcd-endpoints ETCD_ENDPOINTS
+
+options:
+  -h, --help            show this help message and exit
+  --run-dir RUN_DIR     the directory with run-object.cbor and the signed cluster genesis
+  --etcd-endpoints ETCD_ENDPOINTS
+                        client addresses of the RESTORED voters, comma separated
+```
+
+## Store replica
+
+`ops/launch/fine3/store_replica.py`
+
+```text
+usage: store_replica.py [-h] {add,argv,status,restore,snapshot} ...
+
+A non-voting replica of the control store on another host, and the restore of the voters from it.
+
+positional arguments:
+  {add,argv,status,restore,snapshot}
+
+options:
+  -h, --help            show this help message and exit
+```
+
+### Store replica: `add`
+
+```text
+usage: store_replica.py add [-h] --endpoints ENDPOINTS --peer-url PEER_URL
+
+options:
+  -h, --help            show this help message and exit
+  --endpoints ENDPOINTS
+  --peer-url PEER_URL
+```
+
+### Store replica: `argv`
+
+```text
+usage: store_replica.py argv [-h] --voter-argv-json VOTER_ARGV_JSON --name NAME --data-dir
+                             DATA_DIR --client-url CLIENT_URL --peer-url PEER_URL
+
+options:
+  -h, --help            show this help message and exit
+  --voter-argv-json VOTER_ARGV_JSON
+  --name NAME
+  --data-dir DATA_DIR
+  --client-url CLIENT_URL
+  --peer-url PEER_URL
+```
+
+### Store replica: `status`
+
+```text
+usage: store_replica.py status [-h] --endpoints ENDPOINTS --replica-url REPLICA_URL
+
+options:
+  -h, --help            show this help message and exit
+  --endpoints ENDPOINTS
+  --replica-url REPLICA_URL
+```
+
+### Store replica: `restore`
+
+```text
+usage: store_replica.py restore [-h] --etcdctl ETCDCTL [--from SRC] [--from-snapshot SNAP] --token
+                                TOKEN --voter name=peer_url=data_dir
+                                [--bump-revision BUMP_REVISION]
+
+options:
+  -h, --help            show this help message and exit
+  --etcdctl ETCDCTL
+  --from SRC
+  --from-snapshot SNAP
+  --token TOKEN
+  --voter name=peer_url=data_dir
+  --bump-revision BUMP_REVISION
+                        raise the restored store's revision by this much and mark it compacted (0:
+                        not at all)
+```
+
+### Store replica: `snapshot`
+
+```text
+usage: store_replica.py snapshot [-h] --etcdctl ETCDCTL --endpoint ENDPOINT --out OUT
+
+options:
+  -h, --help           show this help message and exit
+  --etcdctl ETCDCTL
+  --endpoint ENDPOINT
+  --out OUT
+```
+
 ## Simulator
 
 `python -m mesh.sim`
@@ -2552,10 +3728,18 @@ usage: sim run [-h] [--learners LEARNERS] [--shape SHAPE] [--mix MIX] [--churn C
                [--profile PROFILE] [--expected-learners EXPECTED_LEARNERS] [--proof-run]
                [--control-store-heartbeat-ms CONTROL_STORE_HEARTBEAT_MS]
                [--control-store-election-timeout-ms CONTROL_STORE_ELECTION_TIMEOUT_MS]
+               [--sealed-t-hb-max-ms SEALED_T_HB_MAX_MS]
+               [--sealed-rpc-submit-deadline-ms SEALED_RPC_SUBMIT_DEADLINE_MS]
+               [--store-standby-peer-url STORE_STANDBY_PEER_URL]
+               [--stack-dump-labels STACK_DUMP_LABELS] [--stop-hold-file STOP_HOLD_FILE]
+               [--stack-sample-labels STACK_SAMPLE_LABELS]
+               [--corpus-auth-workers CORPUS_AUTH_WORKERS]
                [--control-store-gomemlimit CONTROL_STORE_GOMEMLIMIT]
-               [--native-kernels NATIVE_KERNELS] [--placement {spec_hosts,one_host,relay_bench}]
+               [--native-kernels NATIVE_KERNELS]
+               [--placement {spec_hosts,one_host,relay_bench,spec_hosts_r16,spec_hosts_cv}]
                [--service-cores SERVICE_CORES] [--load-cores LOAD_CORES] [--bench-single-relay]
-               [--join-ramp-s JOIN_RAMP_S]
+               [--wan-regions WAN_REGIONS] [--wan-proxy-cores WAN_PROXY_CORES]
+               [--wan-host-cores WAN_HOST_CORES] [--wan-role-pins] [--join-ramp-s JOIN_RAMP_S]
 
 options:
   -h, --help            show this help message and exit
@@ -2615,6 +3799,32 @@ options:
   --control-store-election-timeout-ms CONTROL_STORE_ELECTION_TIMEOUT_MS
                         Host fixture: raft election timeout of the one-host control store voters
                         (0 = 500 ms, as always)
+  --sealed-t-hb-max-ms SEALED_T_HB_MAX_MS
+                        Seal timing.T_hb_max to this instead of the stage-1 layout's 15000 (0 =
+                        the layout's value, as always); for runs with control store voters in
+                        several regions
+  --sealed-rpc-submit-deadline-ms SEALED_RPC_SUBMIT_DEADLINE_MS
+                        Seal limits.rpc_submit_deadline_ms to this instead of the stage-1 layout's
+                        5000 (0 = the layout's value)
+  --store-standby-peer-url STORE_STANDBY_PEER_URL
+                        Host fixture, with a store recovery profile (_sr): the peer address of the
+                        control store's non-voting standby, sealed as
+                        relay_tier_policy.store_recovery.standby_peer_urls
+  --stack-dump-labels STACK_DUMP_LABELS
+                        Diagnosis fixture: comma-separated process labels (canon-origin, relay-0,
+                        ...) started so that SIGABRT writes every thread's stack to the process's
+                        log
+  --stop-hold-file STOP_HOLD_FILE
+                        Driver fixture: before the cluster is stopped, wait (at most 90 s) until
+                        this file exists: the driver makes it when its audit of the control store
+                        has read what it needs
+  --stack-sample-labels STACK_SAMPLE_LABELS
+                        Diagnosis fixture: comma-separated process labels started under
+                        mesh.sim.stack_sampler (stacks of all threads, sampled when the driver
+                        asks; the process goes on)
+  --corpus-auth-workers CORPUS_AUTH_WORKERS
+                        Host fixture: the corpus servers' own --auth-workers (0 = their default of
+                        8, as always); for runs with control store voters in several regions
   --control-store-gomemlimit CONTROL_STORE_GOMEMLIMIT
                         Host fixture: Go memory limit of each control store voter (empty =
                         1024MiB, as always)
@@ -2622,7 +3832,7 @@ options:
                         Comma-separated native kernels to SEAL into the run object (wire_auth,
                         trunk_merge, head_export), pinned to the hash of the tree's installed
                         library; empty seals none
-  --placement {spec_hosts,one_host,relay_bench}
+  --placement {spec_hosts,one_host,relay_bench,spec_hosts_r16,spec_hosts_cv}
                         Sealed with the profile: host counts of the specification, or every
                         trusted process on one host
   --service-cores SERVICE_CORES
@@ -2631,6 +3841,17 @@ options:
                         Host-local: cores for simulated learner processes, e.g. 42-47
   --bench-single-relay  Host fixture for the single-relay load bench: every simulated learner uses
                         relay 0 for its session, grants and trunk
+  --wan-regions WAN_REGIONS
+                        Host fixture (simulator only): put the trusted processes in four regions
+                        with a delay proxy on every link between sites; see
+                        ops/launch/fine3/wan_shim/plan.py (empty = no proxy, as always)
+  --wan-proxy-cores WAN_PROXY_CORES
+                        Host-local: cores for the delay proxies of --wan-regions
+  --wan-host-cores WAN_HOST_CORES
+                        Host-local, with --wan-regions: four core sets separated by ';', one per
+                        modelled host; each trusted process is confined to the set of its host
+  --wan-role-pins       With --wan-host-cores: every trusted process gets cpus of its own inside
+                        its host's set
   --join-ramp-s JOIN_RAMP_S
                         Spread of first joins in seconds (default: the simulator's own rule)
 ```
@@ -2658,10 +3879,18 @@ usage: sim smoke [-h] [--learners LEARNERS] [--shape SHAPE] [--mix MIX] [--churn
                  [--expected-learners EXPECTED_LEARNERS] [--proof-run]
                  [--control-store-heartbeat-ms CONTROL_STORE_HEARTBEAT_MS]
                  [--control-store-election-timeout-ms CONTROL_STORE_ELECTION_TIMEOUT_MS]
+                 [--sealed-t-hb-max-ms SEALED_T_HB_MAX_MS]
+                 [--sealed-rpc-submit-deadline-ms SEALED_RPC_SUBMIT_DEADLINE_MS]
+                 [--store-standby-peer-url STORE_STANDBY_PEER_URL]
+                 [--stack-dump-labels STACK_DUMP_LABELS] [--stop-hold-file STOP_HOLD_FILE]
+                 [--stack-sample-labels STACK_SAMPLE_LABELS]
+                 [--corpus-auth-workers CORPUS_AUTH_WORKERS]
                  [--control-store-gomemlimit CONTROL_STORE_GOMEMLIMIT]
-                 [--native-kernels NATIVE_KERNELS] [--placement {spec_hosts,one_host,relay_bench}]
+                 [--native-kernels NATIVE_KERNELS]
+                 [--placement {spec_hosts,one_host,relay_bench,spec_hosts_r16,spec_hosts_cv}]
                  [--service-cores SERVICE_CORES] [--load-cores LOAD_CORES] [--bench-single-relay]
-                 [--join-ramp-s JOIN_RAMP_S]
+                 [--wan-regions WAN_REGIONS] [--wan-proxy-cores WAN_PROXY_CORES]
+                 [--wan-host-cores WAN_HOST_CORES] [--wan-role-pins] [--join-ramp-s JOIN_RAMP_S]
 
 options:
   -h, --help            show this help message and exit
@@ -2721,6 +3950,32 @@ options:
   --control-store-election-timeout-ms CONTROL_STORE_ELECTION_TIMEOUT_MS
                         Host fixture: raft election timeout of the one-host control store voters
                         (0 = 500 ms, as always)
+  --sealed-t-hb-max-ms SEALED_T_HB_MAX_MS
+                        Seal timing.T_hb_max to this instead of the stage-1 layout's 15000 (0 =
+                        the layout's value, as always); for runs with control store voters in
+                        several regions
+  --sealed-rpc-submit-deadline-ms SEALED_RPC_SUBMIT_DEADLINE_MS
+                        Seal limits.rpc_submit_deadline_ms to this instead of the stage-1 layout's
+                        5000 (0 = the layout's value)
+  --store-standby-peer-url STORE_STANDBY_PEER_URL
+                        Host fixture, with a store recovery profile (_sr): the peer address of the
+                        control store's non-voting standby, sealed as
+                        relay_tier_policy.store_recovery.standby_peer_urls
+  --stack-dump-labels STACK_DUMP_LABELS
+                        Diagnosis fixture: comma-separated process labels (canon-origin, relay-0,
+                        ...) started so that SIGABRT writes every thread's stack to the process's
+                        log
+  --stop-hold-file STOP_HOLD_FILE
+                        Driver fixture: before the cluster is stopped, wait (at most 90 s) until
+                        this file exists: the driver makes it when its audit of the control store
+                        has read what it needs
+  --stack-sample-labels STACK_SAMPLE_LABELS
+                        Diagnosis fixture: comma-separated process labels started under
+                        mesh.sim.stack_sampler (stacks of all threads, sampled when the driver
+                        asks; the process goes on)
+  --corpus-auth-workers CORPUS_AUTH_WORKERS
+                        Host fixture: the corpus servers' own --auth-workers (0 = their default of
+                        8, as always); for runs with control store voters in several regions
   --control-store-gomemlimit CONTROL_STORE_GOMEMLIMIT
                         Host fixture: Go memory limit of each control store voter (empty =
                         1024MiB, as always)
@@ -2728,7 +3983,7 @@ options:
                         Comma-separated native kernels to SEAL into the run object (wire_auth,
                         trunk_merge, head_export), pinned to the hash of the tree's installed
                         library; empty seals none
-  --placement {spec_hosts,one_host,relay_bench}
+  --placement {spec_hosts,one_host,relay_bench,spec_hosts_r16,spec_hosts_cv}
                         Sealed with the profile: host counts of the specification, or every
                         trusted process on one host
   --service-cores SERVICE_CORES
@@ -2737,6 +3992,17 @@ options:
                         Host-local: cores for simulated learner processes, e.g. 42-47
   --bench-single-relay  Host fixture for the single-relay load bench: every simulated learner uses
                         relay 0 for its session, grants and trunk
+  --wan-regions WAN_REGIONS
+                        Host fixture (simulator only): put the trusted processes in four regions
+                        with a delay proxy on every link between sites; see
+                        ops/launch/fine3/wan_shim/plan.py (empty = no proxy, as always)
+  --wan-proxy-cores WAN_PROXY_CORES
+                        Host-local: cores for the delay proxies of --wan-regions
+  --wan-host-cores WAN_HOST_CORES
+                        Host-local, with --wan-regions: four core sets separated by ';', one per
+                        modelled host; each trusted process is confined to the set of its host
+  --wan-role-pins       With --wan-host-cores: every trusted process gets cpus of its own inside
+                        its host's set
   --join-ramp-s JOIN_RAMP_S
                         Spread of first joins in seconds (default: the simulator's own rule)
 ```

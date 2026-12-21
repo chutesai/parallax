@@ -30,7 +30,9 @@ def _servicer(run_object, exc):
 def _call(sv, caplog):
     with caplog.at_level(logging.WARNING, logger=DS.__name__):
         out = sv._safe_evaluate("DynSession", "Heartbeat", b"", 1e18)
-    return out, [r for r in caplog.records if r.name == DS.__name__]
+    # the operations lane counts every refusal in one more line of the same logger ("OPS_SAID ..."): its count,
+    # not the refusal line whose level these tests are about (the same repair as the store outage test, 35cd1bf5b)
+    return out, [r for r in caplog.records if r.name == DS.__name__ and not r.getMessage().startswith("OPS_SAID ")]
 
 
 def test_sealed_a_store_request_that_was_not_served_is_one_warning_line(caplog):
@@ -65,7 +67,7 @@ def _service_line(run_object, exc, caplog):
             raise exc
         except Exception as caught:
             rt._service_store_trouble(("grants", "members-proj"), caught)
-    return [r for r in caplog.records if r.name == RT.__name__]
+    return [r for r in caplog.records if r.name == RT.__name__ and not r.getMessage().startswith("OPS_SAID ")]
 
 
 def test_sealed_an_elected_service_turn_that_met_a_broken_store_connection_is_one_warning_line(caplog):

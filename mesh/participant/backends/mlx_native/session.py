@@ -41,6 +41,16 @@ def without_allocator_cache(function):
     return call
 
 
+def _allocator_cache_cap(effective_fast):
+    """GiB of freed buffers the device allocator may keep: the learner's own choice if it made one
+    (mesh/participant/local_options.py), else what it always was."""
+    from mesh.participant import local_options
+    chosen = int(local_options.get('mlx_allocator_cache_gib'))
+    if chosen >= 0:
+        return chosen
+    return 8 if effective_fast else None
+
+
 def _clear_step_weight_caches():
     """Clear derived read-only quantized/BF16 weight caches (never mutates params)."""
     from . import head_fast_metal, head_i8_metal, nax_grouped_experts, nax_i8_dense
@@ -143,7 +153,7 @@ class ResidentSession:
             preflight_environment()
         import mlx.core as mx
         if use_dev:
-            configure_resident_device(mx, cache_cap_gib=8 if effective_fast else None)
+            configure_resident_device(mx, cache_cap_gib=_allocator_cache_cap(effective_fast))
         import numpy as np
         from .codec import pair8_bytes
         from mesh.runtime.federated_relora_state import federated_expert_state_checksum
@@ -217,7 +227,12 @@ class ResidentSession:
             require(beta.dtype == 'float32' and beta.shape == (n_experts,), 'initializer router state differs')
             model.beta[layer] = to_device(beta)
             mx.eval(model.params, model.beta)
+            # The per-expert arrays this layer was stacked from are free now; without this the
+            # allocator keeps them for reuse (up to its cap) while the next layers are built.
+            del words, factors
+            mx.clear_cache()
         optimizer_state = read_optimizer(specs, recipe)
+        mx.clear_cache()
         return cls(model=model, authority=authority, recipe=recipe, optimizer_state=optimizer_state,
                    expert_metadata=metadata, warm=warm, counters=counters, accumulation=accumulation,
                    optimized_recipe=optimized_recipe, ordered_reductions=ordered_reductions,
@@ -258,7 +273,7 @@ class ResidentSession:
             preflight_environment()
         import mlx.core as mx
         if self._configure_device:
-            configure_resident_device(mx, cache_cap_gib=8 if effective_fast else None)
+            configure_resident_device(mx, cache_cap_gib=_allocator_cache_cap(effective_fast))
         frozen.validate(model.c, allow_optimized_shapes=bool(optimized_recipe or allow_family_config))
         self.config = deepcopy(model.c)
         self.pattern = str(self.config['hybrid_override_pattern'])
@@ -374,8 +389,19 @@ class ResidentSession:
         accepted = False
         self._active = True
         callback = boundary
+        forward_layers, forwards = len(self.pattern), [0]
+        drop_row_planes = bool(getattr(self, 'optimized_recipe', False))
         def boundary(phase):
             self._phase, self._last_boundary_ns = phase, time.monotonic_ns()
+            if drop_row_planes and phase == 'forward':
+                forwards[0] += 1
+                if forwards[0] == forward_layers:
+                    # The last layer's forward is done: the row planes of the dense weights (the
+                    # forward's int8 copies) are not read again unless a backward re-runs a
+                    # product, which rebuilds the same plane.  The head and the first backward
+                    # steps are where the step's memory peaks.
+                    from . import nax_i8_dense
+                    nax_i8_dense.clear_dense_row_planes()
             callback(phase)
         emit_price = getattr(self, '_emit_price_boundaries', False)
         fused_accum = getattr(self, '_fused_accumulate', False)
@@ -525,7 +551,13 @@ class ResidentSession:
                         self.window = GradientWindow(window.count) if committed else window
                         self._rng = next_rng
                         self.warm['restart_book']['rng'] = next_rng_bytes
-                        if committed and dense_mod is not None:
+                        if dense_mod is not None:
+                            # Every microbatch, not only the one that commits: the derived weight
+                            # planes (int8 and BF16 copies of the masters, 8.6 GiB at the launch
+                            # shape) are exact functions of masters that do not change inside an
+                            # accumulation window, so the next microbatch rebuilds the same bytes.
+                            # Kept across microbatches they sit beside the gradient window while
+                            # the next forward retains its activations.
                             _clear_step_weight_caches()
                         if not defer_warm or committed:
                             self._refresh_warm()
@@ -565,6 +597,9 @@ class ResidentSession:
         import mlx.core as mx
         hybrid, driver = load_research('hybrid'), load_research('staged_backward')
         inputs, labels, mask = documents.arrays()
+        from .batches import fold_into_vocabulary
+        inputs, labels = fold_into_vocabulary(inputs, labels, mask, vocab_size=self.config['vocab_size'],
+                                              corpus_vocab=documents.tokens.vocab)
         total, summed, samples, counts, loss = documents.tokens.actual_tokens, {}, {}, {}, 0.
         owner = getattr(self, 'owner', None) if dense_owner is None else dense_owner
         if owner is not None and owner.execution is None:

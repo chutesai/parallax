@@ -44,6 +44,7 @@ from mesh.control import (
     txn as T,
 )
 from mesh.control import head_sections as _head_sections
+from mesh.control import store_recovery as _store_recovery
 from mesh.control.client import (
     AmbiguousCommit,
     Compacted,
@@ -89,6 +90,16 @@ class _HandoffSourceAdvanced(Exception):
     """A complete handoff or departure source arrived before T43 allocated its journal."""
 
 
+def head_blob_gc_enabled(run_object) -> bool:
+    """Whether the heads service collects the head blobs it no longer serves: a sealed relay tier policy
+    decides; MESH_RELAY_BLOB_GC is read only by a relay without one (design ruling: the variable used to
+    switch the sealed collection off)."""
+    if isinstance(run_object, dict) and isinstance(run_object.get("relay_tier_policy"), dict):
+        return True
+    raw = os.environ.get("MESH_RELAY_BLOB_GC")
+    return raw is not None and raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 class MeteredControlStore(EtcdControlStore):
     """Count mutating transaction and KeepAlive requests, including failures."""
 
@@ -96,6 +107,23 @@ class MeteredControlStore(EtcdControlStore):
         super().__init__(*args, **kwargs)
         self.budget_lock = threading.Lock()
         self.budget_counts = {"txn": 0, "keepalive": 0}
+        # Sealed relay_tier_policy.wide_area.store_home_s (None: as before, the endpoint that answered last
+        # stays first for good): the configured order, and since when another endpoint than its first is used.
+        self.home_after_s: float | None = None
+        self._home_order = list(self.endpoints)
+        self._away_since: float | None = None
+
+    def _go_home_if_due(self) -> None:
+        """Voters in several regions: the endpoint list is given nearest first. One failed call moved a far
+        voter to the front and every later call paid its distance until IT failed. With the sealed time the
+        configured order is tried again after that long (a first endpoint that still fails costs one attempt)."""
+        if self.home_after_s is None or self._away_since is None:
+            return
+        if time.monotonic() - self._away_since >= self.home_after_s:
+            with self._lock:
+                if set(self._home_order) == set(self.endpoints):
+                    self.endpoints = list(self._home_order)
+                self._away_since = None
 
     def _accept_cluster(self, endpoint, cluster_id):
         accepted = super()._accept_cluster(endpoint, cluster_id)
@@ -117,6 +145,8 @@ class MeteredControlStore(EtcdControlStore):
         trace = getattr(self, "trace", None)
         scope = trace.stage("etcd", path=path, mutating=kwargs.get("mutating", False)) if trace is not None and trace.fd is not None else nullcontext()
         recovery = getattr(self, "recovery", None)
+        if kwargs.get("endpoints") is None:
+            self._go_home_if_due()
         try:
             with scope:
                 result = super()._post(path, body, **kwargs)
@@ -135,6 +165,9 @@ class MeteredControlStore(EtcdControlStore):
                 # move it off a dead voter, preserving A7-01 cluster quarantine.
                 if endpoint in self.endpoints:
                     self.endpoints = [endpoint, *(e for e in self.endpoints if e != endpoint)]
+                    if self.home_after_s is not None and self._home_order and endpoint != self._home_order[0]:
+                        if self._away_since is None:
+                            self._away_since = time.monotonic()
         return result
 
     def budget_sample(self):
@@ -1294,7 +1327,7 @@ class RelayRuntime:
         from mesh.runtime.backbone.tls import set_sealed_transport_security
         set_sealed_transport_security(self.ro)
         from mesh.control import replay as _replay_sealed
-        _replay_sealed.set_sealed_archive_prune_from_run(self.ro)   # sealed services_archive_prune_retain_revs
+        _replay_sealed.set_sealed_archive_prune_from_run(self.ro, state_dir=config.state_dir)   # sealed services_archive_prune_retain_revs; grants_terminal_prune_retain_revs writes its archive here
         from mesh.control.liveness import RenewalSelection
         self.renewal_selection = RenewalSelection(self.plan)
         from .config import configure_thread_scheduling
@@ -1311,6 +1344,13 @@ class RelayRuntime:
             expected_cluster_id=int(self.plan.cluster_genesis["etcd_cluster_id"], 16),
         )
         self.store.trace = self.trace
+        from mesh.control import wide_area as _wide_area_store
+        _attempt_ms = _wide_area_store.value(self.ro, "store_attempt_ms")
+        if _attempt_ms is not None:
+            self.store.attempt_timeout = _attempt_ms / 1000.0
+        _home_s = _wide_area_store.value(self.ro, "store_home_s")
+        if _home_s is not None:
+            self.store.home_after_s = float(_home_s)
         _tier = self.ro.get("relay_tier_policy") if isinstance(self.ro.get("relay_tier_policy"), dict) else {}
         if _tier.get("follow_store_members") is True:
             # Sealed: the control store's own member list, not the list this relay was started
@@ -1324,7 +1364,7 @@ class RelayRuntime:
             _vs.follow_if_sealed(self.store, self.ro)
         # C-RC2-51 uses the sealed N-30 cap, not T_stale or a new grace period.
         retry_window = self.ro["limits"]["store_retry_max_ms"] / 1000
-        self.store.recovery = StoreRecovery(retry_window, self.announce_down)
+        self.store.recovery = self._new_store_recovery(retry_window)
         self.heartbeat_projection = CommittedProjection(retry_window)
         from .head_sources import HeadSources
 
@@ -1564,6 +1604,8 @@ class RelayRuntime:
             member_api_deadline_ms=self.ro["limits"]["member_api_deadline_ms"],
             supported_policy_versions=(self.ro["v"],),
         )
+        # sealed relay_tier_policy.store_recovery: the voter list is built with the one sealed standby set aside
+        self.quorum.store_recovery = self.ro if _store_recovery.policy(self.ro) is not None else None
         from .head_sources import RelayHeadAcceptor, CurrentHead
         from .projection import EligibleRelayReader
         from mesh.control.relay_sessions import CertifiedRelayRoles
@@ -1578,6 +1620,8 @@ class RelayRuntime:
             initial_relay_set_env=self.initial_relay_set_env, acceptor=self.acceptor)
         from mesh.control import relay_memo as _relay_memo
         _relay_memo.activate(self.ro, self.current_sources)     # sealed relay_tier_policy.pure_memo; absent: nothing
+        from mesh.control import relay_capacity as _relay_capacity
+        self._relay_capacity_applied = _relay_capacity.activate(self.ro)     # sealed relay_tier_policy.relay_capacity; absent: nothing
         self.certified_roles = CertifiedRelayRoles(self.current_sources)
         self.eligible_relays = EligibleRelayReader(self.store, self.current_sources, self.certified_roles,
             peer_record=self._current_peer_record)
@@ -1602,6 +1646,8 @@ class RelayRuntime:
                 admission_store=self.learner_admission_store,
                 clock=self.clock,
             )
+            # sealed attestation / learner_protection: where this relay reads signed releases from
+            self.learner_vouch_publisher.attestation_release_dir = getattr(config, "attestation_release_dir", None)
             _vouch_ms = int(self.learner_vouch_publisher.policy["vouch_period_ms"])
             self._learner_vouch_batch_window_s = min(0.15, max(0.02, _vouch_ms / 1000.0 / 20.0))
             self.learner_verifier = _LT.LearnerAuthVerifier(
@@ -1780,6 +1826,8 @@ class RelayRuntime:
         if admit_raw is not None and not isinstance(admit_raw, bytes):
             raise DynError(D.RECORD_REJECTED, "invalid admission_record bytes")
         composer_count = max(1, min(64, int(body.get("composer_count", 1) or 1)))
+        from mesh.control import attestation_service as _att
+        _att.relay_offer(pub, ctx.participant_id, body)   # sealed attestation only: a renewal with the heartbeat
         # Validate subject against RPC caller BEFORE claiming the session pointer (N13).
         leaf = pub.handle_heartbeat(
             hb_raw,
@@ -1834,6 +1882,7 @@ class RelayRuntime:
             "composer_base": int(cbase),
             "composer_count": int(ccount),
         }
+        reply.update(_att.relay_reply(pub, ctx.participant_id))
         if "rotation" in (self.ro.get("validator_quorum") or {}):
             # Sealed validator rotation: the signed links from the sealed validator set to the newest one.
             # The learner verifies each from the sealed set; this relay is only the carrier.
@@ -2163,7 +2212,12 @@ class RelayRuntime:
                 except StoreUnavailable as unavailable:
                     raise DynError(D.RETRY_UNAVAILABLE, str(unavailable)) from None
                 if receipt is None:
-                    raise
+                    # No committed genesis yet. An expired first record is acceptable only when every relay
+                    # whose first record expired has issued a live newer one on its own host with its own key
+                    # (mesh/control/relay_first_record.py); absent that, refused as before.
+                    from mesh.control import relay_first_record as _rfr
+                    if not _rfr.genesis_stand_ins_live(self.store, self.binding, list(self.genesis_relays.values()), self.trust):
+                        raise
                 # C-RC2-12/16: only committed genesis may replay expired peer bytes.
                 # install_all verifies the unchanged payload hash against its receipt.
                 relay_rows = genesis_rows(
@@ -2343,7 +2397,17 @@ class RelayRuntime:
                 # floor is behind. It wakes this relay's head observer (which fetches and
                 # adopts the committed head) and waits; it never stops the relay.
                 behind_floor_retry=sealed_retry,
-                on_behind=self._head_changed.set if sealed_retry else None)
+                on_behind=self._head_changed.set if sealed_retry else None,
+                # Sealed relay_tier_policy.sidecar_admission_gate: the sidecar serves in full only the
+                # learners whose admission this relay verified (its live learner-tier sessions).
+                admitted_source=self._sidecar_admitted_rows)
+
+    def _sidecar_admitted_rows(self):
+        from mesh.discovery import admitted as _admitted
+        pub = getattr(self, "learner_vouch_publisher", None)
+        if pub is None:
+            return []
+        return _admitted.rows_from_session_entries(pub.table.snapshot_entries())
 
     def request_sidecar_start(self):
         """Use the sole observer task for late certification, one attempt at a time.
@@ -2363,8 +2427,34 @@ class RelayRuntime:
             raise DynError(D.RETRY_UNAVAILABLE, "certified sidecar still stopping")
         self.sidecar = None
 
+    def _new_store_recovery(self, retry_window):
+        """The relay's store-loss latch. EVERY run (design ruling 3 with the blackout lane's approval: a
+        defect fix, not a policy, so no sealed key selects it): the loss of the control store for the retry
+        window is not the end of this process for its learners. Heartbeats are refused while the store is away
+        and are served again from the first store reply; whether a heartbeat is then answered is the ordinary
+        rule's (a stale committed head still refuses it, HEAD_STALE, until a head is fresh). Before, the latch
+        was ended only with ``relay_tier_policy.blackout_reentry`` sealed: without it a relay that had lost the
+        store for ``limits.store_retry_max_ms`` refused every heartbeat until it was started again."""
+        return StoreRecovery(retry_window, self.announce_down, recoverable=True, back=self._announce_store_back)
+
     def announce_down(self):
+        # Every read below has a default: this is also called on a relay that is being stopped, or that never
+        # finished starting, and nothing here may keep the terminal notice from being written then.
+        recovery = getattr(getattr(self, "store", None), "recovery", None)
+        stopping = any(flag is not None and flag.is_set()
+                       for flag in (getattr(self, "_stop", None), getattr(self, "_draining", None)))
+        if recovery is not None and getattr(recovery, "recoverable", False) is True and not stopping:
+            # This is the store that went away, not this relay stopping: the
+            # listener's notice "down" is terminal for the process, so it is not written; heartbeats are
+            # refused (require_serving) until the store answers again.
+            log.warning("RELAY_STORE_UNREACHABLE for the whole retry window (%.0f s): heartbeats are refused "
+                        "until the control store answers again; this relay stays up", recovery.window_s)
+            return
         self.listener.down()
+
+    def _announce_store_back(self, was_down_s):
+        log.warning("RELAY_STORE_BACK the control store answers again after %.0f s without it: "
+                    "heartbeats are served again", was_down_s)
 
     def resign_and_drain(self, *, timeout_s: float | None = None) -> dict:
         """Graceful SIGTERM handoff: reject new grants cleanly, drain in-flight
@@ -2614,6 +2704,8 @@ class RelayRuntime:
         leader. True once publications have been refused, without one that was not, for the sealed time:
         the caller then releases the lease, and this relay does not campaign for it again for twice that
         time, so that every other relay of a small fleet gets the lease before this one does again."""
+        if self._blackout_yields_heads_lead(exc):
+            return True
         from mesh.control import trunk_outage as _to
         give_up_s = _to.sealed_int(getattr(self, "ro", None), "heads_leader_give_up_s")
         if give_up_s is None:
@@ -2631,6 +2723,73 @@ class RelayRuntime:
             "HEADS_LEADER_GIVES_UP refused_for_s=%.1f last=%s %s: the lease is released; this relay "
             "does not campaign for services/heads for %d s",
             now - since, getattr(getattr(exc, "status", None), "name", "STORE"), str(exc)[:160], 2 * give_up_s)
+        return True
+
+    def _heads_journal_resume_sealed(self) -> bool:
+        """``legacy_trunk_home.outage.heads_journal_resume`` of this relay's run object is sealed ``True``."""
+        from mesh.control import trunk_outage as _to
+        return _to.sealed_true(getattr(self, "ro", None), "heads_journal_resume")
+
+    def _own_session_keeper(self):
+        keeper = getattr(self, "_relay_session_keeper", None)
+        if keeper is None:
+            keeper = getattr(getattr(self, "initial_sessions", None), "keeper", None)
+        return keeper
+
+    def _own_session_gone_or_replaced(self) -> bool:
+        """Sealed ``outage.heads_journal_resume`` only (its one caller checks the key). True when the session
+        lease that holds THIS relay's ``relay-auth`` and ``relay-sess`` rows is known to be gone or to be
+        another one than when it won its heads lease: its keeper has reported the lease lost; or the keeper
+        is a new one (the session was taken again under a new lease); or the store says the lease has no
+        time left (the keeper renews every third of the lease time and learns of a lease that ran out only
+        at its next turn, up to 10 s later). A store that cannot be asked: False (nothing is released)."""
+        keeper = self._own_session_keeper()
+        if keeper is None:
+            return False
+        if keeper.lost.is_set():
+            return True
+        won_under = getattr(self, "_heads_lead_session_lease", None)
+        if won_under is not None and keeper.lease_id != won_under:
+            return True
+        try:
+            return self.store.lease_ttl(keeper.lease_id) <= 0
+        except (StoreError, StoreUnavailable, AmbiguousCommit):
+            return False
+
+    #: Sealed blackout_reentry: seconds a relay that yielded the heads lease does not campaign for it.
+    BLACKOUT_STAND_BACK_S = 60.0
+
+    def _blackout_yields_heads_lead(self, exc) -> bool:
+        """Sealed ``relay_tier_policy.blackout_reentry`` only (a run without it: False, no state kept).
+
+        After a store stall the lease of services/heads is free and any relay may win it. The relay that
+        led before may have committed its snapshot import for the next head and not the head: then
+        ``snapshot/current`` names vectors only THAT relay holds, every other relay is refused its import
+        with ``previous vectors unavailable``, and it cannot fetch them, because its peers refuse every
+        read while the committed head is stale. A relay in that place kept the lease and tried again once
+        a second: the re-entry waited until the lease happened to pass to the right relay (real-process
+        run b2: 274 s, against 2 to 6 s when the previous leader won at once). Here such a leader releases
+        the lease at its first such refusal and stands back for ``BLACKOUT_STAND_BACK_S``: after at most
+        (relays - 1) turns the relay that holds the bytes is the only one campaigning. Only while the
+        committed head is stale: with a fresh head the bytes are fetched from a peer as before."""
+        from mesh.control import blackout_quorum as _bq
+        if _bq.policy(getattr(self, "ro", None)) is None:
+            return False
+        text = str(exc)
+        if getattr(exc, "status", None) != D.RETRY_UNAVAILABLE or "previous" not in text or "unavailable" not in text:
+            return False
+        try:
+            durable = _bq.read_durable_head(self.store, self.services_partition)
+            if durable is None or int(self.clock()) - int(durable["head"]["time_unix_ms"]) <= int(self.ro["timing"]["T_stale"]):
+                return False
+        except Exception:
+            return False
+        self._heads_refused_since = None
+        self._heads_stand_back_until = time.monotonic() + self.BLACKOUT_STAND_BACK_S
+        log.warning(
+            "BLACKOUT_REENTRY_LEAD_YIELDED %s while head seq=%s is stale: this relay does not hold the previous "
+            "leader's vectors; the lease is released and this relay does not campaign for services/heads for %d s",
+            text[:120], durable["seq"], int(self.BLACKOUT_STAND_BACK_S))
         return True
 
     #: The place mark of the lease revoke of a retiring lead (set in ``_retire_lead``).
@@ -2654,6 +2813,13 @@ class RelayRuntime:
         place = getattr(exc, "request_line_place", None)
         named = ((place == self.PLACE_RETIRING_LEAD_LEASE_REVOKE and type(exc) in (StoreUnavailable, AmbiguousCommit))
                  or (place == PLACE_READ_DEADLINE and type(exc) is StoreUnavailable))
+        if sealed and named:
+            # a run of such failures that lasts over 10 s with no answer of the store in between is an
+            # outage: the error with its traceback again (request_line.StoreTrouble)
+            trouble = getattr(self, "_store_trouble", None)
+            if trouble is None:
+                trouble = self._store_trouble = _request_line.StoreTrouble()
+            named = not trouble.sustained(getattr(self, "store", None))
         if sealed and named:
             log.warning("dyn service %s/%s refused: control store request not confirmed (%s), tried again: %s: %s",
                         key[0], key[1], place, type(exc).__name__, str(exc)[:160])
@@ -2897,6 +3063,34 @@ class RelayRuntime:
                                     raise
                         if key[1] in ("members", "heads") and key != ('members','members'):
                             self._assert_signer()
+                    except T.Refuse as exc:
+                        if (key == ('services', 'heads') and lead is not None
+                                and exc.status in (D.REFUSED_AUTH, D.REFUSED_RECEIPT)
+                                and self._heads_journal_resume_sealed()
+                                and self._own_session_gone_or_replaced()):
+                            # Sealed outage.heads_journal_resume only (without the key this clause re-raises
+                            # and nothing else happens, as before). The heads leader's OWN authority proof is
+                            # refused before any effect: its session rows are gone (REFUSED_AUTH) or were
+                            # replaced under a new lease that the committed head does not cite
+                            # (REFUSED_RECEIPT): a restarted relay resumed a session lease that ran out before
+                            # its first renewal. Only a head makes it good again and only the holder of this
+                            # lease publishes one: kept, the lease holds every relay's publication back until
+                            # the committed head is past the staleness bound (33 s measured). It is released
+                            # now; this relay campaigns again, through this same proof, once a head of another
+                            # relay cites its new session. Only when THIS relay's session is the cause
+                            # (_own_session_gone_or_replaced): the same two statuses from a witness relay's
+                            # rows, a probe receipt or a policy edge keep the lease as before.
+                            log.warning("HEADS_LEAD_RELEASED_OWN_AUTHORITY_REFUSED status=%s %s: the lease of "
+                                        "services/heads is released at once", getattr(exc.status, "name", exc.status),
+                                        str(exc)[:120])
+                            stop_projection()
+                            try:
+                                self._retire_lead(key, election, lead)
+                            finally:
+                                lead = None
+                                with self._lock:
+                                    self.leaders.pop(key, None)
+                        raise
                     except DynError as exc:
                         if (lead is not None and not lead.lost and exc.status == D.REFUSED_POLICY
                                 and self._policy_transition_pending()):
@@ -3024,6 +3218,9 @@ class RelayRuntime:
                             self.leaders[key] = lead
                         if key == ("services", "heads"):
                             self._heads_refused_since = None     # a new lease: refusals are counted from here
+                            if self._heads_journal_resume_sealed():
+                                # the session this lease was won under (read by _own_session_gone_or_replaced)
+                                self._heads_lead_session_lease = getattr(self._own_session_keeper(), "lease_id", None)
                         if initial is not None and self.sink.pointer() is None:
                             # The original acquired generation finishes the
                             # cold source operation before ordinary effects.
@@ -5771,6 +5968,15 @@ class RelayRuntime:
         for domain, suffix in sorted(prefixes):
             key = S.Partition(self.binding["run_id"], domain).key(suffix)
             by_partition.setdefault(domain, []).append(key)
+        from mesh.control import wide_area as _wide_area
+        if _wide_area.value(self.ro, "head_reads_together"):
+            # Sealed: the prefixes of every partition in one request (the same keys at the same revision;
+            # the token is sorted below), with pages of 2,048 keys instead of 128.
+            token.extend(self.store.prefix_key_revisions(
+                [key for keys in by_partition.values() for key in keys], revision=rev, page=2048,
+                max_ops=self.ro["limits"]["max_txn_ops"],
+                max_request_bytes=self.ro["limits"]["max_request_bytes"]))
+            by_partition = {}
         for keys in by_partition.values():
             token.extend(self.store.prefix_key_revisions(
                 keys, revision=rev, page=128, max_ops=self.ro["limits"]["max_txn_ops"],
@@ -7535,7 +7741,13 @@ class RelayRuntime:
                     if self.ro['v'] == 2 else None
                 ),
                 head_sections=_head_sections.settings(self.ro),
+                store_recovery=(self.ro if _store_recovery.policy(self.ro) is not None else None),
             )
+        if ((self._publisher._pending is not None or self._publisher._completed is not None)
+                and self._heads_journal_resume_sealed()):
+            # Sealed outage.heads_journal_resume only: a journal whose head is below the committed head is
+            # removed before anything of it is signed or proposed (HeadService.drop_superseded_journal).
+            self._publisher.drop_superseded_journal()
         if (
             self._publisher._pending is not None
             or self._publisher._completed is not None
@@ -7629,17 +7841,41 @@ class RelayRuntime:
                     return
         cur, _ = self.store.get(self.services_partition.key("heads/current"))
         seq = S.HEADS_CURRENT.decode(cur.value)["seq"] + 1 if cur else 1
+        # Sealed relay_tier_policy.store_recovery: under the operator's store restore statement the next head
+        # takes the sequence the statement leaves free, and its revocation list is numbered past every list
+        # a head that was given up may have carried (one list per head): receivers take any greater number.
+        lost_seqs = 0
+        if cur and self._publisher.store_recovery is not None:
+            _resume = self._publisher.store_restore_resume_seq(cur)
+            if _resume is not None:
+                lost_seqs, seq = _resume - seq, _resume
+                log.warning("STORE_RESTORE_HEAD_RESUMES seq=%d restored_seq=%d sequences_given_up=%d peer=%s", seq,
+                            seq - lost_seqs - 1, lost_seqs, self.node.peer_id.hex()[:12])
+        # This relay never signs a head at or below a sequence it has itself adopted: the store it reads
+        # is then BEHIND what this relay has seen (put back from an older copy), and a head built on it
+        # would carry a sequence that already has another body. Seen with real processes: an old copy
+        # without any statement got a second head 38 signed (an unpublished measurement, run n32_sr_attack). Only the
+        # operator's statement moves publication, and then to a sequence above this floor.
+        # UNCONDITIONAL (design ruling 2): whether or not the run seals relay_tier_policy.store_recovery.
+        # A run that does not seal it has no statement: its leader then signs nothing until the store holds
+        # the head this relay adopted again.
+        _own_floor = getattr(self.acceptor, "floor", None)
+        if (_own_floor is not None and _own_floor.lineage_id == self.binding["lineage_id"]
+                and seq <= int(_own_floor.seq)):
+            raise DynError(D.HEAD_BELOW_FLOOR,
+                           f"the control store's newest head ({seq - lost_seqs - 1}) is behind this relay's own floor "
+                           f"({int(_own_floor.seq)}): no head at sequence {seq} without the operator's store restore statement")
         crl = None
         prev_retained_deps = []
         prev_head_time = None
         if cur:
-            old_row, _ = self.store.get(self.services_partition.key(f"heads/{seq - 1}"))
+            old_row, _ = self.store.get(self.services_partition.key(f"heads/{seq - 1 - lost_seqs}"))
             old = S.CONTROL_HEAD.decode(old_row.value)
             prev_head_time = int(old["time_unix_ms"])
             data = self.sink.required_get(old["crl_cid"])
-            if data is None and getattr(self, "_blackout_reentry_from_seq", None) == seq - 1:
+            if data is None and getattr(self, "_blackout_reentry_from_seq", None) == seq - 1 - lost_seqs:
                 from mesh.control.blackout_resume import stage_committed_head_for_reentry
-                stage_committed_head_for_reentry(self, seq - 1)
+                stage_committed_head_for_reentry(self, seq - 1 - lost_seqs)
                 data = self.sink.required_get(old["crl_cid"])
             if data is None:
                 raise DynError(D.RETRY_UNAVAILABLE, "previous CRL unavailable")
@@ -7661,7 +7897,7 @@ class RelayRuntime:
                                 prev_retained_deps.append((cid, rec))
         crl_env = C.CRL(
             **S.binding_of(self.binding),
-            seq=crl["seq"] + 1 if crl else 1,
+            seq=crl["seq"] + 1 + lost_seqs if crl else 1,
             time_unix_ms=now,
             revoked=tuple(crl["revoked"]) if crl else (),
             revoked_tokens=tuple(crl["revoked_tokens"]) if crl else (),
@@ -7725,7 +7961,7 @@ class RelayRuntime:
         crl_now = max(crl["time_unix_ms"], self.clock()) if crl else self.clock()
         crl_env = C.CRL(
             **S.binding_of(self.binding),
-            seq=crl["seq"] + 1 if crl else 1,
+            seq=crl["seq"] + 1 + lost_seqs if crl else 1,
             time_unix_ms=crl_now,
             revoked=tuple(crl["revoked"]) if crl else (),
             revoked_tokens=tuple(crl["revoked_tokens"]) if crl else (),
@@ -8257,13 +8493,7 @@ class RelayRuntime:
         evicted = previous - keep
         keep_all = set(keep) | set(getattr(self.sink, "_control_value_cids", ()))
         evict_safe = evicted - keep_all
-        raw_gc_env = os.environ.get("MESH_RELAY_BLOB_GC")
-        if raw_gc_env is not None and raw_gc_env.strip() != "":
-            gc_enabled = raw_gc_env.strip().lower() in ("1", "true", "yes", "on")
-        else:
-            gc_enabled = isinstance(getattr(self, "ro", None), dict) and isinstance(
-                self.ro.get("relay_tier_policy"), dict
-            )
+        gc_enabled = head_blob_gc_enabled(getattr(self, "ro", None))
         if not gc_enabled:
             # Base 589306942 path when blob GC is off: do not take an exclusive lock around sink eviction.
             if hasattr(self, "_relay_offload_hold_active") and self._relay_offload_hold_active():
@@ -8947,6 +9177,11 @@ class RelayRuntime:
                 for seq in range(self.accepted.head["seq"] + 1, head["seq"]):
                     row, _ = self.store.get(self.services_partition.key(f"heads/{seq}"))
                     if row is None:
+                        if _store_recovery.declared_lost(self.store, self.services_partition, self.ro, seq):
+                            # sealed relay_tier_policy.store_recovery: a sequence the operator's store restore
+                            # statement gave up carries no head and no list; the new head's own list is
+                            # installed below under the ordinary successor rule
+                            continue
                         floor_row, _ = self.store.get(
                             self.services_partition.key("heads/floor")
                         )

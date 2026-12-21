@@ -401,6 +401,28 @@ def independent_cohort_member(
     return rank < threshold
 
 
+def independent_census_cohort_member(
+    *,
+    layer: int,
+    expert: int,
+    base_version: int,
+    composer_id: int,
+    sample_k: int,
+    oversample_milli: int,
+    learners: int,
+    redraws: int,
+) -> bool:
+    """The cohort rule under a signed learner census, restated from its specification: a learner
+    is in the cohort of a version when ``rank * 1000 * learners < 2**64 * sample_k *
+    oversample_milli * 2**redraws`` (whole numbers), and everybody is when the census counts no
+    more learners than ``sample_k * oversample * 2**redraws``."""
+    n, j = int(learners), max(0, min(40, int(redraws)))
+    budget = (int(sample_k) * int(oversample_milli)) << j
+    if n <= 0 or budget >= 1000 * n:
+        return True
+    return _independent_rank(layer, expert, base_version, composer_id) * 1000 * n < budget << 64
+
+
 def independent_select_contributors(
     contributor_ids: Sequence[int],
     *,
@@ -1042,6 +1064,14 @@ class KitFoldSpec:
     # updates (tests/runtime/test_expert_owner_host_check_differential.py).
     scale_mean_lanes: int = 0
     scale_mean_threads: int = 1
+    # The kit's owner remembers, per expert, the last row of at most this many contributors (the
+    # open-fleet sparse fold: ``FederatedReLoRACoordinator``, ``max_sparse = 256``): after a fold
+    # the contributors of that fold are the newest, and the ones that contributed longest ago are
+    # forgotten first.  A forgotten contributor's next row is folded whole, not as a difference.
+    # This recomputation remembered every contributor for ever, which differs from the kit once
+    # more than 256 learners have contributed to one expert and a forgotten one returns (a sampled
+    # cohort of a large fleet: tests/runtime/test_check_anchor_bound.py).  0: no bound.
+    anchor_contributors_kept: int = 256
     # The sealed fixed-order fold arithmetic (MESH_EVL_OWNER_HOST_FOLD_ARITH=1 in the expert profile's
     # environment map): the owner takes a contributor's clip norm and the mean of |master| of a scale
     # update as fixed-order double precision sums rounded to single precision once.  The check then
@@ -1452,6 +1482,8 @@ def independent_kit_fold_step(
                 prod = prod - (b0 @ a0)
             proj_deltas[p_idx].append(prod * scale)
         if spec.persistent_heads:
+            # newest last (the kit moves a contributor to the end of its store when it contributes)
+            anchors.pop(int(cid), None)
             anchors[int(cid)] = vec_bf16.copy()
 
         lag = max(0, int(current_version) - int(bv))
@@ -1462,6 +1494,11 @@ def independent_kit_fold_step(
             weights_f64.append(math.sqrt(max(0.0, float(eff_cnt))))
         else:
             weights_f64.append(max(0.0, float(eff_cnt)))
+
+    if spec.persistent_heads and int(spec.anchor_contributors_kept) > 0:
+        # the kit's bound on remembered contributors: the ones that contributed longest ago go first
+        while len(anchors) > int(spec.anchor_contributors_kept):
+            anchors.pop(next(iter(anchors)))
 
     w_sum = sum(weights_f64)
     if w_sum <= 0.0:

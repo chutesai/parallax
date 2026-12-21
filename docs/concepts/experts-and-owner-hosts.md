@@ -100,7 +100,11 @@ that consumed it is journalled and published.
 A worker that starts on a slot, after a restart or after the map moved the slot to another host, rebuilds the
 slot from the newest slot checkpoint and the journal entries after it, checks every replayed version against the recorded checksum, publishes a last version
 the relays do not have yet, and only then reads the mailbox. Rows that were not folded are still in the relay
-mailbox and are delivered to the new holder. `--state-dir` must be storage every owner host can reach.
+mailbox and are delivered to the new holder. Without replicated owner state, `--state-dir` must be storage
+every owner host can reach; sealing `expert_lane_env.MESH_EVL_OWNER_HOST_REPLICA=1` with
+`MESH_EVL_OWNER_HOST_REPLICA_CKPT_EVERY=0` (ALLOWED) keeps each slot's journal on a standby owner host so
+takeover works without shared disk
+([expert_owner_host_replica.py](../../mesh/runtime/expert_owner_host_replica.py)).
 
 With `--journal-history drop`, the default, a checkpoint drops the journal entries it covers. The independent
 fold check needs the whole journal, so a host that is to be checked runs with `--journal-history keep`.

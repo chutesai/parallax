@@ -53,7 +53,7 @@ ROUNDS = 12
 
 
 def _home_run(tmp_path, sealed_add: dict, ppb: dict | None, *, rounds: int = ROUNDS, lie_shift: int | None = None):
-    sc = SC.Scene(tmp_path, NODES, owner=1001, run_id="fx-sec5-r2-merged")
+    sc = SC.Scene(tmp_path, NODES, owner=1001, run_id="sec5-r2-merged")
     sc.lth["publication_additive"] = dict(sealed_add)
     run_object = {"legacy_trunk_home": sc.lth}
     mode = H.apply_sealed_publication_additive(sc.home, run_object)        # what the home runner does at start

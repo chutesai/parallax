@@ -32,7 +32,7 @@ from mesh.runtime.trunk_syncer.outer import ControllerState, outer_step
 from mesh.runtime.trunk_syncer.syncer import FragmentSyncState, SyncerLoopConfig, TrunkSyncer, pub_digest, replay
 from mesh.runtime.trunk_syncer.wire import KIND_UPDATE, Checkpoint, Envelope, VersionRecord
 
-BOUNDS = Bounds(bounds_id="fx-det", min_quorum_owners=1)
+BOUNDS = Bounds(bounds_id="det", min_quorum_owners=1)
 SMALLDEBT = (128, 64, 32, 12, 80)     # rda and avg parameters, block, learners, rounds (the Linux lane's large-debt case)
 
 
@@ -162,7 +162,7 @@ def views_of(shape=SMALLDEBT):
 
 def pub0_of(total: int) -> torch.Tensor:
     """The genesis state from a SHAKE-256 stream: bf16 bit patterns with small exponents (integer arithmetic only)."""
-    raw = np.frombuffer(hashlib.shake_256(b"lane-linux det3 pub0").digest(2 * total), dtype="<u2").copy()
+    raw = np.frombuffer(hashlib.shake_256(b"an internal lane det3 pub0").digest(2 * total), dtype="<u2").copy()
     bits = (raw & np.uint16(0x80FF)) | np.uint16(0x3C00)
     return torch.from_numpy(bits.astype(np.int16)).view(torch.bfloat16).clone()
 
@@ -200,7 +200,7 @@ def home_run(offers: dict, *, arithmetic: int, keep: bool = False, rounds: int |
     clk, hub = Clock(), Hub()
     st = FragmentSyncState.genesis(0, pub0.clone(), classes=(CLS_RDA, CLS_AVG), digest=d0, views=views)
     home = TrunkSyncer(transport=hub, states={0: st}, roster=dict(roster), throughput=dict(tp), bounds=BOUNDS, run_epoch=0,
-                       loop_cfg=loop, cfg=cfg, views={0: views}, clock=clk, code_version="fx-det")
+                       loop_cfg=loop, cfg=cfg, views={0: views}, clock=clk, code_version="det")
     home.start(clk())
     problem, versions, binds = None, [], 0
     for r in range(rounds):

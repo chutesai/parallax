@@ -110,6 +110,11 @@ class KitExpertLearner:
             self.signed_path = Path(str(record_path).replace(".evidence.jsonl", ".signed.jsonl"))
             self._signed_fh = open(self.signed_path, "a", encoding="utf-8")
         self.routed: set[tuple[int, int]] = set()
+        # Under a sealed learner census (mesh/runtime/expert_census.py): the records the relay
+        # showed, verified with the run object, and this learner's count of each version's re-draws.
+        self.census_view = None
+        self.census_book = None
+        self._census_asked_at = 0.0
         self.peer = None                      # an ExpertDeltaClient when the profile seals the peer transport
         self.agg = None                       # an AggPeer when the profile seals group aggregation
         self._peer_install_lock = threading.Lock()
@@ -123,6 +128,59 @@ class KitExpertLearner:
             "deliver_refused": {}, "deliver_errors": 0, "not_in_cohort": 0, "deliver_ms": [],
             "lease_renewals_during_pulls": 0, "rows_made_under_a_new_id_before_send": 0,
         }
+
+    # -- census -----------------------------------------------------------
+    def use_census(self, run_object: Mapping[str, Any]) -> bool:
+        """Draw the evidence cohort from the validators' signed learner census when the run
+        seals it (nothing happens otherwise).  The run object is what the records are checked with."""
+        from mesh.runtime import expert_census as _EC
+
+        rule = _EC.census_policy(run_object)
+        if rule is None:
+            return False
+        self.census_view = _EC.CensusView(None, run_object)
+        self.census_book = _EC.LearnerCohortBook(rule)
+        self.stats.setdefault("census_records_taken", 0)
+        self.stats.setdefault("census_calls", 0)
+        return True
+
+    def _census_metadata(self) -> list:
+        from mesh.runtime import expert_census as _EC
+
+        return [(_EC.REQUEST_METADATA_KEY, str(int(self.census_view.current().epoch)))]
+
+    def _take_census_item(self, item) -> bool:
+        if str(getattr(item, "kind", "") or "") != "expert_census":
+            return False
+        if self.census_view is not None:
+            before = self.census_view.current().epoch
+            self.census_view.take(bytes(item.payload))
+            if self.census_view.current().epoch > before:
+                self.stats["census_records_taken"] = self.stats.get("census_records_taken", 0) + 1
+        return True
+
+    def refresh_census(self, *, min_interval_s: float | None = None) -> None:
+        """Ask the relay for a newer census record and nothing else (for a learner whose versions
+        do not come from the relay's own call, and between pulls)."""
+        if self.census_view is None:
+            return
+        from mesh.runtime import expert_census as _EC
+        from mesh.runtime.backbone import backbone_pb2 as pb
+
+        every = float(self.census_book.rule.epoch_s) / 2.0 if min_interval_s is None else float(min_interval_s)
+        now = time.monotonic()
+        if now - self._census_asked_at < every:
+            return
+        self._census_asked_at = now
+        self.stats["census_calls"] = self.stats.get("census_calls", 0) + 1
+        req = pb.SyncExpertsRequest(run_id=self.run_id, composer_id=self.cid, want_all=False, max_bytes=1 << 16)
+        try:
+            for msg in self.stub.SyncExperts(req, timeout=30.0,
+                                             metadata=self._census_metadata() + [(_EC.ONLY_METADATA_KEY, "1")]):
+                for item in msg.items:
+                    self._take_census_item(item)
+        except Exception:  # noqa: BLE001 - the last verified census stands
+            self.stats["census_call_errors"] = self.stats.get("census_call_errors", 0) + 1
 
     # -- versions ---------------------------------------------------------
     def sync(self, *, keys: Sequence[str] | None = None, max_bytes: int = 64 * 1024 * 1024, rounds: int = 64,
@@ -145,7 +203,9 @@ class KitExpertLearner:
 
         total = 0
         for _ in range(max(1, int(rounds))):
-            md = []
+            md = self._census_metadata() if self.census_view is not None else []
+            if self.census_view is not None:
+                self._census_asked_at = time.monotonic()
             if keys is None:
                 # Everything the relay holds.
                 have = [
@@ -177,6 +237,8 @@ class KitExpertLearner:
                 if msg.done and msg.truncated:
                     truncated = True
                 for item in msg.items:
+                    if self._take_census_item(item):
+                        continue
                     payload = bytes(item.payload)
                     if not payload and item.cid:
                         try:
@@ -354,6 +416,9 @@ class KitExpertLearner:
         k = int(getattr(self.policy, "sample_k", 0) or 0)
         if k <= 0:
             return True
+        if self.census_book is not None:
+            return self.census_book.member(self.census_view.current(), layer_ordinal=layer, expert_id=expert,
+                                           base_version=version, composer_id=self.cid)
         from mesh.runtime.expert_sync_scale import hash_sample_cohort_member
 
         return bool(hash_sample_cohort_member(
@@ -381,6 +446,7 @@ class KitExpertLearner:
             return bytes(proof or b"")
 
         _session()
+        self.refresh_census()
         chosen: dict[int, list[Any]] = {}
         for layer, expert in keys:
             wk = f"moe{int(layer)}.expert{int(expert)}"
@@ -612,6 +678,12 @@ class KitExpertLearner:
         out["code_hashes"] = self.code_hashes
         out["pubkey_hex"] = self._pubkey_hex()
         out["routed"] = sorted([list(k) for k in self.routed])
+        if self.census_view is not None:
+            cur = self.census_view.current()
+            out["census"] = {"epoch": int(cur.epoch), "learners": int(cur.learners),
+                             "records_refused": int(self.census_view.refused),
+                             "asked": int(self.census_book.asked),
+                             "asked_without_a_census": int(self.census_book.without_a_census)}
         timing = getattr(self, "round_timing", None)
         if timing:
             out["round_timing"] = {k: list(v) for k, v in timing.items() if isinstance(v, list)}
@@ -828,6 +900,7 @@ def _build_for_synthetic(learner: Any):
         record_path=(out_dir / f"{pid[:16]}.evidence.jsonl") if out_dir is not None else None,
         decode=os.environ.get("MESH_SIM_KIT_EXPERT_DECODE", "1") != "0",
     )
+    kel.use_census(dict(ro))
     try:
         kel.magnitude = float(os.environ.get("MESH_SIM_KIT_EXPERT_MAGNITUDE", "0.85") or 0.85)
     except ValueError:
@@ -909,6 +982,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         d_in=shape["d_in"], inter=shape["inter"], rank=shape["rank"], slots=int(pol.owner_host_slots),
         fleet_size=int(spec.get("fleet_size", 0)), record_path=out_dir / f"learner_{spec['label']}.evidence.jsonl",
     )
+    kel.use_census(ro)
     keys = [(int(l), int(e)) for l, e in spec["keys"]]
     period = float(spec.get("period_s", 0.5))
     summary_path = out_dir / f"learner_{spec['label']}.summary.json"

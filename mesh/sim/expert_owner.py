@@ -262,6 +262,23 @@ class DynamicOwnerProcess:
         self.pubkey_hex = pubkey.hex()
 
         # 1. Dynamic validator-quorum admission over pinned HTTPS TLS
+        # (a run that seals attestation: the kit's owners are the operator's own machines and attest with
+        # the class the kit configured for them, as any admitted node must)
+        att_fields: dict[str, Any] = {}
+        att_spec = self.spec.get("attestation")
+        if isinstance(att_spec, Mapping):
+            from mesh.participant.attest import client as _AC
+            from mesh.sim.validator_node import _load_run_object
+            vol = self.work_dir / "vol"
+            (vol / _AC.CONFIG_FILE).write_text(json.dumps(att_spec["config"]), encoding="utf-8")
+
+            def _post(path: str, body: Mapping[str, Any]) -> Mapping[str, Any]:
+                return pinned_https_json(f"{self.admission_url.rstrip('/')}{path}", body,
+                                         tls_sha256=self.admission_tls_sha256, timeout_s=30.0)[1]
+            digest = _AC.admission_digest_for(vol, run_object=_load_run_object(Path(att_spec["run_object"])),
+                                              node_seed=seed, post=_post)
+            if digest is not None:
+                att_fields["attestation_digest_b64"] = base64.b64encode(digest).decode("ascii")
         code, resp = pinned_https_json(
             f"{self.admission_url.rstrip('/')}/admit",
             {
@@ -269,6 +286,7 @@ class DynamicOwnerProcess:
                 "capacity_class": "spark-gb10-128",
                 "incarnation_min": 1,
                 "incarnation_max": 1000,
+                **att_fields,
             },
             tls_sha256=self.admission_tls_sha256,
             timeout_s=20.0,
@@ -317,10 +335,12 @@ class DynamicOwnerProcess:
         timing = dict(ro["timing"])
 
         # 3. Real DynJoin.Join as a control-plane member (mixed fleet: owners in heads, learners in tier)
+        from mesh.participant.rpc import client_factory as _relay_client_factory
         pool = SS.RelayPool(
             accepted.relay_set,
             selection=ro.get("selection") or None,
             seed=int.from_bytes(ids.sha256(pubkey)[:8], "big"),
+            rpc_factory=_relay_client_factory(ro),   # the run's sealed connection deadline, if any
         )
         floor_path = dyn_dir / SS.PARTICIPANT_FLOOR_FILE
         floor = SS.read_participant_floor(floor_path, self._binding["run_genesis_id"])
@@ -379,16 +399,43 @@ class DynamicOwnerProcess:
         )
         # Send 2 advancing heartbeats for training_entitled=True
         from types import SimpleNamespace
+        from mesh.participant.session import RETRYABLE as _RETRYABLE
         for seq_i in (1, 2):
-            rep = SimpleNamespace(
-                participant_id=pid,
-                incarnation=incarnation,
-                sequence=seq_i,
-                time_unix_ms=int(time.time_ns() // 1_000_000),
-                rank_progress=[seq_i] * int(sink.rank_count),
-                **self._binding,
-            )
-            sink.submit(rep)
+            # A member's heartbeat that is refused "try again" is sent again, as the production supervisor's
+            # loop sends it: with the control store's voters in three regions the relays' services were not
+            # all up when this owner's first heartbeat arrived, and one refusal ended the owner and the run.
+            _hb_until = time.monotonic() + 240.0
+            _hb_sent_again = False
+            while True:
+                rep = SimpleNamespace(
+                    participant_id=pid,
+                    incarnation=incarnation,
+                    sequence=seq_i,
+                    time_unix_ms=int(time.time_ns() // 1_000_000),
+                    rank_progress=[seq_i] * int(sink.rank_count),
+                    **self._binding,
+                )
+                try:
+                    sink.submit(rep)
+                    break
+                except DynError as _hb_exc:
+                    if _hb_exc.status in (D.REPLAY, D.REFUSED_REPLAY):
+                        # The heartbeat was applied and its answer came late or not at all (this loop sent it
+                        # again, or the session client did inside one submit: with the control store's voters
+                        # in three regions the first answer takes longer than the client waits): its sequence
+                        # is taken, which is what this loop wanted. A production member goes on to its next
+                        # heartbeat in the same case.
+                        logger.warning("owner-%d first heartbeats: sequence %d was already applied (%s)",
+                                       self.owner_index, seq_i, _hb_exc.status.name)
+                        break
+                    # HEAD_STALE at start: the relay's newest head is older than its bound for a moment (seen on a
+                    # loaded host with voters in three regions); the next head ends it, and a member asks again.
+                    if (_hb_exc.status not in _RETRYABLE and _hb_exc.status != D.HEAD_STALE) \
+                            or time.monotonic() > _hb_until or self.stop_event.is_set():
+                        raise
+                    _hb_sent_again = True
+                    logger.warning("owner-%d first heartbeats: %s; sending again", self.owner_index, _hb_exc.status.name)
+                    self.stop_event.wait(2.0)
 
         # 4. Trunk transport with real Ed25519 auth
         # Sealed update_guards (absent: neither): sign the scalars, cite completed grants in offers.
@@ -519,7 +566,20 @@ class DynamicOwnerProcess:
                 _reg_md = ((_MA.REGISTER_AUTH_METADATA_KEY, _MA.sign_register_auth(
                     run_id=run_id, composer_id=int(self.composer_id), node_id=int(self.node_id),
                     region=str(_reg.region), world_size=0, seed=bytes(_reg_seed))),)
-            stub.Register(_reg, timeout=10.0, **({"metadata": _reg_md} if _reg_md else {}))
+            # The production owner's client retries its registration for minutes (mesh/runtime/backbone/
+            # client.py); this simulated owner asked once with 10 s and its fold thread died with the first
+            # deadline (seen with relays and control store in different regions while 256 learners joined).
+            for _reg_try in range(12):
+                try:
+                    stub.Register(_reg, timeout=10.0, **({"metadata": _reg_md} if _reg_md else {}))
+                    break
+                except grpc.RpcError as _reg_exc:
+                    if (_reg_try == 11 or self.stop_event.is_set()
+                            or _reg_exc.code() not in (grpc.StatusCode.DEADLINE_EXCEEDED, grpc.StatusCode.UNAVAILABLE)):
+                        raise
+                    logger.warning("owner-%d registration attempt %d: %s; trying again", self.owner_index,
+                                   _reg_try + 1, _reg_exc.code().name)
+                    self.stop_event.wait(min(10.0, 1.0 + _reg_try))
             logger.info("owner-%d registered expert mailbox composer_id=%d on %s", self.owner_index, self.composer_id, self.relay_ep)
             cursor = 0
             ack_through = 0
@@ -805,7 +865,8 @@ class DynamicOwnerProcess:
             win_tokens, win_steps = int(fields["c_tokens"]), int(fields["c_steps"])
             cite_kwargs["grant_ids"] = tuple(fields["grant_ids"])
             if led.grants_per_offer == 1 and len(fields["grant_ids"]) == 1:
-                ckey = window_content_key(led.interval_of(fields["grant_ids"][0]), cur_v)
+                from mesh.guards.grant_citation import offer_content_key
+                ckey = offer_content_key(led, tuple(fields["grant_ids"]), cur_v, win_steps)   # with sealed spot validation: also the steps
                 if ckey:
                     cite_kwargs["content_key"] = ckey
         built = build_trunk_offer(

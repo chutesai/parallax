@@ -251,6 +251,8 @@ class Envelope:
     nominal_sequence: int = 0
     pacing: tuple[float, ...] = ()  # v1 complete-iteration capacity report
     grant_ids: tuple[str, ...] = ()  # completed data-authority range_ids bound into signed preimage
+    state_root: str = ""    # sealed update_guards.spot_state_commitment: 64 hex characters, the learner's commitment to its local state at the start of the window ("" = none: the envelope is byte for byte as before)
+    data_span: str = ""     # sealed update_guards.spot_data_span: canonical text naming the batches the window trained on (mesh/guards/spot_span.py; "" = none: the envelope is byte for byte as before)
 
     def __post_init__(self) -> None:
         s = object.__setattr__
@@ -283,6 +285,15 @@ class Envelope:
         if len(set(gids)) != len(gids):
             raise WireError("duplicate grant_ids in envelope")
         s(self, "grant_ids", gids)
+        root = self.state_root
+        if not isinstance(root, str) or (root and (len(root) != 64 or any(c not in "0123456789abcdef" for c in root))):
+            raise WireError("state_root must be empty or 64 lowercase hex characters")
+        if self.data_span != "":
+            from mesh.guards.spot_span import SpanError, validate_wire
+            try:
+                validate_wire(self.data_span)
+            except SpanError as exc:
+                raise WireError(f"data_span: {exc}") from exc
         lanes = tuple(self.lanes)
         if not lanes:
             raise WireError("an envelope carries at least one lane")
@@ -328,6 +339,8 @@ class Envelope:
             **({"nominal_tokens_per_step": self.nominal_tokens_per_step, "nominal_sequence": self.nominal_sequence}
                if self.nominal_tokens_per_step else {}),
             **({"grant_ids": list(self.grant_ids)} if self.grant_ids else {}),
+            **({"state_root": self.state_root} if self.state_root else {}),
+            **({"data_span": self.data_span} if self.data_span else {}),
         }
 
     @classmethod
@@ -347,6 +360,8 @@ class Envelope:
                 nominal_sequence=d.get("nominal_sequence", 0),
                 pacing=tuple(d.get("pacing", ())),
                 grant_ids=tuple(d.get("grant_ids", ())),
+                state_root=d.get("state_root", ""),
+                data_span=d.get("data_span", ""),
             )
         except KeyError as exc:
             raise WireError(f"Envelope missing field {exc.args[0]!r}") from exc

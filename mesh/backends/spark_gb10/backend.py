@@ -797,7 +797,7 @@ class SparkBackend:
             F.require((str(value.dtype).removeprefix('torch.'), tuple(value.shape)) ==
                       (spec.dtype, spec.shape) and value.is_contiguous(), 'resident model layout differs')
 
-    def checkpoint_to(self, directory, *, put_chunk=None, write_manifest=True):
+    def checkpoint_to(self, directory, *, put_chunk=None, write_manifest=True, chunk_linker=None):
         """Bounded-copy exact checkpoint for full replicas; returns an unsigned root."""
         from .checkpoint import save
         from pathlib import Path
@@ -806,7 +806,8 @@ class SparkBackend:
             self._model_state_layout_only()
             bundle = save(self.bindings, context=self.context, directory=directory,
                           steps=self._steps, tokens=self._tokens, elapsed_ns=self.progress().elapsed_ns,
-                          put_chunk=put_chunk, write_manifest=write_manifest)
+                          put_chunk=put_chunk, write_manifest=write_manifest,
+                          **({} if chunk_linker is None else dict(chunk_linker=chunk_linker)))
             if write_manifest and hasattr(self.stream, 'save_cursor'):
                 self.stream.save_cursor(Path(directory) / 'canon_cursor.json')
             return bundle

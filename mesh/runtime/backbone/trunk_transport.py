@@ -335,6 +335,10 @@ class TrunkHomeNotReady(TrunkTransportError):
     """A new relay has not yet received its first home lease/genesis."""
 
 
+class _OnlyStaleAnswers:
+    """An endpoint's result in the majority start check: it answered, every answer stale."""
+
+
 class TrunkProtocolMismatch(RuntimeError):
     fatal_protocol = True
 
@@ -413,6 +417,60 @@ class LeaseGrant(int):
         return self[1]
 
 
+# Sealed relay_tier_policy.wide_area.keepalive_s / keepalive_timeout_s of the run this process serves: set
+# once by the learner's start (``use_keepalive``); empty: the 20 s ping with the library's time-out, as before.
+_KEEPALIVE_OPTIONS: list[tuple[str, int]] = []
+
+
+def use_keepalive(options) -> None:
+    """Channel options (mesh.control.wide_area.keepalive_options) for every trunk channel built from now on."""
+    _KEEPALIVE_OPTIONS[:] = list(options or ())
+
+
+def _trunk_channel(endpoint: str):
+    from .tls import make_grpc_channel
+    return make_grpc_channel(
+        endpoint,
+        options=[
+            ("grpc.max_send_message_length", _MAX_MESSAGE),
+            ("grpc.max_receive_message_length", _MAX_MESSAGE),
+            *(_KEEPALIVE_OPTIONS or [("grpc.keepalive_time_ms", 20000), ("grpc.keepalive_permit_without_calls", 1)]),
+        ],
+    )
+
+
+def open_channels(endpoints: Sequence[str], *, parallel: int, wait_s: float = 10.0) -> dict[str, "grpc.Channel"]:
+    """The trunk lane's channel to each of ``endpoints``, built at most ``parallel`` at once and waited for
+    (bounded) until connected: what the transport would build one after the other on first use (sealed
+    relay_tier_policy.wide_area.join_fanout). Hand the result to ``adopt_channels``; a channel that could
+    not be built is left out and is built on first use as before."""
+    todo = list(dict.fromkeys(str(e) for e in (endpoints or ()) if str(e).strip()))
+    out: dict[str, grpc.Channel] = {}
+    gate = threading.Semaphore(max(1, int(parallel)))
+
+    def build(endpoint: str) -> None:
+        with gate:
+            try:
+                channel = _trunk_channel(endpoint)
+            except Exception:  # noqa: BLE001 - first use builds it and reports
+                return
+            out[endpoint] = channel
+            future = grpc.channel_ready_future(channel)
+            try:
+                future.result(timeout=max(0.0, float(wait_s)))
+            except grpc.FutureTimeoutError:
+                pass
+            finally:
+                future.cancel()
+
+    threads = [threading.Thread(target=build, args=(e,), name="trunk-open", daemon=True) for e in todo]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return out
+
+
 class _Stubs:
     """Relay endpoints with a cached channel each; rotates on failure."""
 
@@ -489,18 +547,19 @@ class _Stubs:
         with self._lock:
             channel = self._channels.get(endpoint)
             if channel is None:
-                from .tls import make_grpc_channel
-                channel = make_grpc_channel(
-                    endpoint,
-                    options=[
-                        ("grpc.max_send_message_length", _MAX_MESSAGE),
-                        ("grpc.max_receive_message_length", _MAX_MESSAGE),
-                        ("grpc.keepalive_time_ms", 20000),
-                        ("grpc.keepalive_permit_without_calls", 1),
-                    ],
-                )
+                channel = _trunk_channel(endpoint)
                 self._channels[endpoint] = channel
         return pb_grpc.BackboneStub(channel)
+
+    def adopt(self, channels: Mapping[str, Any]) -> None:
+        """Take channels opened by ``open_channels`` (by the address dialled); one already held is kept and
+        the offered one closed."""
+        with self._lock:
+            for endpoint, channel in channels.items():
+                if endpoint in self._channels:
+                    channel.close()
+                else:
+                    self._channels[endpoint] = channel
 
     def rotate(self) -> None:
         with self._lock:
@@ -580,6 +639,14 @@ class _Base:
         if commit is not None and commit is not self._stubs:
             commit.use_seats(source=source, resolve=resolve)
 
+    def adopt_channels(self, channels: Mapping[str, Any]) -> None:
+        """Use channels that ``open_channels`` opened ahead (sealed wide_area.join_fanout)."""
+        self._stubs.adopt(channels)
+
+    def stub_for(self, endpoint: str):
+        """A stub on this transport's channel to one relay endpoint (another lane riding on the connection)."""
+        return self._stubs._stub_for_endpoint(str(endpoint))
+
     def record_proofs(self) -> dict[str, dict[str, Any]]:
         """Copy of all home Ed25519 record proofs received from ``RECORD_PROOFS_TRAILER``."""
         with self._metrics_lock:
@@ -604,8 +671,62 @@ class _Base:
         book = getattr(getattr(self, "_auth", None), "term_grants", None)
         return int(book.term(int(fragment_id))) if book is not None else 0
 
-    def _take_head_grants(self, call: Any) -> None:
-        """Grants a relay sent with a head reply: each proves itself or is dropped."""
+    TERM_AVOID_S = 300.0
+
+    def avoid_relay(self, endpoint: str, seconds: float | None = None) -> None:
+        """Sealed ``legacy_trunk_home.signed_terms``: this process's reads leave ``endpoint`` for a while. It
+        sent a grant the validators did not sign, handed out a record at a term not granted to its
+        signer, or goes on naming a deposed home. Not for ever: a relay that was only behind a takeover
+        catches up. While every endpoint is avoided, none is (a learner must read somewhere)."""
+        if not endpoint:
+            return
+        with self._metrics_lock:
+            self.__dict__.setdefault("_avoid_until", {})[str(endpoint)] = time.monotonic() + float(
+                self.TERM_AVOID_S if seconds is None else seconds)
+        self._record("relays_avoided_for_term")
+
+    def _avoided(self, endpoint: str) -> bool:
+        until = self.__dict__.get("_avoid_until")
+        if not until:
+            return False
+        now = time.monotonic()
+        live = {e for e, t in until.items() if t > now}
+        return str(endpoint) in live and len(live & set(self._stubs.endpoints)) < len(self._stubs.endpoints)
+
+    def _head_order(self, n: int) -> list[int]:
+        """The offsets from the rotating cursor in which head calls try the endpoints: as they are, with
+        the endpoints this process avoids (``avoid_relay``) moved to the end."""
+        order = list(range(n))
+        if self.__dict__.get("_avoid_until") and self._stubs.endpoints:
+            order.sort(key=lambda i: self._avoided(self._stubs.endpoints[(self._stubs._index + i) % n]))
+        return order
+
+    def note_term_refusal(self, endpoint: str, fragment_id: int, reason: str, detail: str = "") -> bool:
+        """Sealed ``legacy_trunk_home.signed_terms``: a relay said something about a fragment's term
+        that the validators' grants this process verified do not bear out. Counted by reason, and
+        said BY THE RELAY'S NAME in one line (``trunk_TERM_REFUSED={...}``), at most once a minute
+        per (relay, fragment, reason): a relay repeating it on every poll fills no log. True when
+        the line was said now."""
+        self._record(f"term_refused:{reason}")
+        key, now = (str(endpoint), int(fragment_id), str(reason)), time.monotonic()
+        with self._metrics_lock:
+            said = self.__dict__.setdefault("_term_refusals_said", {})
+            if now - said.get(key, float("-inf")) < 60.0:
+                return False
+            if len(said) >= 4096:
+                said.clear()
+            said[key] = now
+        line = "trunk_TERM_REFUSED=" + json.dumps(
+            {"relay": str(endpoint), "fragment": int(fragment_id), "reason": str(reason), "detail": str(detail)[:240],
+             "granted_term": int(self.granted_term(int(fragment_id))), "node": int(getattr(self, "node_id", 0) or 0)},
+            sort_keys=True)
+        print(line, flush=True)
+        logging.getLogger("mesh.trunk.term").warning(line)
+        return True
+
+    def _take_head_grants(self, call: Any, endpoint: str = "") -> None:
+        """Grants a relay sent with a head reply: each proves itself or is dropped, and a grant that
+        does not prove itself is said by the name of the relay that sent it (``note_term_refusal``)."""
         import base64
         from mesh.runtime.backbone.trunk_auth import TERM_GRANTS_TRAILER
 
@@ -616,12 +737,24 @@ class _Base:
             for mk, mv in (call.trailing_metadata() or ()):
                 if str(mk).lower() != TERM_GRANTS_TRAILER or len(str(mv)) > 8192:
                     continue
-                for b64 in list(json.loads(str(mv)).values())[:8]:
+                for name, b64 in list(json.loads(str(mv)).items())[:8]:
                     try:
                         book.offer(base64.b64decode(str(b64), validate=True))
                         self._record("head_grants_verified")
-                    except Exception:  # noqa: BLE001 - not a grant of this run
+                    except Exception as exc:  # noqa: BLE001 - not a grant of this run
                         self._record("head_grants_refused")
+                        try:
+                            fragment = int(str(name).split(":", 1)[0])
+                        except ValueError:
+                            fragment = -1
+                        split = type(exc).__name__ == "TermSplit"
+                        if not split:
+                            self.avoid_relay(endpoint)
+                        self.note_term_refusal(
+                            endpoint, fragment, "term_split" if split else "forged_grant",
+                            f"the relay sent a grant named {str(name)[:40]!r} that "
+                            + ("contradicts a grant already held" if split else "a quorum of the run's validators did not sign")
+                            + f": {str(exc)[:120]}")
         except Exception:  # noqa: BLE001 - a malformed trailer is no grant
             self._record("head_grants_refused")
 
@@ -719,6 +852,7 @@ class _Base:
             # sealed publication_zstd_level: a learner asks for the absolute through zstd; it unwraps what
             # it gets under the bound of the fragment (trunk_syncer/learner.py: _decode_absolute)
             md.append(("x-mesh-trunk-accept-zstd", "1"))
+        md.extend(self._sealed_read_md(what, request))      # sealed content keys only; else nothing
         kw: dict[str, Any] = {"metadata": md} if md else {}
         if policy is not None:
             stall, progress, max_s = policy
@@ -742,9 +876,120 @@ class _Base:
         self.byte_progress.note(_frame_bytes(frame))
         return frame
 
+    # -- sealed transport_security.content_keys ---------------------------------
+    # ``content_keys``: an epoch key ring (content_key_service.EpochKeyRing), set by the learner that owns
+    # this transport when the run seals the key. None (every run without it): no header is sent, nothing is
+    # opened, and the reads are exactly as before.
+    content_keys: Any = None
+
+    def _sealed_read_md(self, what: str, request: Any) -> list[tuple[str, str]]:
+        ring = getattr(self, "content_keys", None)
+        if ring is not None:
+            # a learner: "I take sealed envelopes", with the newest epoch it has seen
+            held = ring.epochs()
+            return [("x-mesh-trunk-accept-sealed", str(held[-1] if held else 1))]
+        home_auth = getattr(self, "_home_auth", None)
+        if home_auth is None:
+            return []
+        from mesh.control import content_keys as _ck
+        if not _ck.sealed_required():
+            return []
+        # a home: its signed statement for this exact read (the relay serves plaintext to proven homes only)
+        if what == "poll_records":
+            return list(home_auth.rpc_metadata("TrunkFetchVersion", {
+                "fragment_id": int(request.fragment_id), "since_version": int(request.since_version)}))
+        if what == "fetch_absolute":
+            return list(home_auth.rpc_metadata("TrunkFetchAbsolute", {
+                "fragment_id": int(request.fragment_id), "version": int(request.version)}))
+        return []
+
+    def _sealed_refused_before_read(self) -> None:
+        """A learner the validators refused (revoked, not admitted) does not download envelopes it cannot
+        open: the refusal is raised by name until its back-off has passed."""
+        ring = getattr(self, "content_keys", None)
+        text = ring.standing_refusal() if ring is not None else ""
+        if text:
+            self._record("sealed_refused_before_read")
+            self._sealed_log_refusal(text)
+            raise TrunkTransportError(f"content_key_refused: {text}")
+
+    def _sealed_log_refusal(self, text: str) -> None:
+        """One log line per distinct refusal (not one per read): why this process installs nothing."""
+        name = str(text).split(":", 1)[0]
+        if getattr(self, "_sealed_refusal_logged", "") != name:
+            self._sealed_refusal_logged = name
+            logger.error("trunk sealed blobs: CONTENT_KEY_REFUSED nothing is installed: %s", str(text)[:400])
+
+    def _open_sealed(self, kind: str, blob: bytes, *, expect_cid: str, what: str) -> bytes:
+        """Open a served envelope with the epoch key it names and, where the signed record names the
+        plaintext, check the plaintext's content id against it. Refused by name otherwise."""
+        from mesh.control import content_keys as _ck
+        from mesh.runtime.backbone.store import BlobStore
+        try:
+            plain = self.content_keys.open(kind, blob)
+        except _ck.ContentKeyError as exc:
+            self._record("sealed_blobs_refused")
+            self._sealed_log_refusal(str(exc))
+            raise TrunkTransportError(f"content_key_refused: {what}: {exc}") from exc
+        if expect_cid and BlobStore.cid_of(plain) != str(expect_cid):
+            self._record("sealed_blobs_refused")
+            raise TrunkTransportError(
+                f"content_key_refused: REFUSED_CONTENT_BLOB_RECORD: {what}: the opened blob is not the one the signed record names")
+        self._record("sealed_blobs_opened")
+        self._record("sealed_bytes_opened", float(len(plain)))
+        n = int(self.metrics.get("sealed_blobs_opened", 0))
+        if n == 1 or n % 100 == 0:
+            # one line at the first envelope and every hundredth: what a reader of this process's log needs to
+            # see that it installs from sealed envelopes (counts only)
+            logger.warning("trunk sealed blobs: SEALED_ENVELOPES_OPENED n=%d epoch=%d last=%s bytes=%d",
+                           n, _ck.blob_epoch(blob), what, int(self.metrics.get("sealed_bytes_opened", 0)))
+        return plain
+
     def _record(self, name: str, value: float = 1.0) -> None:
         with self._metrics_lock:
             self.metrics[name] = self.metrics.get(name, 0.0) + float(value)
+
+    def wait_run_binding(self, bound_s: float) -> int:
+        """For a process at its START (a trunk home): open the channel to each relay this transport dials
+        and wait, at most ``bound_s`` in all, until the TLS run binding of every one that could not be
+        reached when its channel was made has been verified (``tls.wait_run_binding``: probes with a
+        back-off; no request is sent). Returns the number of such probes (0: every relay was checked when
+        its channel was made, or the lane has no TLS). A relay that answers with a certificate of another
+        run or authority is refused at once; at the bound the wait ends with ``TrunkTransportError``."""
+        from . import tls as _tls
+
+        deadline = time.monotonic() + max(0.0, float(bound_s))
+        probes = 0
+        groups = [self._stubs]
+        other = getattr(self, "_commit_stubs", None)
+        if other is not None and other is not self._stubs:
+            groups.append(other)
+        for stubs in groups:
+            if stubs._fixed is not None:
+                continue
+            for endpoint in list(stubs.endpoints):
+                address = stubs._address(endpoint)
+                try:
+                    stubs._stub_for_endpoint(endpoint)
+                    with stubs._lock:
+                        channel = stubs._channels.get(address)
+                    if channel is not None:
+                        probes += _tls.wait_run_binding(channel, deadline - time.monotonic())
+                except grpc.RpcError as exc:
+                    if exc.code() == grpc.StatusCode.UNAVAILABLE:
+                        raise TrunkTransportError(
+                            f"REFUSED_RELAY_NOT_VERIFIED_AT_START: relay {address} could not be reached for its TLS "
+                            f"run binding check within {float(bound_s):.0f} s ({exc.details()}); nothing was sent to it") from None
+                    raise TrunkTransportError(f"relay {address}: {exc.details()}") from None
+                except TrunkTransportError:
+                    raise
+                except RuntimeError as exc:
+                    if "REFUSED_TLS_RUN_BINDING" not in str(exc):
+                        raise
+                    raise TrunkTransportError(f"relay {address}: {exc}") from None
+        if probes:
+            self._record("run_binding_probes_at_start", probes)
+        return probes
 
     def _call(self, fn: Callable[[Any], Any], *, what: str) -> Any:
         """``fn(stub)`` with bounded retries over transport failures; the
@@ -794,18 +1039,37 @@ class _Base:
         """Blob-carrying reads: first the endpoint this (node, fragment)
         shards to (so every relay serves its share of the fan-out), then the
         rotating retry path."""
+        served = self.__dict__.setdefault("_served_by", {})
         if self.shard_reads and len(self._stubs.endpoints) > 1 and (
                 not self._protocol_unverified or self._endpoint_usable(
                     self._stubs.endpoints[self._shard_index(fragment_id) % len(self._stubs.endpoints)])):
             try:
-                return fn(self._stubs.stub_at(self._shard_index(fragment_id)))
+                idx = self._shard_index(fragment_id)
+                if self.__dict__.get("_avoid_until"):
+                    # (sealed signed_terms) the shard's relay is one this process avoids: the next one that is not
+                    _n = len(self._stubs.endpoints)
+                    for _step in range(_n):
+                        _ep = self._stubs.endpoints[(idx + _step) % _n]
+                        if not self._avoided(_ep) and (not self._protocol_unverified or self._endpoint_usable(_ep)):
+                            idx += _step
+                            break
+                out = fn(self._stubs.stub_at(idx))
+                served[int(fragment_id)] = str(self._stubs.endpoints[idx % len(self._stubs.endpoints)])
+                return out
             except grpc.RpcError as exc:
                 self._record(f"rpc_errors:{what}")
                 if (exc.code() if hasattr(exc, "code") else None) not in _RETRYABLE:
                     raise TrunkTransportError(f"{what}: {th.rpc_status(exc)}") from exc
             except th.TrunkHomeError as exc:
                 raise TrunkTransportError(f"{what}: {exc}") from exc
-        return self._call(fn, what=what)
+        out = self._call(fn, what=what)
+        served[int(fragment_id)] = str(getattr(self._stubs, "current", "") or "")
+        return out
+
+    def served_by(self, fragment_id: int) -> str:
+        """The relay that answered this process's last read of ``fragment_id`` (records, blobs): who to
+        name when what it handed out is refused. Empty before the first read."""
+        return str(self.__dict__.get("_served_by", {}).get(int(fragment_id), ""))
 
     def verify_protocol(self, fragment_ids: Sequence[int], *, tolerate_silent_minority: bool = False) -> None:
         """Fence every ingress, including one not selected by head() today.
@@ -825,7 +1089,7 @@ class _Base:
         request = pb.TrunkHeadRequest(run_id=self.run_id, fragment_id=fragment,
             protocol_revision=2, successor_config_sha256=required)
         if tolerate_silent_minority:
-            self._verify_protocol_by_majority(request, required)
+            self._verify_protocol_by_majority(request, required, fragments=[int(f) for f in fragment_ids])
             return
         for index in range(max(1, len(self._stubs.endpoints))):
             response = self._stubs.stub_at(index).TrunkHead(request, timeout=self.timeout_s)
@@ -847,7 +1111,20 @@ class _Base:
         if int(response.protocol_revision) != 2 or str(response.successor_config_sha256) != required:
             raise TrunkProtocolMismatch(f'relay ingress {index}: incompatible trunk protocol/profile')
 
-    def _verify_protocol_by_majority(self, request, required: str) -> None:
+    # True on a transport whose start check ran by the majority rule: a head answer marked ``stale``
+    # (a relay answering for a fragment whose home relay is silent; it carries no profile identity) is
+    # then not judged for the profile and is never returned as fresh. False: every answer is judged.
+    _stale_answers_unjudged = False
+
+    def _head_call_extra(self) -> dict:
+        """Keyword arguments for a ``TrunkHead`` call: on a transport whose start check ran by the majority
+        rule, the metadata by which a relay of a run that seals the rule is asked for a stale answer
+        instead of a failure when a fragment's home relay is silent. Nothing on every other transport."""
+        if not self._stale_answers_unjudged:
+            return {}
+        return {"metadata": ((th.TrunkHome.STALE_HEAD_OK_METADATA, "1"),)}
+
+    def _verify_protocol_by_majority(self, request, required: str, *, fragments: Sequence[int] = ()) -> None:
         """Every endpoint is asked at once, each with a short bound. An endpoint that ANSWERS is judged
         exactly as the plain check judges it (not ready, or another protocol: the start ends). An
         endpoint that does not answer (UNAVAILABLE or DEADLINE_EXCEEDED) is silent. With a silent
@@ -858,11 +1135,30 @@ class _Base:
         n = max(1, len(endpoints))
         bound = max(.01, min(float(self.timeout_s), PROTOCOL_CHECK_SILENT_BOUND_S))
 
+        self._stale_answers_unjudged = True
+        # An endpoint that answers ``stale`` for the probed fragment (that fragment's home sits behind a
+        # relay that does not answer) says nothing about the protocol: it is asked for the next fragment,
+        # inside the same bound. One that has a fresh answer for no fragment has not passed.
+        others = [f for f in dict.fromkeys(int(f) for f in fragments) if f != int(request.fragment_id)]
+
         def ask(index: int):
-            try:
-                return self._stubs.stub_at(index).TrunkHead(request, timeout=bound)
-            except grpc.RpcError as exc:
-                return exc
+            end = time.monotonic() + bound
+            answer = None
+            for fragment in (int(request.fragment_id), *others):
+                left = end - time.monotonic()
+                if left <= 0:
+                    break
+                probe = request if fragment == int(request.fragment_id) else pb.TrunkHeadRequest(
+                    run_id=request.run_id, fragment_id=fragment, protocol_revision=request.protocol_revision,
+                    successor_config_sha256=request.successor_config_sha256)
+                try:
+                    answer = self._stubs.stub_at(index).TrunkHead(probe, timeout=max(.01, left),
+                                                                  **self._head_call_extra())
+                except grpc.RpcError as exc:
+                    return exc
+                if not bool(answer.stale):
+                    return answer
+            return _OnlyStaleAnswers()
 
         if n == 1:
             answers = [ask(0)]
@@ -872,6 +1168,9 @@ class _Base:
         silent: list[int] = []
         passed: list[int] = []
         for index, answer in enumerate(answers):
+            if isinstance(answer, _OnlyStaleAnswers):
+                silent.append(index)
+                continue
             if isinstance(answer, grpc.RpcError):
                 code = answer.code() if hasattr(answer, "code") else None
                 if code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED):
@@ -885,7 +1184,10 @@ class _Base:
         if len(passed) * 2 <= n:
             logger.warning("TRUNK_PROTOCOL_CHECK_REFUSED passed=%d of %d endpoints, %d did not answer: %s",
                            len(passed), n, len(silent), ", ".join(endpoints[i] for i in silent if i < len(endpoints)))
-            raise answers[silent[0]]
+            first = answers[silent[0]]
+            if isinstance(first, _OnlyStaleAnswers):
+                raise TrunkTransportError("protocol check: no endpoint majority has a fresh head of any fragment")
+            raise first
         now = time.monotonic()
         self._protocol_probe = (request, required)
         self._protocol_unverified = {endpoints[i]: now for i in silent if i < len(endpoints)}
@@ -911,9 +1213,12 @@ class _Base:
         request, required = self._protocol_probe
         try:
             response = self._stubs._stub_for_endpoint(endpoint).TrunkHead(
-                request, timeout=max(.01, min(float(self.timeout_s), PROTOCOL_RECHECK_BOUND_S)))
+                request, timeout=max(.01, min(float(self.timeout_s), PROTOCOL_RECHECK_BOUND_S)),
+                **self._head_call_extra())
         except grpc.RpcError:
             return False
+        if bool(response.stale):
+            return False                 # it answered, but cannot vouch for the probed fragment's home yet
         try:
             self._judge_protocol_answer(self._stubs.endpoints.index(endpoint)
                                         if endpoint in self._stubs.endpoints else -1, response, required)
@@ -976,7 +1281,7 @@ class _Base:
         n = max(1, len(self._stubs.endpoints))
         best: dict | None = None
         errors: list[str] = []
-        for i in range(n):
+        for i in self._head_order(n):
             endpoint = self._stubs.endpoints[(self._stubs._index + i) % n] if self._stubs.endpoints else "<stub>"
             if self._protocol_unverified and not self._endpoint_usable(endpoint):
                 errors.append(f"{endpoint}: has not answered the protocol check")
@@ -985,19 +1290,21 @@ class _Base:
                 if self.terms_granted():
                     # the grant of the head's term rides in the trailer (sealed signed_terms)
                     resp, _call = self._stubs.stub_at(self._stubs._index + i).TrunkHead.with_call(
-                        request, timeout=self.timeout_s)
-                    self._take_head_grants(_call)
+                        request, timeout=self.timeout_s, **self._head_call_extra())
+                    self._take_head_grants(_call, endpoint)
                 else:
-                    resp = self._stubs.stub_at(self._stubs._index + i).TrunkHead(request, timeout=self.timeout_s)
+                    resp = self._stubs.stub_at(self._stubs._index + i).TrunkHead(
+                        request, timeout=self.timeout_s, **self._head_call_extra())
             except grpc.RpcError as exc:
                 errors.append(f"{endpoint}: {th.rpc_status(exc)}")
                 self._record("rpc_errors:head")
                 continue
             initial_home = (int(resp.protocol_revision) == 2 and int(resp.term) == 0
                             and not resp.successor_config_sha256)
-            if required and initial_home and not allow_initial_home:
+            unjudged = self._stale_answers_unjudged and bool(resp.stale)
+            if required and initial_home and not allow_initial_home and not unjudged:
                 raise TrunkHomeNotReady(f'fragment {fragment_id}: awaiting initial home lease')
-            if required and not (allow_initial_home and initial_home) and (
+            if required and not unjudged and not (allow_initial_home and initial_home) and (
                     int(resp.protocol_revision) != 2 or str(resp.successor_config_sha256) != required):
                 raise TrunkProtocolMismatch(
                     f'fragment {fragment_id}: active home protocol/profile mismatch '
@@ -1066,7 +1373,7 @@ class _Base:
         )
         n = max(1, len(self._stubs.endpoints))
         errors: list[str] = []
-        for i in range(n):
+        for i in self._head_order(n):
             endpoint = self._stubs.endpoints[(self._stubs._index + i) % n] if self._stubs.endpoints else "<stub>"
             if self._protocol_unverified and not self._endpoint_usable(endpoint):
                 errors.append(f"{endpoint}: has not answered the protocol check")
@@ -1075,7 +1382,7 @@ class _Base:
                 if self.terms_granted():
                     resp, _call = self._stubs.stub_at(self._stubs._index + i).TrunkBatchHead.with_call(
                         request, timeout=self.timeout_s)
-                    self._take_head_grants(_call)
+                    self._take_head_grants(_call, endpoint)
                 else:
                     resp = self._stubs.stub_at(self._stubs._index + i).TrunkBatchHead(request, timeout=self.timeout_s)
             except grpc.RpcError as exc:
@@ -1139,6 +1446,8 @@ class _Base:
         include_blobs: bool,
     ) -> tuple[list[tuple[Any, bytes | None]], bool]:
         """Fetch and verify one bounded page of committed VersionRecords."""
+        if include_blobs and getattr(self, "content_keys", None) is not None:
+            self._sealed_refused_before_read()
         records, head = self._call_sharded(
             lambda stub: th.parse_version_stream(self._blob_stream(
                 stub.TrunkFetchVersion,
@@ -1171,7 +1480,13 @@ class _Base:
         if not hasattr(self, "last_record_proofs") or self.last_record_proofs is None:
             self.last_record_proofs: dict[str, Any] = {}
         if proofs_by_key:
-            self.last_record_proofs.update(proofs_by_key)
+            if isinstance(proofs_by_key, Mapping) and "grants" in proofs_by_key:
+                # sealed signed_terms: a page says each grant once; kept here with every proof given its
+                # grant back, so that whoever collects the proofs of many pages holds each record's grant
+                from mesh.runtime.backbone.trunk_auth import proofs_with_grants as _with_grants
+                self.last_record_proofs.update(_with_grants(proofs_by_key))
+            else:
+                self.last_record_proofs.update(proofs_by_key)
         out: list[tuple[Any, bytes | None]] = []
         stopped_on_blob = False
         for item in records:
@@ -1201,6 +1516,14 @@ class _Base:
                     )
                 except TrunkAuthError as exc:
                     self._record("record_auth_rejected")
+                    if self.terms_granted() and "is not granted to the home that signed it" in str(exc):
+                        # Sealed signed_terms: the relay handed out a record whose term the validators did
+                        # not grant to its signer (no grant with it, or one they did not sign). Said by the
+                        # relay's name, and the reads leave that relay: the fragment is read elsewhere.
+                        _ep = self.served_by(int(rec_d["fragment_id"]))
+                        self.avoid_relay(_ep)
+                        if self.note_term_refusal(_ep, int(rec_d["fragment_id"]), "record_term_not_granted", str(exc)):
+                            self._stubs.rotate()
                     raise TrunkTransportError(f"auth_rejected: {exc}") from exc
                 if whole:
                     self._record("records_verified")
@@ -1212,6 +1535,12 @@ class _Base:
                     vrcpt = self._sign_version_receipt(rec_d, proofs_by_key.get(pkey))
                     if vrcpt is not None:
                         self._append_receipt_record(vrcpt)
+            if item["blob"] is not None and getattr(self, "content_keys", None) is not None:
+                # sealed content keys: what arrived is the envelope (verified above against the id the relay
+                # named for it); open it, then hold the plaintext to the content id in the SIGNED record
+                item = dict(item, blob=self._open_sealed(
+                    "trunk-version", item["blob"], expect_cid=str(rec_d.get("blob_cid", "")),
+                    what=f"fragment {int(rec_d['fragment_id'])} version {int(rec_d['version'])}"))
             out.append((self._to_type("VersionRecord", item["record"]), item["blob"]))
         return out, stopped_on_blob
 
@@ -1294,6 +1623,8 @@ class _Base:
     def fetch_absolute(self, fragment_id: int, version: int) -> tuple[int, bytes]:
         """(version, bf16 absolute bytes): the newest absolute at or below
         ``version`` (-1 = newest). TrunkTransportError when none exists."""
+        if getattr(self, "content_keys", None) is not None:
+            self._sealed_refused_before_read()
         meta, blob = self._call_sharded(
             lambda stub: th.parse_absolute_stream(self._blob_stream(
                 stub.TrunkFetchAbsolute,
@@ -1310,6 +1641,10 @@ class _Base:
             raise TrunkTransportError(f"no absolute for fragment {fragment_id} at or below {version}")
         self._record("absolutes_fetched")
         self._record("absolute_bytes", float(len(blob)))
+        if getattr(self, "content_keys", None) is not None:
+            # sealed content keys: the envelope is opened here; what is inside (the absolute, or its zstd
+            # container) is unwrapped, read and held to the signed state digest by the learner, as always
+            blob = self._open_sealed("trunk-absolute", blob, expect_cid="", what=f"absolute of fragment {int(fragment_id)}")
         return int(meta["version"]), blob
 
     def close(self) -> None:
@@ -1608,6 +1943,10 @@ class RelaySyncerTransport(_Base):
             raise ValueError("envelope_pull_workers must be in [1, 8]")
         self.envelope_pull_workers = int(envelope_pull_workers)  # state application stays serial
         self.live_pull = False     # sealed skip_stale_pull: set by the syncer that owns this transport
+        # Sealed offers_stay_compact (set by the home that owns this transport): the relay hands offer
+        # frames over in the coding they were uploaded in, and they are expanded HERE, as they are read.
+        self.expand_kept_offers = False
+        self._kept_frames: "collections.OrderedDict[str, tuple[str, int]]" = collections.OrderedDict()
         self.shard_reads = False              # the syncer talks to its home only
         self.term = 0
         self.token = ""
@@ -1879,8 +2218,49 @@ class RelaySyncerTransport(_Base):
                 except Exception:
                     pass
             pkts = {(str(m.cls), str(m.kind)): data for m, data in zip(header.packets, packets)}
+            if self.expand_kept_offers:
+                pkts = self._expand_kept(env_plain, header, pkts)
             out.append((int(header.seq), env_obj, pkts))
         self._record("envelopes_pulled", float(len(out)))
+        return out
+
+    _KEPT_FRAMES_TRACKED = 65536
+
+    def _expand_kept(self, env_plain: Mapping[str, Any], header: Any, pkts: dict) -> dict:
+        """Sealed offers_stay_compact: every packet of one pulled envelope that the relay kept in the
+        compact coding, expanded to the frame the envelope names. The bound of each expansion is the
+        length the SIGNED envelope declares for that packet. A packet that does not expand within it
+        is handed on as it came: the home's intake then finds that its bytes are not the ones the
+        envelope names and treats the offer as it treats any such offer. Nothing is verified here that
+        intake does not verify again (length and content id of every packet, syncer.py)."""
+        from mesh.runtime.backbone import csrc_compact as _cc
+
+        declared: dict[tuple[str, str], tuple[str, int]] = {}
+        for lane in env_plain.get("lanes") or ():
+            declared[(str(lane["cls"]), "fresh")] = (str(lane["fresh_cid"]), int(lane["fresh_bytes"]))
+            if lane.get("debt_cid"):
+                declared[(str(lane["cls"]), "debt")] = (str(lane["debt_cid"]), int(lane["debt_bytes"]))
+        kept_cid = {(str(m.cls), str(m.kind)): str(m.cid) for m in header.packets}
+        out = dict(pkts)
+        for key, data in pkts.items():
+            if not _cc.is_compact(data) or key not in declared:
+                continue
+            frame_cid, frame_bytes = declared[key]
+            try:
+                frame = _cc.expand(data, max_bytes=frame_bytes)
+            except _cc.CompactError:
+                self._record("pull_kept_frames_malformed")
+                continue
+            out[key] = frame
+            self._record("pull_kept_frames_expanded")
+            self._record("pull_kept_bytes", float(len(data)))
+            self._record("pull_kept_expanded_bytes", float(len(frame)))
+            with self._metrics_lock:
+                # where the relay holds this frame, for a later read of it by content id (fetch_blob)
+                self._kept_frames.pop(frame_cid, None)
+                self._kept_frames[frame_cid] = (kept_cid.get(key, ""), frame_bytes)
+                while len(self._kept_frames) > self._KEPT_FRAMES_TRACKED:
+                    self._kept_frames.popitem(last=False)
         return out
 
     def _home_read_md(self, rpc: str, detail: dict) -> dict:
@@ -1893,6 +2273,32 @@ class RelaySyncerTransport(_Base):
     def fetch_blob(self, cid: str) -> bytes:
         """Fetch one durably-stored packet/blob by CID from the local home relay
         (supports zero-RAM canonical streaming merge without duplicating packets)."""
+        kept = None
+        if self.expand_kept_offers:
+            # sealed offers_stay_compact: a frame this home pulled in the compact coding is held by the
+            # relay under the content id of the bytes it kept, not under the frame's
+            with self._metrics_lock:
+                kept = self._kept_frames.get(str(cid))
+        if kept is not None and kept[0]:
+            from mesh.runtime.backbone import csrc_compact as _cc
+            from mesh.runtime.backbone.store import BlobStore as _BlobStore
+
+            kept_id, frame_bytes = kept
+            req = pb.TrunkBlobRequest(run_id=self.run_id, cid=kept_id)
+            chunks = self._call(
+                lambda stub: [bytes(c.payload) for c in stub.TrunkHomeFetchBlob(
+                    req, timeout=self.timeout_s, **self._home_read_md("TrunkHomeFetchBlob", {"cid": kept_id}),
+                )],
+                what="fetch_blob",
+            )
+            self._record("blobs_fetched")
+            try:
+                frame = _cc.expand(b"".join(chunks), max_bytes=int(frame_bytes))
+            except _cc.CompactError as exc:
+                raise TrunkTransportError(f"fetch_blob: the kept frame of {cid} does not expand: {exc}") from exc
+            if _BlobStore.cid_of(frame) != str(cid):
+                raise TrunkTransportError(f"fetch_blob: the kept frame of {cid} expands to other bytes")
+            return frame
         req = pb.TrunkBlobRequest(run_id=self.run_id, cid=str(cid))
         chunks = self._call(
             lambda stub: [bytes(c.payload) for c in stub.TrunkHomeFetchBlob(
@@ -1949,6 +2355,22 @@ class RelaySyncerTransport(_Base):
         raise TrunkTransportError(f"{what}: {last!r}")
 
     def _publish_phase(self, what: str, rec: Mapping | None, blob: bytes | None, **fields) -> dict:
+        if getattr(self, "_term_claimer", None) is not None and not self._leader:
+            # Sealed legacy_trunk_home.signed_terms: this home's last lease call ended without a term the
+            # validators grant it (a quorum no longer affirms its term: another home was granted a later
+            # one; or the term authority did not answer). The relay's lease table may still run the old
+            # lease and would take the publication: the relay is not who says whose term it is. Nothing
+            # leaves this home until a lease call succeeds under a grant again. (Before this check a home
+            # that logged "lease lost; publications will be refused" went on committing at its old term
+            # until the relay's lease ran out: 52 s in a real-process run.)
+            self._record(f"{what}_refused:term_not_granted")
+            self.lease_lost = True
+            if self.on_lease_change is not None:
+                try:
+                    self.on_lease_change(None)
+                except Exception:  # noqa: BLE001
+                    logger.exception("trunk syncer transport: on_lease_change failed")
+            raise TrunkRefused("lease_lost", {"accepted": False, "reason": "lease_lost", "outcome": "term_not_granted"})
         md = None
         if self._home_auth is not None:
             detail = {

@@ -556,7 +556,8 @@ class GrantGroupCommitter:
         and turning into UNKNOWN_COMMIT retry storms.
         """
         query_s = float(authority.ro['limits']['rpc_query_deadline_ms']) / 1000.0
-        cap_s = min(4.2, max(0.5, query_s * 0.85))
+        from mesh.control import wide_area as _wide_area    # sealed relay_tier_policy.wide_area.grant_queue_ms (store lane's one hook)
+        cap_s = min((_wide_area.value(authority.ro, 'grant_queue_ms') or 4200) / 1000.0, max(0.5, query_s * 0.85))
         return min(float(deadline), now_m + cap_s)
 
     def is_saturated(self, kind: str, authority, pid: str, inc: int, key_ident) -> bool:

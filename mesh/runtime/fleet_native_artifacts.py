@@ -91,7 +91,7 @@ def validate_export(value, *, run, participant_id, incarnation, capacity_class, 
     return value
 
 
-def source_slice(cut, source, body, *, prefetch=None):
+def source_slice(cut, source, body, *, prefetch=None, await_prefetch=None):
     """Original bounded payload reader; callers authenticate source/subject first."""
     from mesh.runtime.fleet_native_payloads import table
     metadata = source['payload_index'] if source['v'] == 3 else None
@@ -138,6 +138,10 @@ def source_slice(cut, source, body, *, prefetch=None):
         part_idx = offset // SLICE_BYTES
         if prefetch is not None and part_idx + 1 < len(index['parts']):
             prefetch(cut, index['parts'][part_idx + 1 : part_idx + 1 + max(8, source_read_parallelism())])
+        if await_prefetch is not None:
+            # A part an earlier slice's prefetch is still fetching is taken from the cache when it
+            # lands, instead of being fetched a second time beside it (same bytes, same checks).
+            await_prefetch(cut, index['parts'][part_idx])
         chunk = cut.blob(index['parts'][part_idx])
         require(len(chunk) == min(SLICE_BYTES, size-offset), D.REFUSED_DIGEST)
     result = dict(cid=body['cid'], offset=offset, size=size, raw=chunk, source=body['source'])
@@ -349,6 +353,7 @@ class SupervisorNativeArtifacts:
                 return hit
             cut = reads.cut(deadline=deadline, cancel=cancel)
             cid, raw, source = self._source(cut)
+            getattr(reads, 'note_export_root', lambda _cid: None)(cid)  # learner-local cache upkeep only
             try:
                 self.fleet._native_source_cache = (key, cut, (cid, raw, source))
             except Exception:
@@ -419,6 +424,34 @@ class SupervisorNativeArtifacts:
                 with lock:
                     inflight.discard(pcid)
 
+    def _await_prefetch(self, cut, cid):
+        """Wait, within the read's own budget and at most 30 s, while ``cid`` is being prefetched.
+
+        The read that follows goes through the same cache and the same CID check either way; when the
+        wait ends early (deadline, cancel, a prefetch that failed) the read fetches the part itself, as
+        it always did.
+        """
+        import time
+        if getattr(getattr(cut, 'cache', None), 'single_flight', False):
+            # The learner chose the cache's own rule (local option export_read_single_flight): there
+            # the second reader of a content id waits for the first, whoever the two are. One rule
+            # waits for a part in flight, not two: this one stands back.
+            return
+        fleet = self.fleet
+        lock = getattr(fleet, '_prefetch_lock', None)
+        inflight = getattr(fleet, '_prefetch_inflight', None)
+        if lock is None or inflight is None:
+            return
+        budget = cut.budget
+        end = min(budget.deadline, time.monotonic() + 30.0)
+        while time.monotonic() < end:
+            with lock:
+                if cid not in inflight:
+                    return
+            if budget.cancel is not None and budget.cancel.is_set():
+                return
+            time.sleep(0.002)
+
     def _request_once(self, op, body, *, budget, deadline, cancel):
         cut, cid, raw, source = self._cut_and_source(op, deadline=deadline, cancel=cancel)
         if op == 'NativeSource':
@@ -475,7 +508,8 @@ class SupervisorNativeArtifacts:
                     ids.is_cid(body['cid']) and type(body['offset']) is int, D.REFUSED_BINDING)
             require(body['source'] == cid, D.REFUSED_BINDING)
             with self._export_scope():
-                result = source_slice(cut, source, body, prefetch=self._prefetch_parts)
+                result = source_slice(cut, source, body, prefetch=self._prefetch_parts,
+                                      await_prefetch=self._await_prefetch)
         cut._participant_fences()
         cut._check_current()
         budget.check()

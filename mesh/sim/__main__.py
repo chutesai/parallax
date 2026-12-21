@@ -82,14 +82,25 @@ def main(argv=None) -> int:
         p.add_argument("--proof-run", action="store_true", default=False, help="Required with --profile: the profile is for proof runs only")
         p.add_argument("--control-store-heartbeat-ms", type=int, default=0, help="Host fixture: raft heartbeat of the one-host control store voters (0 = 50 ms, as always)")
         p.add_argument("--control-store-election-timeout-ms", type=int, default=0, help="Host fixture: raft election timeout of the one-host control store voters (0 = 500 ms, as always)")
+        p.add_argument("--sealed-t-hb-max-ms", type=int, default=0, help="Seal timing.T_hb_max to this instead of the stage-1 layout's 15000 (0 = the layout's value, as always); for runs with control store voters in several regions")
+        p.add_argument("--sealed-rpc-submit-deadline-ms", type=int, default=0, help="Seal limits.rpc_submit_deadline_ms to this instead of the stage-1 layout's 5000 (0 = the layout's value)")
+        p.add_argument("--store-standby-peer-url", default="", help="Host fixture, with a store recovery profile (_sr): the peer address of the control store's non-voting standby, sealed as relay_tier_policy.store_recovery.standby_peer_urls")
+        p.add_argument("--stack-dump-labels", default="", help="Diagnosis fixture: comma-separated process labels (canon-origin, relay-0, ...) started so that SIGABRT writes every thread's stack to the process's log")
+        p.add_argument("--stop-hold-file", default="", help="Driver fixture: before the cluster is stopped, wait (at most 90 s) until this file exists: the driver makes it when its audit of the control store has read what it needs")
+        p.add_argument("--stack-sample-labels", default="", help="Diagnosis fixture: comma-separated process labels started under mesh.sim.stack_sampler (stacks of all threads, sampled when the driver asks; the process goes on)")
+        p.add_argument("--corpus-auth-workers", type=int, default=0, help="Host fixture: the corpus servers' own --auth-workers (0 = their default of 8, as always); for runs with control store voters in several regions")
         p.add_argument("--control-store-gomemlimit", default="", help="Host fixture: Go memory limit of each control store voter (empty = 1024MiB, as always)")
         p.add_argument("--native-kernels", default="", help="Comma-separated native kernels to SEAL into the run object (wire_auth, trunk_merge, head_export), pinned to the hash of the tree's installed library; empty seals none")
-        p.add_argument("--placement", default="spec_hosts", choices=("spec_hosts", "one_host", "relay_bench"),
+        p.add_argument("--placement", default="spec_hosts", choices=("spec_hosts", "one_host", "relay_bench", "spec_hosts_r16", "spec_hosts_cv"),
                        help="Sealed with the profile: host counts of the specification, or every trusted process on one host")
         p.add_argument("--service-cores", default="", help="Host-local: cores for trusted services, e.g. 32-41")
         p.add_argument("--load-cores", default="", help="Host-local: cores for simulated learner processes, e.g. 42-47")
         p.add_argument("--bench-single-relay", action="store_true", default=False,
                        help="Host fixture for the single-relay load bench: every simulated learner uses relay 0 for its session, grants and trunk")
+        p.add_argument("--wan-regions", default="", help="Host fixture (simulator only): put the trusted processes in four regions with a delay proxy on every link between sites; see ops/launch/fine3/wan_shim/plan.py (empty = no proxy, as always)")
+        p.add_argument("--wan-proxy-cores", default="", help="Host-local: cores for the delay proxies of --wan-regions")
+        p.add_argument("--wan-host-cores", default="", help="Host-local, with --wan-regions: four core sets separated by ';', one per modelled host; each trusted process is confined to the set of its host")
+        p.add_argument("--wan-role-pins", action="store_true", default=False, help="With --wan-host-cores: every trusted process gets cpus of its own inside its host's set")
         p.add_argument("--join-ramp-s", type=float, default=None, help="Spread of first joins in seconds (default: the simulator's own rule)")
 
     _add_common(
@@ -235,8 +246,18 @@ def main(argv=None) -> int:
         native_kernels=[k for k in str(getattr(args, 'native_kernels', '') or '').split(',') if k.strip()],
         control_store_fixture={k: v for k, v in (("heartbeat_ms", int(getattr(args, "control_store_heartbeat_ms", 0) or 0)),
                                                   ("election_timeout_ms", int(getattr(args, "control_store_election_timeout_ms", 0) or 0)),
+                                                  ("sealed_t_hb_max_ms", int(getattr(args, "sealed_t_hb_max_ms", 0) or 0)),
+                                                  ("corpus_auth_workers", int(getattr(args, "corpus_auth_workers", 0) or 0)),
+                                                  ("stack_dump_labels", str(getattr(args, "stack_dump_labels", "") or "")),
+                                                  ("stack_sample_labels", str(getattr(args, "stack_sample_labels", "") or "")),
+                                                  ("stop_hold_file", str(getattr(args, "stop_hold_file", "") or "")),
+                                                  ("sealed_rpc_submit_deadline_ms", int(getattr(args, "sealed_rpc_submit_deadline_ms", 0) or 0)),
+                                                  ("store_standby_peer_url", str(getattr(args, "store_standby_peer_url", "") or "")),
                                                   ("gomemlimit", str(getattr(args, "control_store_gomemlimit", "") or ""))) if v},
         cpu_sets=cpu_sets or None,
+        wan=({"regions": str(args.wan_regions), "proxy_cores": str(args.wan_proxy_cores),
+              "host_cores": str(args.wan_host_cores), "role_pins": bool(args.wan_role_pins)}
+             if str(getattr(args, "wan_regions", "") or "").strip() else None),
         join_ramp_s=args.join_ramp_s,
         bench_single_relay=bool(args.bench_single_relay),
     )

@@ -223,7 +223,7 @@ def record_proof() -> dict:
                                      disposition=ACCEPTED, step_s=1.0 / 3.0, density=0.125) for i in (1, 2, 3))
     rec = VersionRecord(run_epoch=0, term=3, fragment_id=5, version=17, kind=KIND_UPDATE, reason="",
                         digest="aa" * 16, prev_digest="bb" * 16, blob_cid="b2:" + "cc" * 32, contributors=contributors,
-                        stats=stats, reduction="rda", code_version="fx-det-gate", env_digest="dd" * 16)
+                        stats=stats, reduction="rda", code_version="det-gate", env_digest="dd" * 16)
     pre = TA._record_preimage(run_id="7e" * 16, run_epoch=0, fragment_id=5, version=17, prev_digest="bb" * 16,
                               digest="aa" * 16, blob_cid="b2:" + "cc" * 32, kind=KIND_UPDATE)
     seed = hashlib.sha256(b"determinism gate TEST key: not a secret").digest()
@@ -301,7 +301,7 @@ def make_evidence_fixture(path: Path) -> None:
     for i, width in enumerate((1024, 1024, 4096, 4096, 16384, 16384)):
         vec = (DV.vec(f"evidence fixture {i}", width, 0.6) + np.float32(0.01 * i)).to(torch.bfloat16)
         art = encode_federated_head_evidence(
-            vec, run_id="fx-det-gate", membership_epoch=0, key=ExpertStateKey(0, i), composer_id=20_000 + i,
+            vec, run_id="det-gate", membership_epoch=0, key=ExpertStateKey(0, i), composer_id=20_000 + i,
             base_version=i, base_checksum="00" * 32, snapshot_sequence=1, source_step=1, assignment_count=10 + i,
             total_assignment_count=10 + i, codec="hq4", semantics="absolute", adapter_scaling="rslora",
         ).artifact

@@ -102,14 +102,147 @@ RELAY_DEATH_PROFILES: tuple[str, ...] = tuple(
     base + RELAY_DEATH_SUFFIX
     for base in (PROFILE_SCALE_1K_V2, *RELAY_WORKER_PROCESSES_BY_PROFILE, *HEAD_SECTIONS_PROFILES,
                  *QUORUM_HOLD_PROFILES, *PURE_MEMO_PROFILES, *PUBLICATION_ADDITIVE_PROFILES))
+# Variants that also seal relay_tier_policy.relay_capacity (mesh/control/relay_capacity.py,
+# unpublished engineering notes): any relay death name above plus one of the suffixes below. Every other value is the
+# value of that name. Each suffix is one fixed block; an unpublished measurement holds the rungs behind each.
+RELAY_CAPACITY_BY_SUFFIX: dict[str, dict[str, Any]] = {
+    "_c1": {"v": 1, "native_encoder": True},
+    "_c2": {"v": 1, "native_encoder": True, "shard_follower_poll_ms": 250, "shard_leader_tick_ms": 250},
+    "_c2p": {"v": 1, "shard_follower_poll_ms": 250, "shard_leader_tick_ms": 250},
+    "_cs": {"v": 1, "switch_interval_us": 1000},
+    "_c6": {"v": 1, "native_encoder": True, "shard_follower_poll_ms": 250, "shard_leader_tick_ms": 250,
+            "mirror_pull_min_ms": 3000, "switch_interval_us": 1000, "store_deadline_watch": True,
+            "worker_health_probe_ms": 2000},
+    "_ch": {"v": 1, "worker_health_probe_ms": 2000},
+    "_c7": {"v": 1, "native_encoder": True, "shard_follower_poll_ms": 250, "shard_leader_tick_ms": 250,
+            "mirror_pull_min_ms": 3000, "switch_interval_us": 1000, "store_deadline_watch": True,
+            "worker_health_probe_ms": 2000, "forward_close_grace_ms": 2000},
+    "_c3": {"v": 1, "native_encoder": True, "shard_follower_poll_ms": 250, "shard_leader_tick_ms": 250,
+            "mirror_pull_min_ms": 3000},
+    "_c4": {"v": 1, "native_encoder": True, "shard_follower_poll_ms": 250, "shard_leader_tick_ms": 250,
+            "mirror_pull_min_ms": 3000, "switch_interval_us": 1000},
+    "_c5": {"v": 1, "native_encoder": True, "shard_follower_poll_ms": 250, "shard_leader_tick_ms": 250,
+            "mirror_pull_min_ms": 3000, "switch_interval_us": 1000, "store_deadline_watch": True},
+}
+RELAY_CAPACITY_PROFILES: dict[str, str] = {
+    base + suffix: suffix for base in RELAY_DEATH_PROFILES for suffix in RELAY_CAPACITY_BY_SUFFIX}
+# Two measurement variants of ONE name (scale_1k_v2_qh_rd, the profile of the seventh scale shift's series) for
+# the offers' path through the relays: "_oc" also seals legacy_trunk_home.offer_coding compact1 (learners
+# upload the compact coding, relays expand and keep the expanded frame); "_ok" seals that and
+# legacy_trunk_home.offers_stay_compact (relays keep, copy and hand on the frame as uploaded; the home expands
+# it). Every other value is the value of scale_1k_v2_qh_rd.
+OFFER_CODING_SUFFIX = "_oc"
+OFFERS_KEPT_SUFFIX = "_ok"
+OFFER_PATH_BASE = PROFILE_SCALE_1K_V2 + QUORUM_HOLD_SUFFIX + RELAY_DEATH_SUFFIX
+OFFER_PATH_PROFILES: tuple[str, ...] = (OFFER_PATH_BASE + OFFER_CODING_SUFFIX, OFFER_PATH_BASE + OFFERS_KEPT_SUFFIX)
+# Variants that also seal the time limits for links that cross regions and home internet
+# (relay_tier_policy.wide_area: mesh/control/wide_area.py, unpublished engineering notes): any scale_1k_v2 name above
+# plus "_wa". Every other value is the value of that name. connect_deadline_ms 5000: three round trips of
+# 500 ms and one lost opening packet (the system sends it again after 1 s) fit. join_fanout 8: the
+# widest the production trunk learner's own sealed hydrate_workers may be.
+WIDE_AREA_SUFFIX = "_wa"
+# keepalive 25 s with 60 s for the answer: under the 30 s after which the quickest home routers forget a silent
+# connection, and long enough for an answer that waits behind an upload. head_reads_together: a head publication's
+# reads at one revision in one request (it needs the head sections variant's batched inventory to have an effect).
+# Relay side: store_attempt_ms 5000 (one voter gets 5 s to connect or to answer a read before the next is
+# asked), store_home_s 60 (back to the first voter of the list after a minute), relay_store_fanout 8 (a vouch
+# commit's removals side by side), peer_probe_ms 2000 (a first probe of a relay 230 ms away needs 0.93 s).
+WIDE_AREA_SCALE_1K: dict[str, Any] = {"v": 1, "connect_deadline_ms": 5000, "join_fanout": 8, "keepalive_s": 25,
+                                      "keepalive_timeout_s": 60, "head_reads_together": 1, "member_reads_together": 1,
+                                      "store_attempt_ms": 5000,
+                                      "store_home_s": 60, "relay_store_fanout": 8, "peer_probe_ms": 2000,
+                                      "admit_connect_retry_s": 120}
+WIDE_AREA_PROFILES: tuple[str, ...] = tuple(
+    base + WIDE_AREA_SUFFIX
+    for base in (PROFILE_SCALE_1K_V2, *RELAY_WORKER_PROCESSES_BY_PROFILE, *HEAD_SECTIONS_PROFILES,
+                 *QUORUM_HOLD_PROFILES, *PURE_MEMO_PROFILES, *PUBLICATION_ADDITIVE_PROFILES,
+                 *RELAY_DEATH_PROFILES))
+# Variants of the wide area variants that also seal the learner's choice of relays by its own measured round
+# trip: any "_wa" name plus "_nr". Every other value is the value of that name. relay_band_ms 25: relays less
+# than 25 ms farther than the nearest are equally near (the relays of one host or one region); relay_probe_s
+# 60: measured again every minute (a proof run of eleven minutes must show a learner coming back; a real run
+# would seal minutes); nearest_relays 3: the trunk lane uses three relays. And learner_tier.
+# max_learners_per_relay becomes twice a relay's even share of the expected learners (at least 8) instead of
+# 4,096: a relay that already serves that many refuses a new session and the learner takes its next nearest,
+# so a crowded region spills over instead of overloading its relays.
+NEAR_RELAY_SUFFIX = "_nr"
+NEAR_RELAY_SCALE_1K: dict[str, Any] = {"relay_band_ms": 25, "relay_probe_s": 60, "nearest_relays": 3}
+NEAR_RELAY_PROFILES: tuple[str, ...] = tuple(base + NEAR_RELAY_SUFFIX for base in WIDE_AREA_PROFILES)
+# Variants of the wide area variants for a control store whose VOTERS are in several regions (every store
+# round then takes 50 to 250 ms; unpublished engineering notes part 2): any "_wa" name plus "_vr". Every other value is
+# the value of that name. grant_queue_ms 12000: a grant waits up to 12 s in a relay's queue instead of 4.2 s
+# (the simulator seals a 15 s query deadline, of which 0.85 is the ceiling); anchor_reads_together: a process
+# reads a new head's delivery for its admission checks once, not once per checking thread.
+VOTER_REGIONS_SUFFIX = "_vr"
+VOTER_REGIONS_SCALE_1K: dict[str, Any] = {"grant_queue_ms": 12000, "anchor_reads_together": 1}
+VOTER_REGIONS_PROFILES: tuple[str, ...] = tuple(base + VOTER_REGIONS_SUFFIX for base in WIDE_AREA_PROFILES)
+# Variants that also seal the recovery of the control store after the loss of its voters' host
+# (relay_tier_policy.store_recovery: mesh/control/store_recovery.py, unpublished engineering notes): any scale_1k_v2 name
+# above plus "_sr". Every other value is the value of that name. With it go the two keys a re-entry needs:
+# relay_tier_policy.blackout_reentry (the operator key orders a re-entry; the validators sign by themselves for
+# a plain outage up to 1800 s) and relay_session_recovery (a running relay recovers its own session).
+# store_recovery.standby_peer_urls is NOT a profile value (it is an address of the host): a run seals its own,
+# and the coherence check leaves that one field out of the comparison.
+STORE_RECOVERY_SUFFIX = "_sr"
+STORE_RECOVERY_SCALE_1K: dict[str, Any] = {"v": 1, "max_lost_heads": 2}
+BLACKOUT_REENTRY_SCALE_1K: dict[str, Any] = {"v": 1, "max_outage_s": 1800}
+STORE_RECOVERY_PROFILES: tuple[str, ...] = tuple(
+    base + STORE_RECOVERY_SUFFIX
+    for base in (PROFILE_SCALE_1K_V2, *RELAY_WORKER_PROCESSES_BY_PROFILE, *HEAD_SECTIONS_PROFILES,
+                 *QUORUM_HOLD_PROFILES, *PURE_MEMO_PROFILES, *PUBLICATION_ADDITIVE_PROFILES,
+                 *RELAY_DEATH_PROFILES, *WIDE_AREA_PROFILES, *NEAR_RELAY_PROFILES, *VOTER_REGIONS_PROFILES))
 PROFILE_NAMES: tuple[str, ...] = (PROFILE_SCALE_1K_V1, PROFILE_SCALE_1K_V2, *DIAGNOSTIC_OMITS,
                                   *RELAY_WORKER_PROCESSES_BY_PROFILE, *HEAD_SECTIONS_PROFILES,
                                   *QUORUM_HOLD_PROFILES, *PURE_MEMO_PROFILES, *PUBLICATION_ADDITIVE_PROFILES,
-                                  *RELAY_DEATH_PROFILES)
+                                  *RELAY_DEATH_PROFILES, *WIDE_AREA_PROFILES, *NEAR_RELAY_PROFILES,
+                                  *STORE_RECOVERY_PROFILES, *VOTER_REGIONS_PROFILES, *OFFER_PATH_PROFILES,
+                                  *RELAY_CAPACITY_PROFILES)
+
+
+def _without_store_recovery(name: str) -> str:
+    """The profile name whose values a store recovery variant takes."""
+    return name[:-len(STORE_RECOVERY_SUFFIX)] if name in STORE_RECOVERY_PROFILES else name
+
+
+def _without_voter_regions(name: str) -> str:
+    """The profile name whose values a voters-in-regions variant takes (a store recovery variant: of its base)."""
+    name = _without_store_recovery(name)
+    return name[:-len(VOTER_REGIONS_SUFFIX)] if name in VOTER_REGIONS_PROFILES else name
+
+
+def _without_relay_capacity(name: str) -> str:
+    """The profile name whose values a relay capacity variant takes."""
+    suffix = RELAY_CAPACITY_PROFILES.get(name)
+    return name[:-len(suffix)] if suffix else name
+
+
+def _without_offer_path(name: str) -> str:
+    """The profile name whose values an offer path variant takes."""
+    return OFFER_PATH_BASE if name in OFFER_PATH_PROFILES else name
+
+
+def near_relay_capacity(expected_learners: int, relays: int) -> int:
+    """Sealed learner_tier.max_learners_per_relay of a "_nr" variant: twice a relay's even share, at least 8."""
+    return max(8, int(math.ceil(2.0 * int(expected_learners) / max(1, int(relays)))))
+
+
+def _without_near_relay(name: str) -> str:
+    """The profile name whose values a near relay variant takes (a store recovery variant: of its base)."""
+    name = _without_voter_regions(name)
+    return name[:-len(NEAR_RELAY_SUFFIX)] if name in NEAR_RELAY_PROFILES else name
+
+
+def _without_wide_area(name: str) -> str:
+    """The profile name whose values a wide area variant takes (a near relay variant: of its base)."""
+    name = _without_near_relay(name)
+    return name[:-len(WIDE_AREA_SUFFIX)] if name in WIDE_AREA_PROFILES else name
 
 
 def _without_relay_death(name: str) -> str:
-    """The profile name whose values a relay death variant takes."""
+    """The profile name whose values a relay death variant takes (a relay capacity, offer path or wide area
+    variant: of its base). The wide area suffixes stand on names without a relay capacity or offer path
+    suffix: no name carries both."""
+    name = _without_offer_path(_without_relay_capacity(_without_wide_area(name)))
     return name[:-len(RELAY_DEATH_SUFFIX)] if name in RELAY_DEATH_PROFILES else name
 
 
@@ -147,6 +280,8 @@ GRANTS_PER_SHARD_PER_S = 6.0
 GRANTS_PER_SHARD_PER_S_BY_PROFILE: dict[str, float] = {
     PROFILE_SCALE_1K_V2: 3.0, "scale_1k_v2_w2": 3.0, "scale_1k_v2_w3": 3.0, "scale_1k_v2_w4": 3.0,
 }
+# Voters in several regions (the `_vr` names): see SIZING_SOURCES["grant_shards_voter_regions"].
+GRANTS_PER_SHARD_PER_S_VOTER_REGIONS = 0.75
 GRANT_HEADROOM = 1.4
 
 SIZING_SOURCES: dict[str, str] = {
@@ -185,6 +320,16 @@ SIZING_SOURCES: dict[str, str] = {
         "170 learners beside its relay work, ran at 0.9 to 1.0 of a core, and after a shard leader "
         "kill every leader refused completions at its commit queue for minutes. Source: "
         "an unpublished measurement and a53fabe75_c1_n512 (unpublished engineering notes)."
+    ),
+    "grant_shards_voter_regions": (
+        "the `_vr` names only: ceil(1.4 * (N / 40 s) / 0.75 grants per second per shard), between 1 and 16 "
+        "(12 at 256; 16, the most there are, from 343 learners up: above that the shards are again too "
+        "few and this layout is NOT sized). A relay has one grant worker thread; a batch is a store read, "
+        "the transaction and for an issue one more read, each a round to the voters: 78 to 223 ms with "
+        "voters 50 to 230 ms apart against about 1 ms on one host. Three shards carried 2.9 grants per "
+        "second between them at their limit and refused 2,708 completions at the 12 s queue bound. "
+        "Source: an unpublished measurement and "
+        "73b4f593a_n32_3reg_samp/stack_samples_relay-1.txt (unpublished engineering notes)."
     ),
     "grant_runtime": (
         "group commit, issue batching, forward and auth caches on; batches of 32; backlog caps "
@@ -249,7 +394,23 @@ PLACEMENT_ONE_HOST = "one_host"       # every trusted process on one host with a
 # A single-relay load bench: the simulator's smallest cluster (3 relays, 3 trunk homes, 1 corpus replica); the
 # bench driver sends every learner to one of the relays (an unpublished measurement, unpublished engineering notes section 1).
 PLACEMENT_RELAY_BENCH = "relay_bench"
-PLACEMENTS: tuple[str, ...] = (PLACEMENT_SPEC_HOSTS, PLACEMENT_ONE_HOST, PLACEMENT_RELAY_BENCH)
+# A measurement of the relay count alone: the counts of spec_hosts with 16 relays instead of the formula's
+# 12 or 24 (the homes stay at 12, the grant shards and every size follow the expected learners as always).
+PLACEMENT_SPEC_HOSTS_16_RELAYS = "spec_hosts_r16"
+# Dedicated control relays: the counts of spec_hosts plus THREE relays that are the control voters and nothing
+# else. Under this sealed placement a voter relay contends for no grant shard (dyn_relay/composition.py) and is
+# left out of the shard balance; the simulator seats no trunk home on a voter and sends no learner to one. The
+# relays of the formula (12 up to 1,024 learners) then each lead one grant shard and carry no voter work.
+PLACEMENT_SPEC_HOSTS_CONTROL_RELAYS = "spec_hosts_cv"
+CONTROL_RELAYS_DEDICATED = 3
+PLACEMENTS: tuple[str, ...] = (PLACEMENT_SPEC_HOSTS, PLACEMENT_ONE_HOST, PLACEMENT_RELAY_BENCH,
+                               PLACEMENT_SPEC_HOSTS_16_RELAYS, PLACEMENT_SPEC_HOSTS_CONTROL_RELAYS)
+
+
+def control_relays_dedicated(run_object) -> bool:
+    """True only when the run object seals a scale profile with the dedicated control relay placement."""
+    block = run_object.get(BLOCK_KEY) if isinstance(run_object, Mapping) else None
+    return isinstance(block, Mapping) and block.get("placement") == PLACEMENT_SPEC_HOSTS_CONTROL_RELAYS
 
 _BLOCK_KEYS = (
     "v", "name", "expected_learners", "placement", "proof_run", "relays", "trunk_homes", "corpus_replicas",
@@ -296,9 +457,15 @@ def derive(name: str, expected_learners: int, placement: str = PLACEMENT_SPEC_HO
         relays, homes, replicas = 3, 3, 1
     else:
         relays = 6 if n <= 128 else (12 if n <= 1024 else 24)
+        if placement == PLACEMENT_SPEC_HOSTS_16_RELAYS:
+            relays = 16
         homes = min(12, relays)
+        if placement == PLACEMENT_SPEC_HOSTS_CONTROL_RELAYS:
+            relays += CONTROL_RELAYS_DEDICATED      # the homes stay on the relays of the formula
         replicas = 2 if n <= 512 else 3
     per_shard = GRANTS_PER_SHARD_PER_S_BY_PROFILE.get(_without_head_sections(name), GRANTS_PER_SHARD_PER_S)
+    if _without_store_recovery(name) in VOTER_REGIONS_PROFILES:
+        per_shard = GRANTS_PER_SHARD_PER_S_VOTER_REGIONS
     shards = max(1, min(16, int(math.ceil(GRANT_HEADROOM * (n / float(GRANT_PERIOD_S)) / per_shard))))
     slots = max(64, min(1024, _pow2_at_least(int(math.ceil(n / 4.0)))))
     workers = 2 * slots
@@ -392,10 +559,27 @@ def selected_blocks(block: Mapping[str, Any]) -> dict[str, Any]:
         out["relay_tier_policy"]["pure_memo"] = dict(PURE_MEMO_SCALE_1K)
     if _without_relay_death(str(b["name"])) in PUBLICATION_ADDITIVE_PROFILES:
         out["legacy_trunk_home"]["publication_additive"] = dict(PUBLICATION_ADDITIVE_SCALE_1K)
-    if str(b["name"]) in RELAY_DEATH_PROFILES:
+    if str(b["name"]) in RELAY_CAPACITY_PROFILES:
+        out["relay_tier_policy"]["relay_capacity"] = dict(RELAY_CAPACITY_BY_SUFFIX[RELAY_CAPACITY_PROFILES[str(b["name"])]])
+    if _without_offer_path(_without_relay_capacity(_without_wide_area(str(b["name"])))) in RELAY_DEATH_PROFILES:
         out["relay_tier_policy"]["grant_shard_balance"] = dict(GRANT_SHARD_BALANCE_SCALE_1K)
         out["relay_tier_policy"]["head_publication"] = dict(HEAD_PUBLICATION_SCALE_1K)
         out["relay_tier_policy"]["request_line"] = dict(REQUEST_LINE_SCALE_1K)
+    if _without_near_relay(str(b["name"])) in WIDE_AREA_PROFILES:
+        out["relay_tier_policy"]["wide_area"] = dict(WIDE_AREA_SCALE_1K)
+    if str(b["name"]) in STORE_RECOVERY_PROFILES:
+        out["relay_tier_policy"]["store_recovery"] = dict(STORE_RECOVERY_SCALE_1K)
+        out["relay_tier_policy"]["blackout_reentry"] = dict(BLACKOUT_REENTRY_SCALE_1K)
+        out["relay_tier_policy"]["relay_session_recovery"] = True
+    if _without_store_recovery(str(b["name"])) in VOTER_REGIONS_PROFILES:
+        out["relay_tier_policy"]["wide_area"].update(VOTER_REGIONS_SCALE_1K)
+    if _without_voter_regions(str(b["name"])) in NEAR_RELAY_PROFILES:
+        out["relay_tier_policy"]["wide_area"].update(NEAR_RELAY_SCALE_1K)
+        out["learner_tier"]["max_learners_per_relay"] = near_relay_capacity(int(b["expected_learners"]), int(b["relays"]))
+    if str(b["name"]) in OFFER_PATH_PROFILES:
+        out["legacy_trunk_home"]["offer_coding"] = "compact1"
+        if str(b["name"]).endswith(OFFERS_KEPT_SUFFIX):
+            out["legacy_trunk_home"]["offers_stay_compact"] = True
     if omit in ("update_guards", "relay_tier_policy"):
         out[omit] = None
     elif omit == "grant_runtime":
@@ -415,6 +599,15 @@ def optional(run_or_policy: Mapping[str, Any] | None) -> dict[str, Any] | None:
 
 def is_sealed(run_or_policy: Mapping[str, Any] | None) -> bool:
     return isinstance(run_or_policy, Mapping) and run_or_policy.get(BLOCK_KEY) is not None
+
+
+def _without_standby_address(rp: Mapping[str, Any]) -> dict[str, Any]:
+    """The sealed relay tier policy without store_recovery.standby_peer_urls (an address of the run's own
+    hosts, not a profile value)."""
+    out = dict(rp)
+    if isinstance(out.get("store_recovery"), Mapping):
+        out["store_recovery"] = {k: v for k, v in out["store_recovery"].items() if k != "standby_peer_urls"}
+    return out
 
 
 def coherence_errors(run: Mapping[str, Any]) -> list[str]:
@@ -443,7 +636,7 @@ def coherence_errors(run: Mapping[str, Any]) -> list[str]:
     if want["relay_tier_policy"] is None:
         if rp is not None:
             errs.append("relay_tier_policy must be absent under this diagnostic variant")
-    elif not isinstance(rp, Mapping) or dict(rp) != want["relay_tier_policy"]:
+    elif not isinstance(rp, Mapping) or _without_standby_address(rp) != want["relay_tier_policy"]:
         errs.append(f"relay_tier_policy: sealed={dict(rp) if isinstance(rp, Mapping) else rp!r} profile={want['relay_tier_policy']!r}")
 
     ug = run.get("update_guards")
@@ -572,6 +765,7 @@ ENV_ALLOW_NAMES: frozenset[str] = frozenset({
     "MESH_CANON_TLS_CA",
     "MESH_CUTLASS_DIR",
     "MESH_DYN_RUN_DIR",
+    "MESH_DYN_ATTEST_RELEASE_DIR",      # where the operator placed the signed releases for this host's relay
     "MESH_START_LINE_DIR",
     "MESH_TRUNK_GENESIS_DIR",
     "MESH_TRUNK_SYNCER_STATE_DIR",

@@ -7,7 +7,7 @@ lease renewal and linearizable read waits for it. The two values are now paramet
 """
 import inspect
 
-from ops.fleet import test_environment as TE
+from ops.launch.fine3 import local_env as TE
 
 
 def test_defaults_are_the_old_values():

@@ -22,9 +22,11 @@ A run has the production shape when its run object seals every key that [product
 | expert lane profile | Poll caller check, open-fleet sparse fold, trusted owner hosting, owner host slots, the digest of the owner slots' genesis bank |
 | top level | `data_source: canon_server`, `trunk_authority: legacy_home`, `native_lr_schedule`, `credential_validity`, `state_paging`, `max_nodes`, `production_launch: true` |
 
-`prodshape_ctl.py template` writes a template with these blocks on top of a shape's own template (`build_template` in [prodshape_ctl.py](../../../ops/launch/fine3/prodshape_ctl.py)). Three required keys are not in its defaults and are added with `--set`; `finalize` seals the outage map and the genesis bank digest. [start-ceremony.md](start-ceremony.md) shows the commands.
+`prodshape_ctl.py template` writes a template with these blocks on top of a shape's own template (`build_template` in [prodshape_ctl.py](../../../ops/launch/fine3/prodshape_ctl.py)), also sealing `legacy_trunk_home.guard_windows_live_only`, `outage.heads_orphan_import` and `outage.heads_journal_resume` (all ALLOWED). Three required keys are not in its defaults and are added with `--set`; `finalize` seals the outage map and the genesis bank digest. [start-ceremony.md](start-ceremony.md) shows the commands.
 
-Keys a production run may not seal include `scale_profile`, `native_kernels` and the `cpu_*` blocks (PROOF-ONLY), and `failpoints` and `rendezvous_enabled` (FORBIDDEN for every run).
+Optional production blocks (ALLOWED): `relay_tier_policy.store_recovery` (non-voting standby and operator-signed restore when voters share one host), `relay_tier_policy.wide_area` (cross-region link timers; `wide_area.grant_queue_ms` and `wide_area.anchor_reads_together` stay PROOF-ONLY) and `expert_lane_env.MESH_EVL_OWNER_HOST_REPLICA=1` with `MESH_EVL_OWNER_HOST_REPLICA_CKPT_EVERY=0` (standby owner-host journal replication).
+
+Keys a production run may not seal include `scale_profile`, `native_kernels`, `template.join_transport`, `relay_tier_policy.relay_capacity`, `update_guards.small_cohort_reference_*`, `update_guards.spot_*`, `run.attestation`, `run.learner_protection` and the `cpu_*` blocks (all PROOF-ONLY), and `failpoints` and `rendezvous_enabled` (FORBIDDEN for every run).
 
 ## Proof run and production run
 
@@ -74,10 +76,11 @@ On the small shape a trunk fragment has few parameters and honest offers exceed 
 
 ## Known gaps in the shape
 
-- Update guard layers 3 and 4 check nothing on real hardware. The reference worker's `spark` and `mlx` back ends answer `backend_not_implemented` ([reference_worker.py](../../../mesh/guards/reference_worker.py)). The loss probe is sealed in calibration mode (`loss_probe_expected_gain_ppm: 0`): it records and flags nobody.
+- Update guard layers 3 and 4 check nothing on real GPU hardware. The reference worker's `spark` and `mlx` back ends answer `backend_not_implemented` ([reference_worker.py](../../../mesh/guards/reference_worker.py)); `native_cpu` runs only on the small CPU kit shape. The loss probe is sealed in calibration mode (`loss_probe_expected_gain_ppm: 0`): it records and flags nobody.
 - `learner_tier` is REQUIRED. The fleet has not been shown at 1,000 learners on hardware.
 - The admission signers and the admission coordinator listen in plain HTTP.
-- `relays --auto-resume` is PROOF-ONLY. See [day-two.md](day-two.md) for what that means after a full relay outage.
+- `relays --auto-resume` is PROOF-ONLY. After a full relay outage a production run re-enters with `authorize-reentry` and the operator key; see [day-two.md](day-two.md).
+- A production run of a shape needs a guard calibration record for that shape under `ops/launch/fine3/guard_calibration/<shape>.json` (provisional records ship for the two reference shapes; new ones are built with [derive_calibration.py](../../../scripts/derive_calibration.py)). Without one, `prepare` and `finalize` stop with `REFUSED_NO_GUARD_CALIBRATION_RECORD` ([production_policy.py](../../../mesh/control/production_policy.py)).
 - `check-folds` takes the evidence bytes from the owner slots' journals. It compares them with no record signed by a learner. See [day-two.md](day-two.md).
 
 ## See also

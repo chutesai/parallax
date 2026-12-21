@@ -1160,7 +1160,7 @@ class RelayPool:
     def __init__(self, relay_set: dict, *, selection: dict | None, clock: Callable[[], int] = _wall_ms,
                  rpc_factory: Callable[[str], object] = DynRpcClient, seed: int = 0,
                  probe_timeout_s: float = 2.0, participant_key: bytes | str | None = None,
-                 run_object=None):
+                 run_object=None, fanout: int = 0, fanout_wait_s: float = 10.0):
         self._lock = threading.RLock()
         self._clock = clock
         self._rpc_factory = rpc_factory
@@ -1181,8 +1181,13 @@ class RelayPool:
         with self._lock:
             self.selector.set_relays(relay_set["entries"], relay_set)
         try:
-            for peer in (self.primary(), *self.standbys()):
-                self._client(self.endpoint(peer))
+            first = [self.endpoint(peer) for peer in (self.primary(), *self.standbys())]
+            if fanout and fanout > 1:
+                # Sealed relay_tier_policy.wide_area.join_fanout: the same clients, built side by side and
+                # connected before the first request (each costs five round trips one after the other).
+                self._open_together(list(dict.fromkeys(first)), int(fanout), float(fanout_wait_s))
+            for endpoint in first:
+                self._client(endpoint)
         except BaseException:
             try:
                 self.close()
@@ -1262,6 +1267,10 @@ class RelayPool:
         with self._lock:
             return multiaddr_hostport(self.selector.dial(self.selector.endpoint(peer, "bulk"))["multiaddr"])
 
+    def client_for_endpoint(self, endpoint: str):
+        """The direct RPC client of one relay endpoint (``host:port``), built when first asked for."""
+        return self._client(str(endpoint))
+
     def _client(self, endpoint: str):
         with self._lock:
             if self._closed:
@@ -1270,6 +1279,64 @@ class RelayPool:
             if client is None:
                 client = self._clients[endpoint] = self._rpc_factory(endpoint)
             return client
+
+    def close_clients_except(self, endpoints) -> int:
+        """Close the clients of every relay endpoint that is neither named here nor the primary or a standby
+        (a learner that connected to every relay to measure them keeps the near ones). Returns how many."""
+        keep = {str(e) for e in endpoints}
+        with self._lock:
+            keep.update(self.endpoint(peer) for peer in (self.primary(), *self.standbys()))
+            gone = [(e, c) for e, c in self._clients.items() if e not in keep]
+            for endpoint, _client in gone:
+                self._clients.pop(endpoint, None)
+        for _endpoint, client in gone:
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001
+                pass
+        return len(gone)
+
+    def open_clients(self, endpoints, *, parallel: int = 8, wait_s: float = 10.0) -> None:
+        """Build and connect the clients of these relay endpoints together (see ``_open_together``)."""
+        self._open_together(list(dict.fromkeys(str(e) for e in endpoints)), int(parallel), float(wait_s))
+
+    def _open_together(self, endpoints: list[str], parallel: int, wait_s: float) -> None:
+        """Build the clients of ``endpoints`` at most ``parallel`` at once and wait (bounded) until each is
+        connected. A client that cannot be built is left to the ordinary path, which raises as before."""
+        todo = [e for e in endpoints if e not in self._clients]
+        if not todo:
+            return
+        built: dict[str, object] = {}
+        gate = threading.Semaphore(max(1, parallel))
+
+        def build(endpoint: str) -> None:
+            with gate:
+                try:
+                    client = self._rpc_factory(endpoint)
+                except Exception:  # noqa: BLE001 - the serial path reports it
+                    return
+                built[endpoint] = client
+                ready = getattr(client, "wait_ready", None)
+                if callable(ready):
+                    try:
+                        ready(wait_s)
+                    except Exception:  # noqa: BLE001 - not connected yet: the first request connects
+                        pass
+
+        threads = [threading.Thread(target=build, args=(e,), name="relay-pool-open", daemon=True) for e in todo]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        with self._lock:
+            for endpoint, client in built.items():
+                if self._closed or endpoint in self._clients:
+                    try:
+                        client.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                else:
+                    self._clients[endpoint] = client
 
     def _probe(self, endpoint: dict, byte_limit: int):
         """Y's probe sender: an authenticated empty DynProbe.Probe (B4.7); None before Join.
@@ -1612,6 +1679,10 @@ class ViewPoller:
     """Refreshes the head, ingests RelayHealth, pulls the TrainerView, verifies it (B3.3.2), and
     writes it atomically for the ranks. No usable head -> no view is delivered (B4.6 rule 5)."""
 
+    # After a pass that was refused the next pass starts no sooner than this, whoever asks for it
+    # (``_wait_after_refusal``). A pass that succeeded is followed at once by a requested one, as always.
+    REFUSED_RETRY_MIN_S = 0.25
+
     def __init__(self, pool: RelayPool, keeper: HeadKeeper, *, signer: RpcSigner, participant_id: str,
                  incarnation: int, writer: HandoffSender, interval_s: float, attempt_s: float,
                  cancel: threading.Event | None = None, native_head_marker: Path | None = None,
@@ -1795,6 +1866,21 @@ class ViewPoller:
             if self._wake.wait(remaining):
                 return
 
+    def _wait_after_refusal(self, not_before, previous_stamp):
+        # A pass that ended in a refusal (no usable head, a relay that does not answer) is not repeated
+        # at once because somebody asks: a rank whose permission is refused asks again on every poll
+        # (``DynamicLearner._check_scoped``), and each pass is three calls to the sidecar: a learner in a
+        # hold made some 80 passes a second (an unpublished measurement). The request stays queued. A new
+        # native head (the marker file) ends the wait at once, as does the stop.
+        while not self.cancel.is_set() and not self._stop.is_set():
+            remaining = not_before - time.monotonic()
+            if remaining <= 0:
+                return
+            if self._native_head_marker is not None and self._native_head_stamp() != previous_stamp:
+                return
+            if self._stop.wait(min(remaining, .05)):
+                return
+
     def _run(self) -> None:
         next_poll = 0.
         while not (self._stop.is_set() or self.cancel.is_set()):
@@ -1807,6 +1893,7 @@ class ViewPoller:
             previous_stamp = self._native_head_stamp()
             due = time.monotonic() >= next_poll
             attempted = False
+            refused = False
             try:
                 with cbor.decoding_scope():
                     self.refresh()
@@ -1816,15 +1903,20 @@ class ViewPoller:
                         attempted = True
                         self.poll_once()
             except DynError as exc:
+                refused = True
                 self.rejected.append(exc.status)
                 del self.rejected[:-32]
                 log.info("parallax view not taken: %s", exc.status.name)
             except Exception:  # noqa: BLE001 - the poller never dies silently mid-run
+                refused = True
                 log.exception("parallax view poller failed")
+            ended = time.monotonic()
             if requested or due or attempted:
                 next_poll = time.monotonic()+self.interval_s
             # Same-head hints do not postpone the original periodic live
             # source check, allocate a new view, or extend delivered validity.
             self._wait_for_input(next_poll, previous_stamp)
+            if refused:
+                self._wait_after_refusal(ended + self.REFUSED_RETRY_MIN_S, previous_stamp)
             if self._stop.is_set() or self.cancel.is_set():
                 return

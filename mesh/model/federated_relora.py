@@ -6078,7 +6078,13 @@ class FederatedReLoRAAdamW:
         self,
         runtimes: list[FederatedReLoRALayerRuntime],
         config: FederatedReLoRAConfig,
+        *,
+        zeros_like=None,
     ) -> None:
+        # ``zeros_like`` (default: torch.zeros_like) makes the zero moments.  A host that never
+        # steps this optimizer (the MLX learner: its adapters are stepped on the device) passes
+        # an allocator whose zeros take memory only where they are written.
+        _moment_zeros = torch.zeros_like if zeros_like is None else zeros_like
         self.runtimes = list(runtimes)
         self.config = config
         self.moments: dict[
@@ -6252,9 +6258,9 @@ class FederatedReLoRAAdamW:
                     else torch.float32
                 )
                 self.moments[id(parameter)] = (
-                    torch.zeros_like(parameter, dtype=momentum_dtype),
+                    _moment_zeros(parameter, dtype=momentum_dtype),
                     (
-                        torch.zeros_like(
+                        _moment_zeros(
                             parameter,
                             dtype=(torch.bfloat16 if adamw_mixed else torch.float32),
                         )
@@ -18668,10 +18674,15 @@ class FederatedReLoRACoordinator:
             for expert_id in range(runtime.n_experts)
             if self._fold_item_allowed(_FoldItem(runtime_index, expert_id))
         ]
-        for owner in range(self.world_size):
-            owner_items = [item for item in all_items if self._owner(item) == owner]
-            if not owner_items:
-                continue
+        # The owners that hold something, in ascending order (as the walk over every composer id
+        # of the roster visited them).  The roster size is not a number of owners: for a learner
+        # of the learner tier it is its leased composer id plus one (16,385 and up, to 990,001),
+        # and the walk asked every expert's owner once for each of those ids.
+        items_by_owner: dict[int, list] = {}
+        for item in all_items:
+            items_by_owner.setdefault(int(self._owner(item)), []).append(item)
+        for owner in sorted(o for o in items_by_owner if 0 <= o < int(self.world_size)):
+            owner_items = items_by_owner[owner]
             if self._owner_local_src(owner) is None:
                 # Off-node owner. At CHECKPOINT LOAD the schema-10 payload
                 # carries the consumer-side bank for these experts; install it

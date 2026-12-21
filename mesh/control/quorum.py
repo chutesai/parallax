@@ -203,7 +203,16 @@ class QuorumWorkflow:
         hits = [pid for pid, ident in self.identities.items() if set(m.peer_urls) & set(ident.peer_urls)]
         return hits[0] if len(hits) == 1 else None
 
+    # The verified run object when it seals relay_tier_policy.store_recovery (set by from_run_object), else
+    # None: with it the one sealed non-voting standby member is set aside before the bijection (refused if it
+    # votes); see mesh/control/store_recovery.py. A membership CHANGE is not made easier by it: a workflow
+    # still compares the whole member list with the committed membership.
+    store_recovery = None
+
     def map_members(self, members: list[Member]) -> dict[bytes, Member]:
+        if self.store_recovery is not None:
+            from . import store_recovery as _SR
+            members = _SR.without_sealed_standby(self.store_recovery, members)
         return map_members(self.identities, members)
 
     @classmethod
@@ -221,7 +230,13 @@ class QuorumWorkflow:
                 S.lineage_binding(**S.binding_of(ro)), run_object=ro,
                 supported_run_versions=(ro['v'],), identities=kwargs['identities'],
                 role_cert_live=kwargs['role_cert_live'])
-        return cls(store, ro["run_id"], S.lineage_binding(*[ro[k] for k in
+        from . import store_recovery as _SR
+        if _SR.policy(ro) is not None:
+            kwargs = dict(kwargs)
+            sealed_store_recovery = ro
+        else:
+            sealed_store_recovery = None
+        return cls._with_store_recovery(sealed_store_recovery, store, ro["run_id"], S.lineage_binding(*[ro[k] for k in
                    ("run_genesis_id", "run_id", "lineage_id")]),
                    live_window=ro["limits"]["replay_window_keys"],
                    member_api_deadline_ms=ro["limits"]["member_api_deadline_ms"],
@@ -230,6 +245,12 @@ class QuorumWorkflow:
                    store_retry_min_ms=ro["limits"]["store_retry_min_ms"],
                    store_retry_max_ms=ro["limits"]["store_retry_max_ms"],
                    max_skew_ms=ro["timing"]["max_skew"], supported_policy_versions=(ro['v'],), **kwargs)
+
+    @classmethod
+    def _with_store_recovery(cls, sealed_run_object, *args, **kwargs):
+        obj = cls(*args, **kwargs)
+        obj.store_recovery = sealed_run_object
+        return obj
 
     @classmethod
     def from_router(cls, router, target_cluster_id, **kwargs):

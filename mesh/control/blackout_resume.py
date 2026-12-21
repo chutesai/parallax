@@ -126,8 +126,13 @@ def refresh_expired_relay_peer_records(
     root_seed: bytes | None = None,
     now_ms: int | None = None,
     min_remaining_ms: int = 300_000,
+    only: Any = None,
 ) -> dict[str, Any]:
     """Monotonically advance expired relay peer-record.cbor / peer.seq and bootstrap-source.cbor.
+
+    ``only``: names of the relay volume directories to look at (``{"relay-1"}``); the others are not
+    opened. For a launcher that is about to start ONE relay while others run: a running relay's volume
+    is its own.
 
     Uses each relay's own persisted node.key to re-sign its self-signed peer-record
     with ``seq = max_seq + 1`` and mirrors it to ``/peer-records/<run_id>/<peer_hex>``.
@@ -148,6 +153,8 @@ def refresh_expired_relay_peer_records(
     refreshed_peers: list[dict[str, Any]] = []
     if volumes_dir.is_dir():
         for rdir in sorted(volumes_dir.glob("relay-*")):
+            if only is not None and rdir.name not in only:
+                continue
             if not (rdir / "node.key").is_file():
                 continue
             nk = open_node_key(rdir)
@@ -543,54 +550,83 @@ def verify_blackout_reentry(runtime, *, now_ms: int | None = None) -> tuple[dict
     if runtime.ro.get("v") != 2:
         return None
     sp = runtime.services_partition
-    reentry_key = sp.key(REENTRY_KEY)
-    reentry_row, _ = runtime.store.get(reentry_key)
-    if reentry_row is None:
-        return None
-    if reentry_row.lease <= 0 or runtime.store.lease_ttl(reentry_row.lease) <= 0:
-        raise DynError(D.EXPIRED, "blackout-reentry lease expired")
+    from mesh.control import blackout_quorum as BQ
 
-    peer = runtime.node.peer_id
-    if peer not in runtime.voters or not runtime.control_seed:
-        raise DynError(D.ROLE_DENIED, "blackout re-entry requires an initial voter with control key")
+    sealed = BQ.policy(runtime.ro) is not None
+    reentry_authorization = None
+    if sealed:
+        now = int(runtime.clock()) if now_ms is None else int(now_ms)
+        max_skew = int(runtime.ro["timing"]["max_skew"])
+        t_stale = int(runtime.ro["timing"]["T_stale"])
+        expected_binding = S.binding_of(runtime.binding)
+        peer = runtime.node.peer_id
+        # Sealed relay_tier_policy.blackout_reentry: the authorization is the operator's record or the
+        # validators' quorum (blackout_quorum.py), bound to the stale head and to the store revision at
+        # which heads/current was written. A root-signed record is not looked at: the root key is offline.
+        cluster_id = getattr(runtime.store, "cluster_id", None)
+        cluster_hex = None if cluster_id is None else format(int(cluster_id), "x")
+        if cluster_hex is None or cluster_hex != runtime.plan.cluster_genesis["etcd_cluster_id"]:
+            raise DynError(D.WRONG_RUN, "the store is not the cluster of the signed ClusterGenesis")
+        auth = BQ.find_authorization(
+            runtime.store, sp, runtime.ro, binding=expected_binding, etcd_cluster_id=cluster_hex, now_ms=now,
+            note=lambda text: _note_unused(runtime, text))
+        if auth is None:
+            return None
+        if peer not in runtime.voters or not runtime.control_seed:
+            raise DynError(D.ROLE_DENIED, "blackout re-entry requires an initial voter with control key")
+        body = auth["body"]
+        auth_key, reentry_row = auth["rows"][0]
+        runtime._blackout_quorum_authorization = auth
+        reentry_authorization = auth
+    else:
+        auth_key = REENTRY_KEY
+        reentry_row, _ = runtime.store.get(sp.key(REENTRY_KEY))
+        if reentry_row is None:
+            return None
+        if reentry_row.lease <= 0 or runtime.store.lease_ttl(reentry_row.lease) <= 0:
+            raise DynError(D.EXPIRED, "blackout-reentry lease expired")
 
-    root_pub = (runtime.config.run_dir / "root.pub").read_bytes()
-    verified = envelope.verify("blackout-reentry", reentry_row.value, root_pub)
-    body = BLACKOUT_REENTRY.decode(verified.body_bytes)
-    if int(body["v"]) != 1:
-        raise DynError(D.RECORD_REJECTED, "unsupported blackout-reentry version")
+        peer = runtime.node.peer_id
+        if peer not in runtime.voters or not runtime.control_seed:
+            raise DynError(D.ROLE_DENIED, "blackout re-entry requires an initial voter with control key")
 
-    expected_binding = S.binding_of(runtime.binding)
-    if S.binding_of(body) != expected_binding:
-        raise DynError(D.WRONG_RUN, "blackout-reentry binding differs from run")
+        root_pub = (runtime.config.run_dir / "root.pub").read_bytes()
+        verified = envelope.verify("blackout-reentry", reentry_row.value, root_pub)
+        body = BLACKOUT_REENTRY.decode(verified.body_bytes)
+        if int(body["v"]) != 1:
+            raise DynError(D.RECORD_REJECTED, "unsupported blackout-reentry version")
 
-    cluster_id = getattr(runtime.store, "cluster_id", None)
-    if (
-        body["etcd_cluster_id"] != runtime.plan.cluster_genesis["etcd_cluster_id"]
-        or cluster_id is None
-        or format(int(cluster_id), "x") != body["etcd_cluster_id"]
-    ):
-        raise DynError(D.WRONG_RUN, "blackout-reentry etcd_cluster_id differs")
+        expected_binding = S.binding_of(runtime.binding)
+        if S.binding_of(body) != expected_binding:
+            raise DynError(D.WRONG_RUN, "blackout-reentry binding differs from run")
 
-    now = int(runtime.clock()) if now_ms is None else int(now_ms)
-    max_skew = int(runtime.ro["timing"]["max_skew"])
-    t_stale = int(runtime.ro["timing"]["T_stale"])
-    ttl_window = int(body["expires_unix_ms"]) - int(body["issued_unix_ms"])
-    if not 0 < ttl_window <= MAX_REENTRY_TTL_MS:
-        raise DynError(D.REFUSED_LIMIT, "blackout-reentry TTL outside allowed bounds")
-    if now < int(body["issued_unix_ms"]) - max_skew:
-        raise DynError(D.NOT_YET_VALID, "blackout-reentry not yet valid")
-    if now > int(body["expires_unix_ms"]):
-        raise DynError(D.EXPIRED, "blackout-reentry expired")
+        cluster_id = getattr(runtime.store, "cluster_id", None)
+        if (
+            body["etcd_cluster_id"] != runtime.plan.cluster_genesis["etcd_cluster_id"]
+            or cluster_id is None
+            or format(int(cluster_id), "x") != body["etcd_cluster_id"]
+        ):
+            raise DynError(D.WRONG_RUN, "blackout-reentry etcd_cluster_id differs")
+
+        now = int(runtime.clock()) if now_ms is None else int(now_ms)
+        max_skew = int(runtime.ro["timing"]["max_skew"])
+        t_stale = int(runtime.ro["timing"]["T_stale"])
+        ttl_window = int(body["expires_unix_ms"]) - int(body["issued_unix_ms"])
+        if not 0 < ttl_window <= MAX_REENTRY_TTL_MS:
+            raise DynError(D.REFUSED_LIMIT, "blackout-reentry TTL outside allowed bounds")
+        if now < int(body["issued_unix_ms"]) - max_skew:
+            raise DynError(D.NOT_YET_VALID, "blackout-reentry not yet valid")
+        if now > int(body["expires_unix_ms"]):
+            raise DynError(D.EXPIRED, "blackout-reentry expired")
 
     suffix = peer.hex()
     ak = S.rest("relay-auth", peer)
     sk = S.rest("relay-sess", peer)
     fk = "fence/relay/" + suffix
-    sp_keys = ["lineage", "policy", "heads/current", REENTRY_KEY, fk, ak, sk]
+    sp_keys = ["lineage", "policy", "heads/current", auth_key, fk, ak, sk]
     sp_rows, _ = runtime.store.get_many([sp.key(k) for k in sp_keys])
 
-    cur_reentry = sp_rows[sp.key(REENTRY_KEY)]
+    cur_reentry = sp_rows[sp.key(auth_key)]
     if cur_reentry is None or cur_reentry != reentry_row:
         raise DynError(D.REFUSED_PREDECESSOR, "blackout-reentry moved during read")
 
@@ -603,6 +639,7 @@ def verify_blackout_reentry(runtime, *, now_ms: int | None = None) -> tuple[dict
         or cur["lineage_id"] != expected_binding["lineage_id"]
         or cur["body_cid"] != body["durable_head_body_cid"]
         or cur["body_digest"] != body["durable_head_body_digest"]
+        or (sealed and int(cur_row.mod_revision) != int(body["heads_current_mod_revision"]))
     ):
         raise DynError(D.REFUSED_PREDECESSOR, "blackout-reentry does not match current durable head")
 
@@ -630,10 +667,15 @@ def verify_blackout_reentry(runtime, *, now_ms: int | None = None) -> tuple[dict
         ):
             raise DynError(D.WRONG_RUN, "local acceptor floor belongs to another run")
         if int(body["durable_head_seq"]) < int(floor.seq):
-            raise DynError(
-                D.HEAD_BELOW_FLOOR,
-                f"blackout-reentry seq {body['durable_head_seq']} < local durable floor {floor.seq}",
-            )
+            # A store behind this relay's own floor. Only the operator's store restore statement that names
+            # this relay's floor among the heads it gives up lets it through (sealed
+            # relay_tier_policy.store_recovery); the validators' quorum and an ordinary operator record never do.
+            restore = reentry_authorization.get("store_restore") if reentry_authorization is not None else None
+            if restore is None or int(floor.seq) > int(restore["last_lost_head_seq"]):
+                raise DynError(
+                    D.HEAD_BELOW_FLOOR,
+                    f"blackout-reentry seq {body['durable_head_seq']} < local durable floor {floor.seq}",
+                )
         if int(body["durable_head_seq"]) == int(floor.seq):
             floor_env = runtime.sink.required_get(floor.head_cid)
             if floor_env is None:
@@ -684,8 +726,9 @@ def verify_blackout_reentry(runtime, *, now_ms: int | None = None) -> tuple[dict
     # Build partition-local services/0 CAS compares binding the effect to this exact
     # root-signed authorization, durable head N, unfenced state, and live relay lease.
     staged = T.Txn(sp)
-    staged.row(REENTRY_KEY, cur_reentry)
-    staged.lease(REENTRY_KEY, cur_reentry.lease)
+    staged.row(auth_key, cur_reentry)
+    if not sealed:
+        staged.lease(REENTRY_KEY, cur_reentry.lease)
     staged.row("heads/current", cur_row)
     staged.absent(fk)
     staged.row(ak, sp_rows[sp.key(ak)])
@@ -695,9 +738,32 @@ def verify_blackout_reentry(runtime, *, now_ms: int | None = None) -> tuple[dict
     return body, list(dict.fromkeys(staged.compares))
 
 
+def _note_unused(runtime, text: str) -> None:
+    """One log line, at most every 30 s per text, for a re-entry record that is there and does not serve."""
+    import logging
+    seen = getattr(runtime, "_blackout_unused_notes", None)
+    if seen is None:
+        seen = runtime._blackout_unused_notes = {}
+    now = time.monotonic()
+    if now - seen.get(text, float("-inf")) >= 30.0:
+        if len(seen) > 64:
+            seen.clear()
+        seen[text] = now
+        logging.getLogger(__name__).warning("BLACKOUT_REENTRY_NOT_USED %s", text)
+
+
 def consume_blackout_reentry(runtime, *, new_seq: int, from_seq: int) -> None:
     """Best-effort cleanup of spent blackout-reentry key after head N+1 commits."""
     sp = runtime.services_partition
+    auth = getattr(runtime, "_blackout_quorum_authorization", None)
+    if auth is not None:
+        # sealed relay_tier_policy.blackout_reentry: the authorization that was used stays in the store
+        # under blackout-reentry/log/<from_seq>, so the time gap between the two heads is explained
+        runtime._blackout_quorum_authorization = None
+        from mesh.control import blackout_quorum as BQ
+        if int(auth["body"]["durable_head_seq"]) == int(from_seq):
+            BQ.log_and_consume(runtime.store, sp, from_seq=int(from_seq), new_seq=int(new_seq), authorization=auth)
+        return
     try:
         row, _ = runtime.store.get(sp.key(REENTRY_KEY))
         if row is not None:

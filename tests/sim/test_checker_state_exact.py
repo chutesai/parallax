@@ -1,5 +1,5 @@
 """The independent checker must carry the SAME STATE as an honest trunk home, not only reach the same
-digests (label lane-check).
+digests (label an internal lane).
 
 The digest of a version covers the published values. A fragment also carries momentum and the publication
 residual from one version to the next, and those are in no digest: a checker whose momentum differs from the
@@ -44,7 +44,7 @@ from mesh.runtime.trunk_syncer.wire import KIND_UPDATE
 from ops.a1 import genesis_manifest as gm
 
 ROOT = Path(__file__).resolve().parents[2]
-RUN_ID = "fx-check-state-exact"
+RUN_ID = "check-state-exact"
 TOKENS = 24 * 4096
 NODES = (1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008)
 OWNER = 1001
@@ -94,7 +94,7 @@ def _run(tmp_path: Path, *, rounds: int = 8, interleave: bool = True) -> dict:
     tp = {n: ThroughputClass(max_tokens_per_step=8192, nominal_tokens_per_step=4096, active_for_mass=True) for n in NODES}
     home = TrunkSyncer(transport=hub, states=states, views=views, update_guards=guard, roster=roster,
                        throughput=tp, bounds=gm.load_bounds(None), run_epoch=0, loop_cfg=loop, cfg=cfg, clock=clk,
-                       code_version="fx-check")
+                       code_version="check")
     home.start(clk())
     records: dict[int, list] = {0: [], 1: []}
     proofs, retained, acked, standing = {}, {}, [], []

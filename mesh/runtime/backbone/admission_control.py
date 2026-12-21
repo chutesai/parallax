@@ -23,6 +23,8 @@ import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 
+from mesh.runtime import said_hooks as _said_hooks
+
 TRAFFIC_CLASSES: tuple[str, ...] = ("control", "join", "trunk", "blob")
 
 _TRUNK_METHODS: frozenset[tuple[str, str]] = frozenset({
@@ -518,6 +520,7 @@ class ClassedAdmissionController:
         )
         ok, retry_after_ms = limiter.acquire(learner_key, deadline=deadline)
         if not ok:
+            _said_hooks.relay_admission_busy(self, traffic_class, learner_key, service, method, limiter)
             return False, None, retry_after_ms, traffic_class
         return True, (lambda lim=limiter, lk=learner_key: lim.release(lk)), 0, traffic_class
 

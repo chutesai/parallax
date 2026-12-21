@@ -7,6 +7,7 @@ before it connects. Every non-success response is one ``DynError``.
 from __future__ import annotations
 
 import json
+import select
 import time
 from dataclasses import dataclass
 import threading
@@ -39,14 +40,62 @@ class RelayInfo:
 class DiscoveryClient:
     """Talks to the sidecar HTTP API. ``api`` is ``127.0.0.1:<port>``."""
 
+    # Idle connections kept for the next call, for the whole client (any thread). Calls in flight at one
+    # moment each have a connection of their own, as always; when they end at most this many stay open.
+    KEPT_IDLE_MAX = 4
+    # A WRITE is never sent on a connection that has been idle for longer than this: it gets a new one, as
+    # every write did before connections were kept. A write is not sent twice, so it must not meet a
+    # connection the server is closing for idleness while the request is on its way. The sidecar's API
+    # (axum 0.7.9 ``serve``, hyper 1.11.0) closes no idle connection by itself today: hyper's 30 s header
+    # read timeout needs a timer and axum sets none (axum-0.7.9/src/serve.rs:254, hyper-1.11.0
+    # src/server/conn/http1.rs:250 and src/common/time.rs:70); this bound is well under that default should
+    # a later build set the timer. Reads use any kept connection and are asked once more on a new one.
+    WRITE_IDLE_MAX_S = 10.0
+
     def __init__(self, api: str, *, timeout: float = 15.0):
         host, port = _loopback(api)
         self._host = host
         self._port = port
         self._timeout = timeout
-        # One kept connection per thread for reads: a connection per call is a steady stream of short
-        # loopback connections on a host with many learners (an unpublished measurement).
-        self._kept = threading.local()
+        # Kept connections belong to the client, not to a thread: the participant runs every call on a
+        # thread of its own (``session.run_bounded``), so a connection kept per thread was never used
+        # twice there, and a learner in a hold opened some 250 connections a second to its own sidecar
+        # (an unpublished measurement). A connection is used by one call at a time: a call takes one out of
+        # ``_idle`` (or opens one) and puts it back when its answer has been read in full.
+        self._idle: list[HTTPConnection] = []
+        self._idle_lock = threading.Lock()
+
+    def _take_idle(self, *, for_write: bool = False) -> HTTPConnection | None:
+        """An idle kept connection that is still open, or None. One the sidecar has closed (it ended or
+        closed an idle connection) is readable at once (end of stream): it is dropped here, BEFORE anything
+        is sent on it, so a request is not lost to a connection that was already dead."""
+        while True:
+            with self._idle_lock:
+                if not self._idle:
+                    return None
+                conn = self._idle.pop()
+            sock = conn.sock
+            try:
+                if sock is None or (for_write and time.monotonic() - getattr(conn, "_idle_since", 0.0)
+                                    > self.WRITE_IDLE_MAX_S):
+                    dead = True
+                else:
+                    look = select.poll()        # not select(): a relay holds descriptors above its limit
+                    look.register(sock, select.POLLIN)
+                    dead = bool(look.poll(0))   # readable, closed or in error: nothing is expected on it
+            except (OSError, ValueError):
+                dead = True
+            if not dead:
+                return conn
+            conn.close()
+
+    def _give_back(self, conn: HTTPConnection) -> None:
+        conn._idle_since = time.monotonic()
+        with self._idle_lock:
+            if len(self._idle) < self.KEPT_IDLE_MAX:
+                self._idle.append(conn)
+                return
+        conn.close()
 
     def status(self) -> dict:
         return self._call("GET", "/v1/status")
@@ -168,18 +217,13 @@ class DiscoveryClient:
         headers = {
             "Content-Type": "application/cbor" if isinstance(payload, bytes) else "application/json",
             "Content-Length": str(len(data)),
-            # Reads keep their connection; a write keeps a connection of its own, as always: a write
-            # that fails on a reused connection could not be told from one the sidecar never saw.
-            "Connection": "keep-alive" if method == "GET" else "close",
+            "Connection": "keep-alive",
         }
         if accept_cbor:
             headers["Accept"] = "application/cbor"
         if if_match is not None:
             headers['If-Match'] = if_match
-        keep = method == "GET"
-        conn = None
-        if keep:
-            conn, self._kept.conn = getattr(self._kept, "conn", None), None
+        conn = self._take_idle(for_write=method != "GET")
         for attempt in (0, 1):
             reused = conn is not None
             if conn is None:
@@ -193,14 +237,18 @@ class DiscoveryClient:
             except (OSError, IncompleteRead, HTTPException) as exc:
                 conn.close()
                 conn = None
-                if reused and attempt == 0:
+                if reused and attempt == 0 and method == "GET":
                     continue    # the kept connection was closed by the sidecar: once more on a new one
+                # A write is never sent a second time: one that failed after it was sent cannot be told
+                # from one the sidecar never saw, on a kept connection as on a new one. The caller gets
+                # the same refusal as before and decides (the next call opens a new connection).
                 if isinstance(exc, HTTPException) and not isinstance(exc, IncompleteRead):
                     raise
                 raise DynError(DynStatus.RETRY_UNAVAILABLE, str(exc)) from None
             break
-        if keep and not resp.will_close:
-            self._kept.conn = conn
+        # (a response that does not say it stays open is not kept: as a write's connection never was)
+        if getattr(resp, "will_close", True) is False:
+            self._give_back(conn)
         else:
             conn.close()
         if deadline is not None and time.monotonic() >= deadline:

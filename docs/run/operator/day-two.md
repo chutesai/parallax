@@ -20,7 +20,7 @@ Operating a running fleet: restarting each role, stopping, upgrading, checking f
 | Owner map assigner | `restart owner-assigner:val-01` | `wait owner-hosts` | |
 | Owner host | `restart owner-host` | `wait owner-hosts --ready-count 2` | Slot logs are appended; raise `--ready-count` by one per restart. |
 | Trunk homes | `restart trunk-homes` | `wait trunk-homes` | Each home resumes from its newest checkpoint (`--resume auto`). |
-| Reference worker | `restart reference-worker --reference-backend spark` | `wait reference-worker` | |
+| Reference worker | `restart reference-worker --reference-backend spark` | `wait reference-worker` | Use `--reference-backend native_cpu` on the small CPU kit shape; `spark` and `mlx` answer `backend_not_implemented`. |
 | Learner | its join command, same `--work-dir` | `wait learner --more-steps 6` | See [stop.md](../volunteer/stop.md). |
 
 Every `restart` also needs `--work-dir $WORK --pin-dir $PIN_DIR`. A role restarted without the pin refuses to start.
@@ -41,7 +41,44 @@ In the summary every name after `ROLES` must say `alive`.
 When all relays of the host were away, the signed control head is stale when they return, and every control call is refused with `HEAD_STALE` until a re-entry record takes effect. The record is signed with the run's root seed. It names one head and expires.
 
 - Proof run: `relays --auto-resume` issues the record when `keys/root.seed` is in the work tree. The launcher logs `[relays] RESUME_AUTHORIZED`. Without the seed it logs `RESUME_SKIPPED`.
-- Production run: `--auto-resume` is PROOF-ONLY and refused. The record is made by `authorize_blackout_reentry` in [blackout_resume.py](../../../mesh/control/blackout_resume.py). A command that calls it is not implemented in this tree.
+- Production run: the `--auto-resume` flag is refused.
+- With `relay_tier_policy.blackout_reentry` sealed, the operator runs `launch_common.py authorize-reentry --work-dir $WORK --operator-key <file> --root-pub $ROOT_PIN`. The key file holds the operator key sealed in `legacy_trunk_home.halt_resume_pubkey`; the root seed is not needed. No production run has re-entered this way on hardware.
+
+## Store recovery
+
+When all three control store voters run on one host and that host is lost, a run that sealed `relay_tier_policy.store_recovery` (ALLOWED; see [outages-and-takeover.md](../../concepts/outages-and-takeover.md)) recovers from its non-voting standby member on a second host. The voters' peer addresses must be hostnames that can be repointed to the replacement host.
+
+```bash
+# While the cluster is running: register and monitor the non-voting standby
+$PY ops/launch/fine3/store_replica.py add --endpoints $ETCD_EPS --peer-url https://$STANDBY_HOST:2380
+$PY ops/launch/fine3/store_replica.py status --endpoints $ETCD_EPS --replica-url https://$STANDBY_HOST:2379
+
+# After the voters' host is lost: rebuild three voter data dirs from the standby's database
+$PY ops/launch/fine3/store_replica.py restore --etcdctl $ETCDCTL --from $STANDBY_DATA_DIR \
+  --token $CLUSTER_TOKEN --voter v0=https://v0.example:2380=$V0_DIR \
+  --voter v1=https://v1.example:2380=$V1_DIR --voter v2=https://v2.example:2380=$V2_DIR
+
+# Start the restored voters privately, mark pending, then expose them and authorize with the operator key
+$PY -m mesh.control.store_recovery mark --run-dir $WORK/run --etcd-endpoints $PRIVATE_EPS \
+  --content-revision $CONTENT_REV --bump-revision $BUMP_REV
+$PY -m mesh.control.store_recovery authorize --run-dir $WORK/run --etcd-endpoints $ETCD_EPS \
+  --operator-key /secure/halt_resume_operator.seed
+$PY -m mesh.control.store_recovery log --run-dir $WORK/run --etcd-endpoints $ETCD_EPS
+```
+
+`authorize` uses the operator key sealed in `legacy_trunk_home.halt_resume_pubkey`, never the root key, and is bounded by `store_recovery.max_lost_heads`. Every revocation published inside the lost window must be issued again by the operator after recovery. Store recovery has been tested at 256 simulated learners with emulated regions and has not been rehearsed on real multi-host links.
+
+## Guard calibration records
+
+A production launch checks `ops/launch/fine3/guard_calibration/<shape>.json` before sealing `update_guards`. Provisional records for `fine3_p20_e96_k10_f7168` and `fine3_p2_e8_k2_d128_cpu` ship in the repository. To derive a record from an ended run:
+
+```bash
+$PY scripts/extract_run_records.py $ENDED_RUN $CHECK_DIR $LEARNER_DIR > records.json
+$PY scripts/derive_calibration.py records.json $SHAPE derivation.json \
+  ops/launch/fine3/guard_calibration/$SHAPE.json --scope provisional
+```
+
+For a one-machine CPU kit run, use [extract_kit_run_records.py](../../../scripts/extract_kit_run_records.py) and `derive_calibration.py --kit`. For loss-probe calibration, see [calibrate_loss_probe.py](../../../scripts/calibrate_loss_probe.py).
 
 ## Stop
 

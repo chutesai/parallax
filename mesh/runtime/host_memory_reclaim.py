@@ -1,5 +1,31 @@
 """Host memory diagnostics and shrinker/page-cache reclaim for UMA hosts.
 
+WITHOUT sudo (a packaged learner; any process under no-new-privileges, which is what the protection library's
+system-call filter sets and what the Spark image's service sets): measured on a GB10 on 2026-12-19
+(an unpublished measurement): the memory "held by no process" after GPU use is the GPU driver's system
+memory pool. GPU allocations are served from it and go back into it; the process cannot give it to the
+system with its own allocator or GPU cache release; the KERNEL takes it back under memory pressure, about
+4 GiB at a time, without swapping; ``MemAvailable`` does not count it, and this learner refuses to attach
+below a floor of ``MemAvailable``. So, in this order:
+
+1. the package's HELPER, when the package installed one (``HELPER_SOCKET``: a root service with ONE fixed
+   action, sync + drop_caches + compact_memory, reached over a local socket; no argument is read from the
+   caller): method ``helper_drop_caches``;
+2. under no-new-privileges and without a helper: this process releases what is its own (its GPU cache,
+   its heap) and NOTHING ELSE is done: method ``unprivileged_own_caches_only``. ``sudo`` is not started: it
+   cannot gain root there and only costs a failing program. The pool stays where it is; the kernel takes
+   it back when memory is asked for.
+   ONE EXCEPTION, the attach floor (reason ``cuda_guard_init``: the learner has found less ``MemAvailable``
+   than it must have to attach, and nothing of it is training yet): SELF PRESSURE
+   (``self_pressure_reclaim``): a short-lived child takes anonymous memory until the kernel has taken the
+   pool back, and exits. It marks itself as the first process to end if the machine runs out, stops at the
+   first sign of swapping or when neither the pool nor the file cache shrinks any more, and never holds
+   more than ``SELF_PRESSURE_MAX_FRACTION`` of the machine's memory: method ``self_pressure``.
+   It is NOT used while a learner trains: on spark-1 (2026-12-19, the bundle's second run) a self pressure
+   before a checkpoint took ``MemAvailable`` under the learner's own guard floor for some seconds and the
+   guard ended the learner (``REFUSED_CAPACITY``, after 26 steps);
+3. otherwise (a developer's or operator's machine, as before): ``sudo -n``.
+
 On unified-memory GB10 hosts, freed GPU page-pool allocations retained by the
 kernel driver are not counted in ``/proc/meminfo`` ``Cached`` or ``Slab`` and
 therefore understate ``MemAvailable`` until the kernel shrinkers run
@@ -43,6 +69,17 @@ DEFAULT_DROP_CACHES_SCRIPT = (
     "[ -e /proc/sys/vm/compact_memory ] && echo 1 > /proc/sys/vm/compact_memory || true"
 )
 DROP_CACHES_ONLY_SCRIPT = "echo 3 > /proc/sys/vm/drop_caches"
+
+# The package's fixed-action helper (the Spark image: mesh-reclaim.socket; ops/release/spark-image/rootfs).
+HELPER_SOCKET = Path("/run/mesh/reclaim.sock")
+HELPER_TIMEOUT_S = 40.0
+SELF_PRESSURE_MAX_FRACTION = 0.70       # of MemTotal: the most the pressure child ever holds
+SELF_PRESSURE_MIN_POOL_BYTES = 4 * GIB  # a smaller pool is not worth filling the free memory for
+SELF_PRESSURE_SWAP_STOP_BYTES = 128 << 20
+SELF_PRESSURE_TIMEOUT_S = 90.0
+SELF_PRESSURE_REASON = "cuda_guard_init"   # the attach floor: the one caller that may use self pressure
+SELF_PRESSURE_STALL_BYTES = 6 * GIB        # taken at the low-memory mark with nothing given back: stop
+PR_GET_NO_NEW_PRIVS = 39
 
 _LIBC: Any = None
 _LIBC_TRIED = False
@@ -154,6 +191,123 @@ def host_meminfo_summary(path: Path = MEMINFO_PATH) -> dict[str, int]:
         "swap_used_bytes": max(0, swap_total - swap_free),
         "unaccounted_bytes": unaccounted,
     }
+
+
+def no_new_privileges() -> bool:
+    """True when this process can no longer gain privileges through a setuid program (``sudo`` cannot work)."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("NoNewPrivs:"):
+                return line.split()[1] == "1"
+    except (OSError, IndexError):
+        pass
+    try:
+        return ctypes.CDLL(None, use_errno=True).prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1
+    except Exception:
+        return False
+
+
+def helper_request(socket_path: Path = HELPER_SOCKET, *, timeout_s: float = HELPER_TIMEOUT_S) -> int | None:
+    """Ask the package's helper for its one action. None: no helper is installed (no socket). Otherwise its
+    status (0 done; non-zero: it could not). Nothing is sent; the helper reads nothing."""
+    import socket
+    path = Path(socket_path)
+    try:
+        if not path.is_socket():
+            return None
+    except OSError:
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(float(timeout_s))
+            conn.connect(str(path))
+            # NOTHING is sent: the helper reads nothing, and bytes it leaves unread make the kernel reset the
+            # connection when it closes, before its answer is read (seen on spark-1: the action was done and
+            # the answer lost).
+            conn.shutdown(socket.SHUT_WR)
+            data = b""
+            while len(data) < 64:
+                chunk = conn.recv(64)
+                if not chunk:
+                    break
+                data += chunk
+        return int(data.split()[0]) if data.split() else 1
+    except (OSError, ValueError):
+        return 1
+
+
+def driver_pool_estimate(path: Path = MEMINFO_PATH, *, own_gpu_bytes: int = 0) -> int:
+    """Memory no process holds and no kernel counter names, less this process's own GPU memory (on a
+    unified-memory machine GPU allocations are not in any counter either): what a reclaim could return."""
+    fields = parse_meminfo(read_meminfo_full(path))
+    held = (fields.get("MemTotal", 0) - fields.get("MemFree", 0) - fields.get("Buffers", 0) - fields.get("Cached", 0)
+            - fields.get("Slab", 0) - fields.get("AnonPages", 0) - fields.get("PageTables", 0) - fields.get("KernelStack", 0))
+    return max(0, held - max(0, int(own_gpu_bytes)))
+
+
+_PRESSURE_CHILD = r"""
+import json, mmap, sys, time
+target, cap, swap_stop, deadline = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), time.monotonic() + float(sys.argv[4])
+stall = int(sys.argv[5])
+STEP = 256 << 20
+def mem():
+    d = {}
+    for line in open('/proc/meminfo'):
+        k, v = line.split(':', 1); d[k] = int(v.split()[0]) * 1024
+    d['held'] = (d['MemTotal'] - d['MemFree'] - d['Buffers'] - d['Cached'] - d['Slab'] - d['AnonPages']
+                 - d['PageTables'] - d['KernelStack'])
+    d['swap'] = d['SwapTotal'] - d['SwapFree']
+    return d
+try:
+    open('/proc/self/oom_score_adj', 'w').write('1000')     # if the machine runs out, this process ends first
+except OSError:
+    pass
+fill = b'' * STEP
+m0 = mem(); maps = []; why = 'target'; peak = 0
+best = m0['held'] + m0['Cached']; mark = None
+while True:
+    cur = mem()
+    if m0['held'] - cur['held'] >= target: break
+    if cur['held'] + cur['Cached'] <= best - (512 << 20):
+        best = cur['held'] + cur['Cached']; mark = None            # the kernel gave something back
+    if cur['MemFree'] < (2 << 30):
+        # counted only from the moment free memory is used up: until then nothing CAN be given back (the first
+        # run of this on a GB10 stopped here at once: the count ran from the child's start)
+        if mark is None: mark = len(maps)
+        if (len(maps) - mark) * STEP >= stall: why = 'nothing_given_back'; break
+    if cur['swap'] - m0['swap'] > swap_stop: why = 'swap'; break
+    if (len(maps) + 2) * STEP > cap: why = 'cap'; break
+    if time.monotonic() > deadline: why = 'time'; break
+    m = mmap.mmap(-1, STEP, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    m[:] = fill
+    maps.append(m); peak = (len(maps) + 1) * STEP
+end = mem()
+print(json.dumps({'stopped': why, 'held_before': m0['held'], 'held_after': end['held'], 'peak_bytes': peak,
+                  'swap_delta': end['swap'] - m0['swap'], 'free_before': m0['MemFree']}), flush=True)
+"""
+
+
+def self_pressure_reclaim(*, own_gpu_bytes: int = 0, meminfo_path: Path = MEMINFO_PATH,
+                          timeout_s: float = SELF_PRESSURE_TIMEOUT_S) -> tuple[int, dict[str, Any]]:
+    """The unprivileged reclaim (module text, point 2). Returns (status, what happened). Status 0 also when
+    there was nothing worth reclaiming."""
+    fields = parse_meminfo(read_meminfo_full(meminfo_path))
+    pool = driver_pool_estimate(meminfo_path, own_gpu_bytes=own_gpu_bytes)
+    if pool < SELF_PRESSURE_MIN_POOL_BYTES:
+        return 0, {"skipped": "small_pool", "pool_bytes": pool}
+    target = pool - GIB
+    cap = int(fields.get("MemTotal", 0) * SELF_PRESSURE_MAX_FRACTION)
+    try:
+        proc = subprocess.run([sys.executable, "-c", _PRESSURE_CHILD, str(target), str(cap),
+                               str(SELF_PRESSURE_SWAP_STOP_BYTES), f"{timeout_s:g}", str(SELF_PRESSURE_STALL_BYTES)],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout_s + 30.0)
+        stats = json.loads(proc.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+    except Exception as exc:  # the child was ended by the kernel (it is the designated first victim), or could not start
+        return 1, {"error": type(exc).__name__, "pool_bytes": pool}
+    stats["pool_bytes"] = pool
+    return 0, stats
 
 
 def advise_dontneed_fd(fd: int, offset: int = 0, length: int = 0) -> bool:
@@ -493,6 +647,10 @@ def _drop_caches_cmd(
     compact_path: Path | None = None,
     use_timeout_wrapper: bool | None = None,
     _lock_held: bool = False,
+    helper_socket: Path | None = None,
+    unprivileged: bool | None = None,
+    own_gpu_bytes: int = 0,
+    allow_self_pressure: bool = False,
 ) -> tuple[int, str]:
     """Run ``sync``, write ``3`` to ``/proc/sys/vm/drop_caches``, and compact RAM.
 
@@ -544,6 +702,15 @@ def _drop_caches_cmd(
                 return 0, "direct_drop_caches"
             except OSError:
                 return 1, "direct_drop_caches_failed"
+        helper_rc = helper_request(HELPER_SOCKET if helper_socket is None else helper_socket)
+        if helper_rc is not None:
+            return int(helper_rc), "helper_drop_caches"
+        if no_new_privileges() if unprivileged is None else bool(unprivileged):
+            if not allow_self_pressure:
+                return 0, "unprivileged_own_caches_only"
+            rc, stats = self_pressure_reclaim(own_gpu_bytes=own_gpu_bytes)
+            print("HOST_MEMORY_SELF_PRESSURE " + json.dumps(stats, sort_keys=True), flush=True)
+            return int(rc), "self_pressure"
         try:
             wrapped = (
                 (shutil.which("timeout") is not None)
@@ -633,7 +800,14 @@ def reclaim_host_memory(
         else:
             try:
                 if drop_fn is _drop_caches_cmd:
-                    rc, method = _drop_caches_cmd(_lock_held=True)
+                    own_gpu = 0
+                    try:
+                        if cuda_emptied:
+                            own_gpu = int(torch_mod.cuda.memory_reserved())
+                    except Exception:
+                        own_gpu = 0
+                    rc, method = _drop_caches_cmd(_lock_held=True, own_gpu_bytes=own_gpu,
+                                                  allow_self_pressure=(reason == SELF_PRESSURE_REASON))
                 else:
                     rc, method = drop_fn()
             finally:

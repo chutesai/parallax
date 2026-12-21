@@ -448,13 +448,24 @@ def read_ended_leases(store: Any, run_id: str, participant_id: str) -> list[dict
 
 # ------------------------------------------------------------------ planning
 
-def plan_next_map(cur: OwnerHostMap, live: Sequence[bytes], *, now_ms: int | None = None) -> OwnerHostMap | None:
+def plan_next_map(cur: OwnerHostMap, live: Sequence[bytes], *, now_ms: int | None = None,
+                  in_sync: Mapping[int, Sequence[bytes]] | None = None) -> OwnerHostMap | None:
     """The next map, or None when nothing has to change.
 
     A slot moves only if it has no holder or its holder is not live, and only
     to a live host.  Among live hosts the one holding the fewest slots is
     chosen, ties by key, slots visited in order: every validator computes
     the same plan from the same inputs.
+
+    ``in_sync`` (only when the sealed profile replicates owner state,
+    expert_owner_host_replica.py): for a slot it names, the hosts that have
+    every fold the slot's holders published, or the word ``frozen``.  Such a
+    slot moves only to one of those hosts (the live one holding the fewest
+    slots); when none of them is live it does not move: a host without the
+    state could publish nothing, and the map would keep the slot from the
+    host that has it.  It ALSO moves when its holder is live but is not one
+    of them (the map gave it to a host that must refuse it).  A frozen slot
+    is left as it is.
     """
     live_sorted = sorted({bytes(h) for h in live if isinstance(h, (bytes, bytearray)) and len(h) == 32})
     if not live_sorted:
@@ -468,9 +479,21 @@ def plan_next_map(cur: OwnerHostMap, live: Sequence[bytes], *, now_ms: int | Non
             load[h] += 1
     changed = False
     for i, h in enumerate(holders):
-        if h in live_set:
+        candidates = live_sorted
+        if in_sync is not None and i in in_sync:
+            if isinstance(in_sync[i], str):
+                continue
+            has_state = {bytes(m) for m in in_sync[i]}
+            if h in live_set and h in has_state:
+                continue
+            candidates = [k for k in live_sorted if k in has_state]
+            if not candidates:
+                continue
+            if h in load:
+                load[h] -= 1          # a live holder that must refuse the slot gives it up
+        elif h in live_set:
             continue
-        target = min(live_sorted, key=lambda k: (load[k], k))
+        target = min(candidates, key=lambda k: (load[k], k))
         holders[i] = target
         terms[i] = int(terms[i]) + 1
         load[target] += 1
@@ -484,8 +507,10 @@ def plan_next_map(cur: OwnerHostMap, live: Sequence[bytes], *, now_ms: int | Non
     )
 
 
-def proposal_is_justified(cur: OwnerHostMap, nxt: OwnerHostMap, live: Sequence[bytes], allowed: Sequence[bytes]) -> str:
-    """'' when a validator may sign ``nxt`` given its own view; else the reason not to."""
+def proposal_is_justified(cur: OwnerHostMap, nxt: OwnerHostMap, live: Sequence[bytes], allowed: Sequence[bytes], *,
+                          in_sync: Mapping[int, Sequence[bytes]] | None = None) -> str:
+    """'' when a validator may sign ``nxt`` given its own view; else the reason not to.
+    ``in_sync``: this validator's own reading of the slots' marks (see ``plan_next_map``)."""
     if nxt.run_id != cur.run_id or nxt.seq != cur.seq + 1 or nxt.slots != cur.slots:
         return "not_the_next_map"
     live_set = {bytes(h) for h in live}
@@ -505,7 +530,12 @@ def proposal_is_justified(cur: OwnerHostMap, nxt: OwnerHostMap, live: Sequence[b
             return f"slot {i}: new holder is not an allowed host"
         if new_h not in live_set:
             return f"slot {i}: new holder is not live"
-        if old_h and old_h in live_set:
+        marked = in_sync is not None and i in in_sync
+        if marked and isinstance(in_sync[i], str):
+            return f"slot {i}: its mark is not explained by this map"
+        if marked and new_h not in {bytes(m) for m in in_sync[i]}:
+            return f"slot {i}: new holder does not have the slot's published state"
+        if old_h and old_h in live_set and not (marked and old_h not in {bytes(m) for m in in_sync[i]}):
             return f"slot {i}: current holder is live"
     if not moved:
         return "nothing_moves"
@@ -925,9 +955,15 @@ class OwnerHostAssigner:
         if pol is None:
             raise OwnerHostError("not_selected", "the sealed expert profile does not select trusted owner hosts")
         from mesh.control import open_admission as _OA
+        from mesh.control import validator_set as _VS
 
+        # sealed validator rotation: read the signed validator chain from the store BEFORE asking who
+        # the validators are (a validator that was rotated in is in no run object), and follow it
+        _VS.follow_if_sealed(store, dict(run_object))
         vmap, threshold, _policy = _OA.validator_map(dict(run_object))
         if validator_id not in vmap or bytes(SigningKey(bytes(validator_seed)).verify_key) != vmap[validator_id]:
+            # (the name is of before rotation existed: not a validator of the sealed set nor, under
+            #  sealed rotation, of the newest set of the chain)
             raise OwnerHostError("not_a_sealed_validator", validator_id)
         self._store = store
         self._ro = dict(run_object)
@@ -944,6 +980,15 @@ class OwnerHostAssigner:
         self.proposals_signed = 0
         self.proposals_refused: dict[str, int] = {}
         self.last_refusal = ""
+        from mesh.runtime import expert_owner_host_replica as _replica
+
+        # Sealed owner state replication: a slot with a mark moves only to a host the mark names.
+        self._replica = _replica if _replica.replica_policy_of_run_object(self._ro) is not None else None
+
+    def _in_sync(self, cur: OwnerHostMap) -> dict[int, list[bytes]] | None:
+        if self._replica is None:
+            return None
+        return self._replica.marks_in_sync(self._store, self.run_id, cur)
 
     def _part(self):
         return _partition(self.run_id)
@@ -961,8 +1006,9 @@ class OwnerHostAssigner:
         nseq = cur.seq + 1
         pkey = part.key(f"{PREFIX_PROPOSAL}{nseq}")
         prow, _rev = self._store.get(pkey)
+        in_sync = self._in_sync(cur)
         if prow is None:
-            plan = plan_next_map(cur, live)
+            plan = plan_next_map(cur, live, in_sync=in_sync)
             if plan is None:
                 return "idle"
             res = self._store.txn(
@@ -975,7 +1021,7 @@ class OwnerHostAssigner:
             return "lost_proposal_race"
         try:
             nxt = map_from_payload(cbor.decode(prow.value), run_id=self.run_id, slots=self.slots)
-            why = proposal_is_justified(cur, nxt, live, allowed)
+            why = proposal_is_justified(cur, nxt, live, allowed, in_sync=in_sync)
         except OwnerHostError as exc:
             nxt = None
             why = exc.reason
@@ -1157,7 +1203,9 @@ def configure_tls_from_run_object(
         os.environ.setdefault("MESH_GRPC_TLS_CERT", grpc_cert)
         os.environ.setdefault("MESH_GRPC_TLS_KEY", grpc_key)
     if rgi_hex:
-        os.environ.setdefault("MESH_GRPC_TLS_RUN_GENESIS_ID", rgi_hex)
+        # the sealed run genesis id, whatever the process was started with (a value already in the
+        # environment used to win over the run object's)
+        os.environ["MESH_GRPC_TLS_RUN_GENESIS_ID"] = rgi_hex
     return tls_on
 
 
@@ -1202,7 +1250,16 @@ def _assign_main(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, lambda *_a: stop.set())
     signal.signal(signal.SIGINT, lambda *_a: stop.set())
     print(f"[owner-host-assigner {vid}] started slots={assigner.slots} threshold={assigner._threshold}", flush=True)
+    # The learner census (mesh/runtime/expert_census.py) is issued by the same validator process with
+    # the same one key, when the sealed expert profile selects it; otherwise nothing here runs.
+    from mesh.runtime import expert_census as _census
+
+    census = None
+    if _census.census_policy(ro) is not None:
+        census = _census.CensusAssigner(store, ro, validator_id=vid, validator_seed=seed)
+        print(f"[owner-host-assigner {vid}] census on: epoch_s={census.rule.epoch_s}", flush=True)
     last = ""
+    last_census = ""
     while not stop.is_set():
         try:
             did = assigner.tick()
@@ -1211,12 +1268,24 @@ def _assign_main(args: argparse.Namespace) -> int:
         if did != last and did != "idle":
             print(f"[owner-host-assigner {vid}] {did} {assigner.last_refusal}", flush=True)
         last = did
+        if census is not None:
+            try:
+                cdid = census.tick()
+            except Exception as exc:  # noqa: BLE001
+                cdid = f"error:{exc!r}"[:200]
+            if cdid != last_census and cdid not in ("idle", "proposed", "signed_waiting_for_quorum"):
+                c = census.last_census
+                print(f"[owner-host-assigner {vid}] census {cdid} epoch={c.epoch} learners={c.learners} "
+                      f"counted={census.last_count[0]} relays={census.last_count[1]} {census.last_refusal}", flush=True)
+            last_census = cdid
         if status_path is not None:
             doc = {
                 "validator_id": vid, "pid": os.getpid(), "last": did, "ts": time.time(),
                 "maps_published": assigner.maps_published, "proposals_made": assigner.proposals_made,
                 "proposals_signed": assigner.proposals_signed, "proposals_refused": assigner.proposals_refused,
             }
+            if census is not None:
+                doc.update(census.status(), census_last=last_census)
             tmp = status_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(doc), encoding="utf-8")
             os.replace(tmp, status_path)

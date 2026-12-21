@@ -70,8 +70,13 @@ MAX_LINKS_DEFAULT = 64
 MAX_LINK_BYTES = 32 << 10
 MAX_SIGN_SKEW_MS = 120_000
 # the fields in which the records of this system carry the time they were issued
+# (the last two are the admission log's: an entry's `timestamp_ms` and a head's `updated_at_ms`; every production signer
+#  binds both to its own clock when it signs (its clock skew window). Without them the log a run wrote before a rotation
+#  was judged by the newest set alone, and the coordinator admitted nobody after one.)
 TIME_FIELDS = ("admitted_at_ms", "issued_at_ms", "issued_unix_ms", "revoked_at_ms", "created_at_ms",
-               "time_unix_ms", "signed_at_ms", "effective_unix_ms")
+               "time_unix_ms", "signed_at_ms", "effective_unix_ms", "timestamp_ms", "updated_at_ms",
+               # (the admission log's abort record, bound to its signer's clock the same way)
+               "aborted_at_ms")
 
 
 def _require(cond: bool, status: D, detail: str = "") -> None:
@@ -96,10 +101,59 @@ def validate_rotation(value: Any) -> dict:
     return value
 
 
+RUN_OPERATOR_KEY = "halt_resume_pubkey"        # in legacy_trunk_home: the run's ONE operator key
+
+
+def run_operator_key(run_object: Any) -> bytes | None:
+    """The run's operator key, when it seals one: ``legacy_trunk_home.halt_resume_pubkey``, the key a person
+    resumes a halted trunk fragment with (design rulings of 2026-12-18, items 6 and 7: one dedicated
+    operator key, separate from the root key, which is used once at genesis). The SAME key under the
+    SAME pin orders a validator rotation: there is no second operator role. None when the run seals none,
+    or a value that is not a 32 byte key (then no link can be ordered: ``operator_keys``)."""
+    lth = run_object.get("legacy_trunk_home") if isinstance(run_object, Mapping) else None
+    raw = lth.get(RUN_OPERATOR_KEY) if isinstance(lth, Mapping) else None
+    if isinstance(raw, (bytes, bytearray)) and len(raw) == 32:
+        return bytes(raw)
+    if isinstance(raw, str) and len(raw) == 64:
+        try:
+            return bytes.fromhex(raw)
+        except ValueError:
+            return None
+    return None
+
+
+def operator_key_conflict(run_object: Any) -> str:
+    """Why this run's rotation block and its operator key do not agree ("" when they do). A run that
+    seals the operator key names the operator of a rotation by that pin alone: its rotation block
+    carries no key list, or the list is exactly that one key. Called where a run object is judged
+    (the production rule, the launch tool) and by ``operator_keys``, which then names nobody."""
+    if not enabled(run_object):
+        return ""
+    lth = run_object.get("legacy_trunk_home") if isinstance(run_object, Mapping) else None
+    if not (isinstance(lth, Mapping) and RUN_OPERATOR_KEY in lth):
+        return ""
+    pin = run_operator_key(run_object)
+    if pin is None:
+        return f"legacy_trunk_home.{RUN_OPERATOR_KEY} is not a 32 byte key"
+    keys = run_object["validator_quorum"][ROTATION_KEY].get(OPERATOR_KEYS)
+    if keys is None or (isinstance(keys, list) and [bytes(k) for k in keys if isinstance(k, (bytes, bytearray))] == [pin]
+                        and len(keys) == 1):
+        return ""
+    return (f"validator_quorum.rotation.{OPERATOR_KEYS} names another operator than the run's operator key "
+            f"(legacy_trunk_home.{RUN_OPERATOR_KEY}): one operator key, one pin")
+
+
 def operator_keys(run_object: Any) -> tuple[bytes, ...]:
-    """The operator keys that may order a rotation; empty when none is sealed (then no link is valid)."""
+    """The operator keys that may order a rotation; empty when none is sealed (then no link is valid).
+    A run that seals its operator key (``run_operator_key``) has exactly that one; a rotation block of
+    such a run that names any other key names nobody. A run without it (proof runs made before the
+    ruling) keeps the list of its rotation block."""
     if not enabled(run_object):
         return ()
+    lth = run_object.get("legacy_trunk_home") if isinstance(run_object, Mapping) else None
+    if isinstance(lth, Mapping) and RUN_OPERATOR_KEY in lth:
+        pin = run_operator_key(run_object)
+        return () if (pin is None or operator_key_conflict(run_object)) else (pin,)
     keys = run_object["validator_quorum"][ROTATION_KEY].get(OPERATOR_KEYS) or ()
     return tuple(bytes(k) for k in keys if type(k) is bytes and len(k) == 32)
 
@@ -115,7 +169,8 @@ def verify_link_operator(run_object: Mapping, payload: Any, operator: Any) -> by
     """Refuse unless ``operator`` is the signature of a sealed operator key over exactly this payload."""
     keys = operator_keys(run_object)
     _require(bool(keys), D.REFUSED_POLICY,
-             "this run seals no validator_quorum.rotation.operator_pubkeys: no validator set link can be made")
+             "this run seals no operator key for a rotation (legacy_trunk_home.halt_resume_pubkey, or "
+             "validator_quorum.rotation.operator_pubkeys in a run without it): no validator set link can be made")
     _require(type(operator) is dict and set(operator) == {"pubkey", "sig"} and type(operator["pubkey"]) is bytes
              and len(operator["pubkey"]) == 32 and type(operator["sig"]) is bytes and len(operator["sig"]) == 64,
              D.REFUSED_SIGNATURE, "validator set link carries no operator signature")
@@ -382,15 +437,25 @@ class Chain:
                  D.REFUSED_SIGNATURE, "validator envelope must contain payload and signatures")
         payload = envelope_obj["payload"]
         _require(type(payload) is dict, D.REFUSED_SIGNATURE, "envelope payload must be map")
+        signers = self.judge(payload_time_ms(payload),
+                             lambda vset: _verify_signers(vset, domain, payload, envelope_obj["signatures"]))
+        return payload, signers
+
+    def judge(self, record_time_ms: int | None, check) -> tuple[str, ...]:
+        """The quorum rule under rotation for a record of ANY signature layout: ``check(vset)``
+        returns the signers when a threshold of ``vset`` signed the record and raises ``DynError``
+        otherwise. The newest set is tried first; an older set K only for a record whose own time
+        is before the time set K+1 took effect, and then only when at least one of its signers is
+        still a validator of the newest set. Returns the signers of the set that answered."""
         sets = self.sets()
         first: DynError | None = None
-        t = payload_time_ms(payload)
+        t = record_time_ms
         current = sets[-1].vmap
         for k in range(len(sets) - 1, -1, -1):
             if k < len(sets) - 1 and (t is None or t >= sets[k + 1].effective_unix_ms):
                 break            # an older set cannot sign for a time at or after its successor took effect
             try:
-                signers = _verify_signers(sets[k], domain, payload, envelope_obj["signatures"])
+                signers = tuple(check(sets[k]))
             except DynError as exc:
                 first = first or exc
                 continue
@@ -406,7 +471,7 @@ class Chain:
                     f"validator quorum of set sequence {sets[k].seq} is made of keys that were all rotated out "
                     f"(current sequence {sets[-1].seq})")
                 continue
-            return payload, signers
+            return signers
         raise first if first is not None else DynError(D.REFUSED_SIGNATURE, "validator quorum not met")
 
 
@@ -436,18 +501,61 @@ def forget_chains() -> None:
         _CHAINS.clear()
 
 
-def verify_quorum(run_object: Mapping, domain: bytes, envelope_obj: Any) -> tuple[dict, tuple[str, ...]]:
+def verify_quorum(run_object: Mapping, domain: bytes, envelope_obj: Any, *, chain: "Chain | None" = None
+                  ) -> tuple[dict, tuple[str, ...]]:
     """``open_admission.verify_validator_quorum`` for a run that seals rotation. A refusal makes
     the follower read the store once (a record signed under a link this process has not yet seen)
-    before it stands."""
+    before it stands. With ``chain`` (the chain of the cut a schema process is judging,
+    ``chain_of_cut``) that chain alone decides and this process's own is neither read nor fed."""
+    if chain is not None:
+        return chain.verify_envelope(domain, envelope_obj)
     chain = chain_for(run_object)
     assert chain is not None
+    return _once_more_after_new_links(run_object, chain, lambda: chain.verify_envelope(domain, envelope_obj))
+
+
+def judge_quorum(run_object: Mapping, record_time_ms: int | None, check) -> tuple[str, ...]:
+    """``Chain.judge`` on this process's chain, for records that are not quorum envelopes (ownership
+    epochs, block writer fences: their own signature layout, the same rule). Like ``verify_quorum``
+    a refusal stands only after this process looked once for links it has not yet seen."""
+    chain = chain_for(run_object)
+    assert chain is not None
+    return _once_more_after_new_links(run_object, chain, lambda: chain.judge(record_time_ms, check))
+
+
+def known_keys(run_object: Mapping) -> dict[str, bytes]:
+    """Every validator id that is or was in the chain this process holds, with its key (an id never
+    returns with another key, ``Chain.extend``)."""
+    chain = chain_for(run_object)
+    assert chain is not None
+    return {vid: pub for vset in chain.sets() for vid, pub in vset.validators}
+
+
+def judge_current(run_object: Mapping, check) -> tuple[str, ...]:
+    """For records only the NEWEST set may answer for (ownership epochs and fences: they carry no
+    time a validator vouches for): ``check(current_set, known_keys)`` returns the signers or raises.
+    A refusal stands only after this process looked once for links it has not yet seen."""
+    chain = chain_for(run_object)
+    assert chain is not None
+    return _once_more_after_new_links(run_object, chain, lambda: tuple(check(chain.current, known_keys(run_object))))
+
+
+def _once_more_after_new_links(run_object: Mapping, chain: "Chain", attempt):
     try:
-        return chain.verify_envelope(domain, envelope_obj)
+        return attempt()
     except DynError:
-        if chain.follower is None or not chain.follower.refresh_soon():
-            raise
-    return chain.verify_envelope(domain, envelope_obj)
+        if chain.follower is not None:
+            if not chain.follower.refresh_soon():
+                raise
+        else:
+            # a process with no control store (a learner): its links file, read again at most twice a second
+            path, now = getattr(chain, "links_path", None), time.monotonic()
+            if path is None or now - float(getattr(chain, "links_read_at", 0.0)) < 0.5:
+                raise
+            chain.links_read_at = now
+            if feed_links_file(run_object, path) <= 0:
+                raise
+    return attempt()
 
 
 def feed_links(run_object: Any, links: Any) -> int:
@@ -467,6 +575,78 @@ def feed_links(run_object: Any, links: Any) -> int:
         except DynError:
             break
     return added
+
+
+LINKS_FILE = "validator-set-links.cbor"       # beside a learner's admission record
+DELIVERY_FIELD = "validator_set_links"        # in a supervisor's answer to its rank process
+
+
+def describe_extra(run_object: Any) -> dict:
+    """A learner's SUPERVISOR, answering its rank process's first question: the links this process
+    holds (it was handed them with the admission and by its relays). The rank process is another
+    process and judges the learner's own admission record before anything else: without the links
+    it refuses a record that a validator put in later has signed. Empty when the run does not seal
+    rotation or no link exists (the answer is then exactly what it was)."""
+    chain = chain_for(run_object)
+    links = [] if chain is None else chain.links()
+    return {DELIVERY_FIELD: links} if links else {}
+
+
+def take_delivered_links(run_object: Any, delivery: Any) -> int:
+    """The RANK process's side of ``describe_extra``: take the links of the supervisor's answer.
+    Each is verified from the sealed set (``feed_links``), so the answer is not trusted for them.
+    Returns how many were new; nothing happens when the run does not seal rotation."""
+    if not enabled(run_object) or not isinstance(delivery, Mapping):
+        return 0
+    return feed_links(run_object, delivery.get(DELIVERY_FIELD))
+
+
+def links_b64(run_object: Any) -> list[str]:
+    """The links this process holds, for a reply to a party that has no control store (a joining
+    learner). Empty when the run does not seal rotation."""
+    chain = chain_for(run_object)
+    return [] if chain is None else [base64.b64encode(x).decode("ascii") for x in chain.links()]
+
+
+def write_links_file(path: Any, links: Sequence[bytes]) -> None:
+    """Keep the links a learner was handed with its admission, for its own later starts."""
+    tmp = Path(str(path) + ".tmp")
+    tmp.write_bytes(cbor.encode({"v": 1, "links": [bytes(x) for x in links]}))
+    tmp.replace(Path(path))
+
+
+def feed_links_file(run_object: Any, path: Any) -> int:
+    """A learner's start: take the links kept beside its admission record (``write_links_file``).
+    Every link is verified from the sealed set, so the file is not trusted; a missing or unreadable
+    file, or a run without rotation, changes nothing. Returns how many links were new."""
+    if not enabled(run_object):
+        return 0
+    chain = chain_for(run_object)
+    if chain is not None:
+        # this process's source of links from now on: read again when a quorum does not verify
+        # (``verify_quorum``), written again when a relay hands this process more (``keep_links``)
+        chain.links_path = Path(path)
+    try:
+        doc = cbor.decode(Path(path).read_bytes(), max_size=64 * MAX_LINK_BYTES)
+        links = doc["links"] if type(doc) is dict and doc.get("v") == 1 else None
+    except Exception:  # noqa: BLE001 - no usable file
+        return 0
+    return feed_links(run_object, links)
+
+
+def keep_links(run_object: Any) -> bool:
+    """A learner's supervisor took links from a relay (``feed_links``): write what this process holds
+    to its links file, so that its own later starts, and its rank process (which reads the file
+    again when a quorum does not verify), hold them too. False when there is no file to keep them in."""
+    chain = chain_for(run_object)
+    path = getattr(chain, "links_path", None) if chain is not None else None
+    if path is None or not chain.links():
+        return False
+    try:
+        write_links_file(path, chain.links())
+        return True
+    except OSError:
+        return False
 
 
 def check_fresh(run_object: Any, issued_ms: int, *, now_ms: int | None = None) -> None:
@@ -500,20 +680,78 @@ def read_links(store, run_object: Mapping) -> list[bytes]:
     return [bytes(r.value) for r in sorted(rows, key=lambda r: r.key)]
 
 
+# ---------------------------------------------------------------------------------------------
+# the links in the certified cut
+# ---------------------------------------------------------------------------------------------
+# A relay's and a learner's sidecar judge every head in a schema process that holds no control store:
+# what that process is shown is the cut the head certifies. The links are therefore ALSO rows of the
+# members partition (``validator-set-link/<seq>``, the same bytes, written in the transaction that
+# commits the link), the head publisher carries them in the cut of a run that seals rotation, and
+# the schema process builds the chain from the rows of the cut it is judging: from the sealed set,
+# every link verified. It keeps nothing between two cuts.
+
+CUT_DOMAIN = "members"
+CUT_PREFIX = "validator-set-link/"
+
+
+def cut_key(seq: int) -> str:
+    """The key of link ``seq`` inside the members partition."""
+    return f"{CUT_PREFIX}{int(seq):08d}"
+
+
+def cut_exports(run_object: Any, domain: str, key: str) -> bool:
+    """True when ``(domain, key)`` is a validator set link row of the cut: only for a run that seals
+    ``validator_quorum.rotation`` (absent: no such row is a row of any cut, as before)."""
+    return domain == CUT_DOMAIN and isinstance(key, str) and key.startswith(CUT_PREFIX) and enabled(run_object)
+
+
+def chain_of_cut(run_object: Mapping, link_rows: Mapping[str, bytes]) -> Chain:
+    """The chain the rows of ONE cut make: a new chain from the sealed set, extended by the cut's
+    link rows in order. The rows must be exactly sequences 1..n, each under its own key, each a
+    valid link (ordered by the operator, signed by a quorum of the set before it). Raises otherwise.
+    The chain belongs to the caller; this process's own chain (``chain_for``) is not touched."""
+    chain = Chain(run_object)
+    keys = sorted(k for k in link_rows if k.startswith(CUT_PREFIX))
+    for n, key in enumerate(keys, start=1):
+        _require(key == cut_key(n), D.REFUSED_PREDECESSOR,
+                 f"validator set link rows of a cut must be sequences 1..n without a gap (found {key!r} at place {n})")
+        _require(chain.extend(bytes(link_rows[key])), D.REFUSED_PREDECESSOR, f"validator set link row {key!r} repeats a link")
+    return chain
+
+
 def publish_link(store, run_object: Mapping, raw: bytes) -> int:
-    """Commit a link at its sequence, create only. The same link again is fine; a different one at
-    a taken sequence is refused."""
+    """Commit a link at its sequence, create only, together with its row of the members cut (one
+    transaction). The same link again is fine (and writes whichever of the two keys a tree before
+    the row existed left out); a different one at a taken sequence is refused."""
     from mesh.control.client import Cmp, Put
     chain = Chain(run_object)
     chain.extend_many(read_links(store, run_object))
     chain.extend(raw)                                   # verifies it against everything committed
-    seq = int(cbor.decode(bytes(raw))["payload"]["seq"])
-    key = link_key(str(run_object["run_id"]), seq)
-    if not store.txn([Cmp(key, "VERSION", "EQUAL", 0)], [Put(key, bytes(raw))]).succeeded:
-        row, _ = store.get(key)
-        _require(row is not None and bytes(row.value) == bytes(raw), D.REFUSED_PREDECESSOR,
-                 f"a different validator set link is committed at sequence {seq}")
+    raw = bytes(raw)
+    seq = int(cbor.decode(raw)["payload"]["seq"])
+    keys = [link_key(str(run_object["run_id"]), seq)]
+    row_key = _cut_store_key(run_object, seq)
+    if row_key is not None:
+        keys.append(row_key)
+    if not store.txn([Cmp(k, "VERSION", "EQUAL", 0) for k in keys], [Put(k, raw) for k in keys]).succeeded:
+        for k in keys:
+            row, _ = store.get(k)
+            if row is None:
+                store.txn([Cmp(k, "VERSION", "EQUAL", 0)], [Put(k, raw)])
+                row, _ = store.get(k)
+            _require(row is not None and bytes(row.value) == raw, D.REFUSED_PREDECESSOR,
+                     f"a different validator set link is committed at sequence {seq}")
     return seq
+
+
+def _cut_store_key(run_object: Mapping, seq: int) -> str | None:
+    """The store key of the link's row in the members partition; None for a run whose id is not a
+    control store partition id (unit fixtures: such a run has no cut)."""
+    from mesh.control import schema as S
+    try:
+        return S.Partition(str(run_object["run_id"]), CUT_DOMAIN).key(cut_key(seq))
+    except ValueError:
+        return None
 
 
 class Follower:
@@ -756,9 +994,27 @@ class LinkSigner:
 # the operator's command
 # ---------------------------------------------------------------------------------------------
 
-def _pinned_post(url: str, doc: Mapping, *, tls_sha256: bytes | None, timeout_s: float = 10.0) -> tuple[int, dict]:
+def _pinned_post(url: str, doc: Mapping, *, tls_sha256: bytes | None, timeout_s: float = 10.0,
+                 signer_tls: Any = None) -> tuple[int, dict]:
     parsed = urlparse(url)
     body = json.dumps(doc, sort_keys=True).encode()
+    if parsed.scheme == "https" and signer_tls is not None:
+        # The run's own TLS, as the admission coordinator dials a signer: only the run CA is trusted, the
+        # signer's certificate must be bound to this run and carry the signer role, and the caller's client
+        # certificate is presented (a signer of a run that seals mutual TLS answers nobody else).
+        conn = signer_tls.connect(parsed.hostname, parsed.port or 443, timeout_s)
+        try:
+            conn.request("POST", parsed.path or "/", body=body,
+                         headers={"Content-Type": "application/json", "Content-Length": str(len(body)),
+                                  "Connection": "close"})
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                return int(resp.status), json.loads(raw) if raw else {}
+            except ValueError:
+                return int(resp.status), {"error": raw}
+        finally:
+            conn.close()
     if parsed.scheme == "https":
         if tls_sha256 is None:
             # the pin is the only check of who answers: without one nothing would be verified
@@ -808,7 +1064,7 @@ def plan_rotation(run_object: Mapping, held_links: Sequence[bytes], *, add: tupl
 def collect_link_signatures(chain: Chain, payload: dict, validator_urls: Mapping[str, str] | Sequence[str], *,
                             tls_sha256: Mapping[str, bytes] | bytes | None = None,
                             timeout_s: float = 10.0, operator: Mapping | None = None,
-                            ) -> tuple[dict[str, bytes], dict[str, str]]:
+                            signer_tls: Any = None) -> tuple[dict[str, bytes], dict[str, str]]:
     """Ask validators to sign ``payload``. Returns (signatures of members of the current set that
     verify, refusals or errors by url). Stops at nothing: every url is asked."""
     cur = chain.current
@@ -823,7 +1079,8 @@ def collect_link_signatures(chain: Chain, payload: dict, validator_urls: Mapping
     for url in urls:
         pin = tls_sha256.get(url) if isinstance(tls_sha256, Mapping) else tls_sha256
         try:
-            code, doc = _pinned_post(url.rstrip("/") + "/sign-validator-set", req, tls_sha256=pin, timeout_s=timeout_s)
+            code, doc = _pinned_post(url.rstrip("/") + "/sign-validator-set", req, tls_sha256=pin, timeout_s=timeout_s,
+                                     signer_tls=signer_tls)
             if code != 200 or not doc.get("ok"):
                 errors[url] = f"{code}: {doc.get('status', '')} {doc.get('error', '')}".strip()
                 continue
@@ -837,7 +1094,7 @@ def collect_link_signatures(chain: Chain, payload: dict, validator_urls: Mapping
 
 def rotate(store, run_object: Mapping, validator_urls: Sequence[str], *, add: tuple[str, bytes] | None,
            remove: str | None, tls_sha256: bytes | None = None, dry_run: bool = False,
-           operator_seed: bytes | None = None) -> dict:
+           operator_seed: bytes | None = None, signer_tls: Any = None) -> dict:
     """The operator's rotation: plan, sign the order with the operator key, collect a threshold of
     the CURRENT validators' signatures, commit. Holds no validator key. Refuses unless enabled,
     valid, ordered by a sealed operator key and signed by a quorum."""
@@ -856,7 +1113,8 @@ def rotate(store, run_object: Mapping, validator_urls: Sequence[str], *, add: tu
              "a rotation needs the operator's key (--operator-seed-file)")
     operator = sign_link_operator(payload, bytes(operator_seed))
     verify_link_operator(run_object, payload, operator)
-    sigs, errors = collect_link_signatures(chain, payload, validator_urls, tls_sha256=tls_sha256, operator=operator)
+    sigs, errors = collect_link_signatures(chain, payload, validator_urls, tls_sha256=tls_sha256, operator=operator,
+                                           signer_tls=signer_tls)
     report["signed_by"] = sorted(sigs)
     report["not_signed"] = errors
     _require(len(sigs) >= chain.current.threshold, D.REFUSED_SIGNATURE,

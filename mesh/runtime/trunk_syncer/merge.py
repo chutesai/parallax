@@ -65,6 +65,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, fields
+from dataclasses import replace as dc_replace
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -1251,6 +1252,11 @@ def merge_class(
     guard_clip_scales: dict[str, float] = {}
     guard_ramp_rounds: dict[str, int] = {}
     guard_rep_scales: dict[str, float] = {}
+    # Sealed update_guards.debt_weight_unattested_ppm: offer id -> parts per million kept of its DEBT lane
+    # in this class. From the guards' plan in a live round, from the record's statistics in a replay
+    # (`<cls>.merge.guard.debtw.<node>`, carried by the cohort). Empty: every debt lane folds whole.
+    guard_debt_ppm: dict[str, int] = {}
+    guard_zero_ruled: frozenset[str] = frozenset()   # sealed update_guards.zero_fresh_guarded (else empty)
     # A replay of a guarded round: the cohort size and weight behind `mass` that the live merge used for
     # this class (it counted the whole cohort before the guards; the record's accepted rows are the
     # cohort after them). Pinned in the record's statistics; None for every other cohort.
@@ -1268,6 +1274,8 @@ def merge_class(
         guard_clip_scales = dict(gplan.clip_scales)
         guard_ramp_rounds = dict(getattr(gplan, "ramp_rounds", None) or {})
         guard_rep_scales = dict(getattr(gplan, "rep_scales", None) or {})
+        guard_debt_ppm = {str(oid): int(ppm) for oid, ppm in (getattr(gplan, "debt_ppm", None) or {}).items()}
+        guard_zero_ruled = frozenset(getattr(gplan, "zero_ruled", None) or ())
         # Marked: a learner the guards rejected is not a contributor of the published blob (publish.py
         # `_contributors`); a replay, which has the accepted rows only, could not list it.
         rows.extend({**dict(r), "guard_rejected": True} for r in gplan.rejected_rows)
@@ -1296,6 +1304,9 @@ def merge_class(
         _replay_clips = getattr(cohort, "clip_scales", None)
         if isinstance(_replay_clips, Mapping):
             guard_clip_scales = {str(oid): float(sc) for (oid, c_name), sc in _replay_clips.items() if c_name == cls}
+        _replay_debt = getattr(cohort, "debt_ppm", None)
+        if isinstance(_replay_debt, Mapping):
+            guard_debt_ppm = {str(oid): int(ppm) for (oid, c_name), ppm in _replay_debt.items() if c_name == cls}
         _replay_ev = getattr(cohort, "guard_evidence", None)
         if isinstance(_replay_ev, Mapping):
             pinned_evidence = _replay_ev.get(cls)
@@ -1339,7 +1350,7 @@ def merge_class(
     fold_s_total = 0.0
     _used_native_merge = False
     aux_stats: dict[str, Any] = {}
-    if queue and view is not None and not _robust_mode and not guard_clip_scales:
+    if queue and view is not None and not _robust_mode and not guard_clip_scales and not guard_debt_ppm:
         from mesh.native import native_kernels_enabled
         if native_kernels_enabled(kernel="trunk_merge"):
             from mesh.native.trunk_merge import run_native_merge_loop
@@ -1451,6 +1462,14 @@ def merge_class(
             sent = f64_norm(vals) if fresh.nnz else 0.0   # from the packet values, no dense pass
             if debt is not None and not debt.nnz:
                 debt = None
+            if debt is not None and env.offer_id in guard_debt_ppm:
+                # the debt-lane cap: this lane's values times ppm / 1e6 (one fp32 multiply each), then folded
+                # at the contributor's own weight like any other; at 0 the lane is not merged at all
+                _dppm = int(guard_debt_ppm[env.offer_id])
+                if _dppm <= 0:
+                    debt = None
+                elif _dppm < 1_000_000:
+                    debt = dc_replace(debt, vals=debt.vals * np.float32(_dppm / 1_000_000.0))
             row = {
                 "offer_id": env.offer_id, "node_id": int(env.node_id), "incarnation": int(env.incarnation),
                 "weight": w, "g_norm": g_norm, "e_norm": e_norm, "sent_norm": sent, "c_tokens": int(env.c_tokens),
@@ -1505,11 +1524,15 @@ def merge_class(
         if decode_pool is not None:
             decode_pool.shutdown(wait=True, cancel_futures=True)
 
-    if guard_ramp_rounds or guard_rep_scales:
+    if guard_ramp_rounds or guard_rep_scales or guard_zero_ruled:
         # For the record (syncer `_rows`): what the guards' weight rule read from this home's own state.
         for _g_row in rows:
             _g_oid = _g_row.get("offer_id")
-            if _g_row.get("dropped") or _g_row.get("guard_rejected"):
+            if _g_row.get("dropped") == "zero_packet" and _g_oid in guard_zero_ruled and not _g_row.get("guard_rejected"):
+                # an all-zero fresh packet the weight rule ran over (sealed zero_fresh_guarded): its
+                # weight and pins are recorded like a kept offer's, or no replay could fold its debt lane
+                _g_row["guard_zero_ruled"] = True
+            elif _g_row.get("dropped") or _g_row.get("guard_rejected"):
                 continue
             if _g_oid in guard_ramp_rounds:
                 _g_row["guard_ramp_rounds"] = int(guard_ramp_rounds[_g_oid])

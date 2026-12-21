@@ -29,7 +29,7 @@ from mesh.runtime.backbone.client import BackboneExpertMesh
 from mesh.wire import cbor
 
 RUN = "s" * 32
-VALS = {f"v{i}": hashlib.sha256(f"fx-sec5-val-{i}".encode()).digest() for i in range(3)}
+VALS = {f"v{i}": hashlib.sha256(f"sec5-val-{i}".encode()).digest() for i in range(3)}
 A_SEED, B_SEED = hashlib.sha256(b"host-A").digest(), hashlib.sha256(b"host-B").digest()
 A_PUB, B_PUB = bytes(SigningKey(A_SEED).verify_key), bytes(SigningKey(B_SEED).verify_key)
 

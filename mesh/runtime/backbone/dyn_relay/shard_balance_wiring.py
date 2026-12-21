@@ -58,7 +58,8 @@ def relay_reachable(runtime, peer: bytes, *, timeout_s: float = PROBE_S) -> bool
         return False
     endpoint = select_bulk_endpoint(local, remote, configured_network_ids=runtime.config.backend_network_ids)
     transport = channel_for(runtime, grpc_target(endpoint))
-    deadline = time.monotonic() + float(timeout_s)
+    from .failover import probe_floor_s      # latency lane hook: the sealed probe time for relays in other regions
+    deadline = time.monotonic() + max(float(timeout_s), probe_floor_s(runtime))
     try:
         with transport.borrow() as failed:
             try:
@@ -92,9 +93,19 @@ def relay_shard_balance(runtime, data_services: dict, block, *, shard_count: int
         with drain.condition:
             return set(drain.local_active)
 
+    from mesh.control import scale_profile as _scale_profile
+    control_only = _scale_profile.control_relays_dedicated(getattr(runtime, "ro", None))
+
+    def shard_relays():
+        relays = active_relays(runtime)
+        if control_only:      # sealed dedicated control relays lead no shard: they are no relay to hand one to
+            voters = getattr(runtime, "voters", {})
+            relays = [p for p in relays if p not in voters]
+        return relays
+
     return ShardBalance(
         block, shard_count=shard_count, local_peer=runtime.node.peer_id, preferred_shard=preferred_shard,
-        relays_fn=lambda: active_relays(runtime), leaders_fn=lambda: shard_leaders(runtime, shard_count),
+        relays_fn=shard_relays, leaders_fn=lambda: shard_leaders(runtime, shard_count),
         reachable_fn=lambda peer: relay_reachable(runtime, peer), led_fn=led, in_flight_fn=in_flight,
         other_work_fn=lambda: 1 if runtime.node.peer_id in getattr(runtime, "voters", {}) else 0,
         heads_leader_fn=lambda: heads_leader(runtime))

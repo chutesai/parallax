@@ -46,6 +46,10 @@ SEALED_ONLY_EXPERT_PROFILE_KEYS: frozenset[str] = frozenset({
     "MESH_EVL_OWNER_HOSTING",
     "MESH_EVL_OWNER_HOST_SLOTS",
     "MESH_EVL_OWNER_HOST_LEASE_S",
+    "MESH_EVL_CENSUS",
+    "MESH_EVL_CENSUS_EPOCH_S",
+    "MESH_EVL_CENSUS_OVERSAMPLE",
+    "MESH_EVL_CENSUS_REDRAW_EPOCHS",
 })
 
 OWNER_HOSTING_TRUSTED_HOSTS = "trusted_hosts"
@@ -91,6 +95,12 @@ class SealedExpertLanePolicy:
     owner_hosting: str = ""
     owner_host_slots: int = 0
     owner_host_lease_s: float = 15.0
+    # The evidence cohort is drawn from the validators' signed census of live learners
+    # (mesh/runtime/expert_census.py) instead of a sealed fleet size.  Off unless sealed.
+    census: bool = False
+    census_epoch_s: int = 30
+    census_oversample_milli: int = 2000
+    census_redraw_epochs: int = 2
 
 
 DEFAULT_EXPERT_LANE_POLICY = SealedExpertLanePolicy()
@@ -212,6 +222,7 @@ def scale_1k_expert_lane_config(
     poll_auth: bool = False,
     owner_host_slots: int = 0,
     owner_host_lease_s: float = 15.0,
+    owner_host_fold_lean: bool = False,
     evidence_semantics: str = "absolute",
     evidence_error_feedback: bool = False,
     ternary_hysteresis: float | None = None,
@@ -276,6 +287,14 @@ def scale_1k_expert_lane_config(
         env["MESH_EVL_OWNER_HOSTING"] = OWNER_HOSTING_TRUSTED_HOSTS
         env["MESH_EVL_OWNER_HOST_SLOTS"] = str(int(owner_host_slots))
         env["MESH_EVL_OWNER_HOST_LEASE_S"] = f"{max(2.0, float(owner_host_lease_s)):.1f}"
+    if owner_host_fold_lean:
+        # The owner slots' lean fold (mesh.runtime.expert_owner_host_merge.SEALED_FOLD_LEAN): the same fold
+        # with every contributor's product built once and without the fold's diagnostics; the same bits
+        # (the independent check is exact against a lean owner). Off here by default; the production
+        # template builder (ops/launch/fine3/prodshape_ctl.py) asks for it by default.
+        if int(owner_host_slots) <= 0:
+            raise ValueError("owner_host_fold_lean needs owner_host_slots (the lean fold is the owner slots')")
+        env["MESH_EVL_OWNER_HOST_FOLD_LEAN"] = "1"
     cfg["env"] = env
     return validate_expert_lane_config(cfg)
 
@@ -308,6 +327,13 @@ def validate_expert_lane_config(cfg: Any) -> dict[str, Any]:
         if env["MESH_EVL_OWNER_HOST_FOLD_ARITH"] != "1" or env.get("MESH_EVL_OWNER_HOST_FOLD_LEAN") != "1":
             raise DynError(D.REFUSED_POLICY, "expert_lane_config.env MESH_EVL_OWNER_HOST_FOLD_ARITH must be \"1\" and "
                                              "needs MESH_EVL_OWNER_HOST_FOLD_LEAN \"1\"")
+    if any(k.startswith("MESH_EVL_CENSUS") for k in env):
+        # the evidence cohort drawn from the validators' signed learner census
+        from mesh.runtime import expert_census as _census
+
+        why = _census.validate_sealed_env(env)
+        if why:
+            raise DynError(D.REFUSED_POLICY, f"expert_lane_config.env {why}")
     for ikey, hi in (
         ("evidence_bytes_per_step", 1 << 32),
         ("state_bytes_per_step", 1 << 32),
@@ -450,7 +476,25 @@ def extract_expert_lane_policy(
         ),
         owner_host_slots=_int("MESH_EVL_OWNER_HOST_SLOTS", 0),
         owner_host_lease_s=max(2.0, _float("MESH_EVL_OWNER_HOST_LEASE_S", 15.0)),
+        **_census_fields(env),
     )
+
+
+def _census_fields(env: Mapping[str, Any]) -> dict[str, Any]:
+    """The census keys of a validated profile map as policy fields ({} when not sealed)."""
+    if str(env.get("MESH_EVL_CENSUS", "") or "").strip() != "1":
+        return {}
+    from mesh.runtime import expert_census as _census
+
+    return {
+        "census": True,
+        "census_epoch_s": int(str(env.get(_census.SEALED_EPOCH_S, _census.DEFAULT_EPOCH_S)).strip()),
+        "census_oversample_milli": (
+            _census.parse_oversample_milli(env[_census.SEALED_OVERSAMPLE])
+            if _census.SEALED_OVERSAMPLE in env else _census.DEFAULT_OVERSAMPLE_MILLI
+        ),
+        "census_redraw_epochs": int(str(env.get(_census.SEALED_REDRAW_EPOCHS, _census.DEFAULT_REDRAW_EPOCHS)).strip()),
+    }
 
 
 def extract_relay_evl_policy(expert_lane_config: Mapping[str, Any] | None) -> dict[str, Any]:

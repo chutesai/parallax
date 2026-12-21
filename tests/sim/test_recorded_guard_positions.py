@@ -1,5 +1,5 @@
 """A guarded round's record carries what the guards' weight rule read from the home's OWN state, and the
-independent checker verifies it instead of searching for it (label lane-check).
+independent checker verifies it instead of searching for it (label an internal lane).
 
 Two inputs of every guarded weight are in no offer and no earlier record: the identity's position on the
 new-identity ramp (the home's count of its earlier accepted rounds, once per round over all the fragments
@@ -53,7 +53,7 @@ def _bad(nid: int, r: int) -> bool:
 
 @pytest.fixture(scope="module")
 def scene(tmp_path_factory):
-    sc = SC.Scene(tmp_path_factory.mktemp("scene"), OLD + NEW, owner=1001, run_id="fx-check-recorded-positions",
+    sc = SC.Scene(tmp_path_factory.mktemp("scene"), OLD + NEW, owner=1001, run_id="check-recorded-positions",
                   guard_overrides={"quarantine_duration_s": 1})
     for r in range(1, LAST + 1):
         for fid in sc.fids:
@@ -134,7 +134,7 @@ def test_a_recorded_position_the_chain_does_not_allow_is_refused(scene, which):
 
 
 def _short(tmp_path, cheat, rounds=3):
-    sc = SC.Scene(tmp_path, tuple(range(1001, 1009)), owner=1001, run_id="fx-check-recorded-positions-cheat", cheat=cheat)
+    sc = SC.Scene(tmp_path, tuple(range(1001, 1009)), owner=1001, run_id="check-recorded-positions-cheat", cheat=cheat)
     for r in range(1, rounds + 1):
         for fid in sc.fids:
             for nid in sc.nodes:

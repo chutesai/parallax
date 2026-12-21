@@ -129,6 +129,7 @@ from mesh.runtime.backbone.trunk_state import (
 from mesh.runtime.canonical_root import blake, canonical_json
 from mesh.runtime.trunk_home_map import resolve_home_map, home_map_binding, validate_home_map_binding, round_periods
 
+from mesh.runtime import said_hooks as _said_hooks
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -583,10 +584,26 @@ class TrunkHome:
         run_epoch: int | None = None,
         max_pending_envelopes: int | None = None,
         max_pending_bytes: int | None = None,
+        sealed_env: Mapping[str, str] | None = None,
     ) -> None:
         if store is None:
             raise TrunkHomeError("a trunk home needs a durable store")
         self.store = store
+        # What the sealed run object says of the settings this relay reads as variables (the relay hands
+        # trunk_authority.sealed_scale_env and sealed_relay_storage_env of ITS verified run object). A
+        # sealed value wins over the process environment (design ruling); a setting the run does not
+        # seal is read from the environment as before.
+        self._sealed_env = {str(k): str(v) for k, v in dict(sealed_env or {}).items()}
+
+        _plain = globals()["_env_int"]
+
+        def _env_int(name: str, default: int) -> int:
+            if name in self._sealed_env:
+                try:
+                    return int(self._sealed_env[name])
+                except ValueError:
+                    pass
+            return _plain(name, default)
         self._ordered_relays = tuple(dict.fromkeys(str(r).strip().split("=", 1)[-1].strip() for r in relays if str(r).strip()))
         self.relays = _canonical_relays(relays)
         if os.environ.get("MESH_TRUNK_HOME_MAP", "").strip():
@@ -668,10 +685,12 @@ class TrunkHome:
         self._served_high: dict[tuple, int] = {}          # (run, f) -> highest head served by this mirror
         self._stop = threading.Event()
         self.metrics: dict[str, float] = {}
-        self._dynamic_homes_enabled = str(os.environ.get("MESH_TRUNK_DYNAMIC_HOMES", "0")).strip().lower() in (
-            "1", "true", "yes", "on",
-        )
-        raw_env_repl = str(os.environ.get("MESH_TRUNK_ENVELOPE_REPLICATE", "") or "").strip().lower()
+        self._dynamic_homes_enabled = str(
+            self._sealed_env.get("MESH_TRUNK_DYNAMIC_HOMES", os.environ.get("MESH_TRUNK_DYNAMIC_HOMES", "0"))
+        ).strip().lower() in ("1", "true", "yes", "on")
+        raw_env_repl = str(
+            self._sealed_env.get("MESH_TRUNK_ENVELOPE_REPLICATE", os.environ.get("MESH_TRUNK_ENVELOPE_REPLICATE", "")) or ""
+        ).strip().lower()
         if raw_env_repl in ("0", "false", "no", "off"):
             self._envelope_repl_enabled = False
         elif raw_env_repl in ("1", "true", "yes", "on"):
@@ -706,7 +725,7 @@ class TrunkHome:
         self._home_map_run_object: dict[str, Any] | None = None
         self._adopt_peer_sync_needed: set[int] = set()
         self._adopt_peer_synced: set[tuple[str, int, int]] = set()
-        raw_nh = str(os.environ.get("MESH_TRUNK_N_HOMES", "")).strip()
+        raw_nh = str(self._sealed_env.get("MESH_TRUNK_N_HOMES", os.environ.get("MESH_TRUNK_N_HOMES", ""))).strip()
         if raw_nh and not os.environ.get("MESH_TRUNK_HOME_MAP", "").strip():
             nh = int(raw_nh)
             if nh > 0:
@@ -719,6 +738,7 @@ class TrunkHome:
     # ------------------------------------------------------------ basics --
     def _record(self, name: str, value: float = 1.0) -> None:
         self.metrics[name] = self.metrics.get(name, 0.0) + float(value)
+        if "refused" in name or "rejected" in name or "dropped" in name: _said_hooks.relay_trunk_counted(self, name, value)
         # Health merges the store's metrics: surface ours there, prefixed.
         try:
             self.store.metrics[f"trunk_home_{name}"] = self.metrics[name]
@@ -854,8 +874,10 @@ class TrunkHome:
             self._home_map_run_object = dict(directory.run_object)
         # An accepted envelope is on at least one other relay before it is acknowledged (the same
         # replication dynamic homes use), so the offers in a lost relay's mailbox are replayed to the
-        # relay that takes its seat (sync_fragment_from_peers). An explicit "0" keeps it off.
-        if str(os.environ.get("MESH_TRUNK_ENVELOPE_REPLICATE", "") or "").strip().lower() not in ("0", "false", "no", "off"):
+        # relay that takes its seat (sync_fragment_from_peers). Only a SEALED relay_offer_copies of no
+        # keeps it off: seats are sealed, and no environment variable turns off what they imply.
+        if str(getattr(self, "_sealed_env", {}).get("MESH_TRUNK_ENVELOPE_REPLICATE", "") or "").strip().lower() not in (
+                "0", "false", "no", "off"):
             self._envelope_repl_enabled = True
 
     def holds_seat(self) -> bool:
@@ -1157,6 +1179,7 @@ class TrunkHome:
         self, run_id: str, env: Any, packets: Sequence[tuple[str, str, bytes]], *,
         from_peer: bool = False, auth_md: Sequence[tuple[str, str]] | None = None,
         learner_tier_enabled: bool = False, refuse_closed_round: bool = False,
+        wire_packets: Sequence[tuple[str, str, bytes]] | None = None,
     ) -> dict:
         """HOME intake of one envelope + its packets ``[(cls, kind, bytes)]``.
         Packets land under their CID (durable) before the row names them.
@@ -1166,7 +1189,14 @@ class TrunkHome:
         packet's header must name this envelope's fragment, box and version
         (``packet_identity``). A sealed fragment refuses everything.
         When ``from_peer=True``, stores a verified peer replica locally without
-        re-replicating."""
+        re-replicating.
+
+        ``wire_packets`` (sealed offers_stay_compact): the same packets as the
+        relay received them, some in the compact coding, ``packets`` being
+        their expansion. Every check here reads ``packets``, and every size
+        counted against a limit is the expanded one, exactly as without the
+        key; what is put in the store and copied to the other relays is
+        ``wire_packets``."""
         self._maybe_refresh_home_map(run_id)
         e = check_envelope(env)
         f = e["fragment_id"]
@@ -1177,23 +1207,33 @@ class TrunkHome:
         now = self._clock()
         total = sum(len(b) for _c, _k, b in packets)
         if total > self.max_envelope_bytes:
+            _said_hooks.who_env(e)
             self._record("env_refused_too_large")
             return self._env_ack(False, "too_large")
         manifest = self._packet_manifest(e, packets)
         if manifest is None:
+            _said_hooks.who_env(e)
             self._record("env_refused_packet_mismatch")
             return self._env_ack(False, "packet_mismatch")
         if not self._packet_identity_ok(e, packets):
+            _said_hooks.who_env(e)
             self._record("env_refused_packet_identity")
             return self._env_ack(False, "packet_identity")
+        kept = packets
+        if wire_packets is not None:
+            kept = [(str(c), str(k), bytes(b)) for c, k, b in wire_packets]
+            manifest = self._kept_manifest(manifest, packets, kept)
         head = self.store.trunk_head(run_id, f)
         if head is not None and head["sealed"]:
+            _said_hooks.who_env(e)
             self._record("env_refused_sealed")
             return self._env_ack(False, "sealed")
         if not from_peer and e["term"] < self.current_term(run_id, f):
+            _said_hooks.who_env(e)
             self._record("env_refused_stale_term")
             return self._env_ack(False, "stale_term")
         if head is not None and e["version"] < int(head["retain_until"]):
+            _said_hooks.who_env(e)
             self._record("env_refused_stale_version")
             return self._env_ack(False, "stale_version")
         if not from_peer and head is not None and e["version"] > max(
@@ -1204,6 +1244,7 @@ class TrunkHome:
             # they are refused as stale; stored, each would be a fresh slot in the pending queue.
             # A relay with no head row at all for the fragment (nothing registered, nothing
             # published) cannot judge and does not.
+            _said_hooks.who_env(e)
             self._record("env_refused_future_version")
             return self._env_ack(False, "future_version")
         if refuse_closed_round and not from_peer and head is not None and e["version"] < int(head["version"]):
@@ -1212,6 +1253,7 @@ class TrunkHome:
             # stale_version at once) instead of being acknowledged, stored, copied to the other
             # relays and refused by the home later. A copy from another relay is never judged here:
             # that relay acknowledged it on its own view of the head.
+            _said_hooks.who_env(e)
             self._record("env_refused_closed_round")
             return self._env_ack(False, "stale_version")
         # Cheap pre-check before paying the writes or peer replication; the append re-checks
@@ -1228,6 +1270,7 @@ class TrunkHome:
         if standing_slot is not None and int(
             (standing_slot.get("envelope") or {}).get("fragment_generation", 0) or 0
         ) == int(e.get("fragment_generation", 0) or 0):
+            _said_hooks.who_env(e)
             self._record("env_refused_duplicate_version")
             return self._env_ack(False, "duplicate_version", seq=standing_slot["seq"])
         # Back-pressure gate: retryable home_busy when uningested backlog exceeds cap.
@@ -1239,12 +1282,14 @@ class TrunkHome:
             if (self.max_pending_envelopes > 0 and cur_cnt >= self.max_pending_envelopes) or (
                 self.max_pending_bytes > 0 and cur_bytes + total > self.max_pending_bytes
             ):
+                _said_hooks.who_env(e)
                 self._record("env_refused_home_busy")
                 return self._env_ack(False, "home_busy")
         if not from_peer and not self._check_and_note_learner_limit(
             run_id, f, int(e["version"]), int(e["node_id"]), int(e["incarnation"]), total,
             fragment_generation=int(e.get("fragment_generation", 0) or 0), headless=head is None,
         ):
+            _said_hooks.who_env(e)
             self._record("env_refused_learner_limit")
             return self._env_ack(False, "learner_limit_exceeded")
         need_repl = (
@@ -1266,10 +1311,10 @@ class TrunkHome:
         with contextlib.ExitStack() as held:
             cids = [
                 held.enter_context(self.store.blobs.hold(bytes(data), durable=True))
-                for _cls, _kind, data in packets
+                for _cls, _kind, data in kept
             ]
             if need_repl:
-                replicas = self._replicate_envelope_to_peers(run_id, e, packets, metadata=auth_md)
+                replicas = self._replicate_envelope_to_peers(run_id, e, kept, metadata=auth_md)
                 if replicas < self.min_env_replicas:
                     repl_failed = True
             if not repl_failed:
@@ -1296,11 +1341,15 @@ class TrunkHome:
                 run_id, f, int(e["version"]), int(e["node_id"]), int(e["incarnation"]), total,
                 fragment_generation=int(e.get("fragment_generation", 0) or 0), headless=head is None,
             )
+            _said_hooks.who_env(e)
             self._record("env_refused_replica_unavailable")
             return self._env_ack(False, "replica_unavailable")
         if reason == "accepted":
             self._record("env_replicas_stored" if from_peer else "env_accepted")
             self._record("env_bytes", float(total))
+            if wire_packets is not None:
+                self._record("env_kept_compact")
+                self._record("env_kept_bytes", float(sum(len(b) for _c, _k, b in kept)))
             if not from_peer and (self.max_pending_envelopes > 0 or self.max_pending_bytes > 0):
                 pkey = (str(run_id), int(f))
                 with self._pending_lock:
@@ -1317,6 +1366,7 @@ class TrunkHome:
         if reason == "duplicate":
             self._record("env_duplicates")
             return self._env_ack(True, "duplicate", duplicate=True, seq=seq)
+        _said_hooks.who_env(e)
         self._record("env_refused_duplicate_version")
         return self._env_ack(False, reason, seq=seq)
 
@@ -1351,6 +1401,26 @@ class TrunkHome:
         if seen != set(expected):
             return None
         return manifest
+
+    @staticmethod
+    def _kept_manifest(manifest: list[dict], packets: Sequence[tuple[str, str, bytes]],
+                       kept: Sequence[tuple[str, str, bytes]]) -> list[dict]:
+        """The stored row's manifest when the packets are kept as uploaded (sealed
+        offers_stay_compact). ``manifest`` is the verified manifest of the expanded
+        ``packets``. A packet kept in another form than its frame is named by the
+        content id and length of the bytes KEPT (what the blob store holds and what
+        retention collects), with the frame's own id and length beside them."""
+        if len(kept) != len(packets) or any(
+                (str(a[0]), str(a[1])) != (str(b[0]), str(b[1])) for a, b in zip(kept, packets)):
+            raise TrunkHomeError("malformed envelope: the kept packets are not the checked ones")
+        out: list[dict] = []
+        for row, (_c, _k, frame), (_c2, _k2, data) in zip(manifest, packets, kept):
+            if bytes(data) == bytes(frame):
+                out.append(row)
+                continue
+            out.append({"cls": row["cls"], "kind": row["kind"], "cid": BlobStore.cid_of(data), "nbytes": len(data),
+                        "frame_cid": row["cid"], "frame_nbytes": int(row["nbytes"])})
+        return out
 
     def _packet_identity_ok(self, e: Mapping, packets: Sequence[tuple[str, str, bytes]]) -> bool:
         """Every packet is a CSRC frame whose header names THIS envelope's
@@ -1555,6 +1625,16 @@ class TrunkHome:
                                 if isinstance(learner_auth, dict) and learner_auth
                                 else None
                             )
+                            kept_kw: dict = {}
+                            stay = getattr(self, "_offers_stay_compact", None)
+                            if callable(stay) and stay(run_id):
+                                # sealed offers_stay_compact: the other relay holds the offer as uploaded;
+                                # it is checked here on its expansion and kept as it came
+                                from mesh.runtime.backbone import csrc_compact as _cc
+                                if any(_cc.is_compact(d) for _c, _k, d in pkts_tuples):
+                                    kept_kw = {"wire_packets": pkts_tuples}
+                                    pkts_tuples, _n, _w = _cc.expand_offer_packets(
+                                        pkts_tuples, max_total=int(self.max_envelope_bytes))
                             ack = self.submit_envelope(
                                 run_id,
                                 env_d,
@@ -1562,6 +1642,7 @@ class TrunkHome:
                                 from_peer=True,
                                 auth_md=auth_md_items,
                                 learner_tier_enabled=bool(auth_md_items),
+                                **kept_kw,
                             )
                             if ack.get("accepted") and not ack.get("duplicate"):
                                 out["envelopes"] += 1
@@ -1712,6 +1793,9 @@ class TrunkHome:
                 "seq": row["seq"], "fragment_id": row["fragment_id"], "envelope": row["envelope"],
                 "packets": packets,
             })
+            if any("frame_nbytes" in pkt for pkt in row["packets"]):
+                # kept as uploaded (sealed offers_stay_compact): the backlog counted the frames' sizes
+                out[-1]["counted_bytes"] = sum(int(pkt.get("frame_nbytes", pkt["nbytes"])) for pkt in row["packets"])
         if out and (self.max_pending_envelopes > 0 or self.max_pending_bytes > 0):
             with self._pending_lock:
                 for row in out:
@@ -1719,9 +1803,32 @@ class TrunkHome:
                     self._pending_count[pkey] = max(0, self._pending_count.get(pkey, 0) - 1)
                     # a row whose packets were withheld leaves the backlog with the bytes it was counted for
                     nbytes = sum(len(p[3]) for p in row["packets"]) + int(row.get("withheld_bytes", 0))
+                    if "counted_bytes" in row:
+                        nbytes = int(row["counted_bytes"])
                     self._pending_bytes[pkey] = max(0, self._pending_bytes.get(pkey, 0) - nbytes)
         self._record("env_pulled", float(len(out)))
         return out
+
+    def _collect_offers(self, run_id: str, f: int, below_version: int) -> int:
+        """Offers a replicated checkpoint has covered leave the offer table. With the sealed
+        ``relay_offer_hold_s`` they are kept that long for the independent checker's copy (bounded by
+        ``relay_offer_hold_max_mib``), out of the home's and the learners' sight; without it they are
+        deleted at once, as before."""
+        hold_s = float(getattr(self, "offer_hold_s", 0) or 0)
+        if hold_s <= 0:
+            return self.store.trunk_env_collect(run_id, f, below_version)
+        out = self.store.trunk_env_collect_held(
+            run_id, f, below_version, now=self._clock(), hold_s=hold_s,
+            max_bytes=int(getattr(self, "offer_hold_max_bytes", 0) or 0))
+        if out["released_over_cap"]:
+            self._record("offer_hold_released_over_cap", float(out["released_over_cap"]))
+            logger.warning("TRUNK_OFFER_HOLD_OVER_CAP run=%s released=%d held=%d held_bytes=%d cap_bytes=%d: held offers "
+                        "were released before relay_offer_hold_s; the independent check cannot replay them unless "
+                        "it copied them already", run_id, out["released_over_cap"], out["held"], out["held_bytes"],
+                        int(getattr(self, "offer_hold_max_bytes", 0) or 0))
+        self.metrics["offer_hold_held"] = float(out["held"])
+        self.metrics["offer_hold_held_bytes"] = float(out["held_bytes"])
+        return int(out["collected"])
 
     def retain_until(
         self, run_id: str, fragment_id: int, version: int, *, holder_id: int = 0, term: int = 0,
@@ -1752,7 +1859,7 @@ class TrunkHome:
         effective = min(int(version), covered)
         with self._frag_lock(run_id, f):
             value = self.store.trunk_head_retain(run_id, f, effective, self._clock())
-            collected = self.store.trunk_env_collect(run_id, f, value)
+            collected = self._collect_offers(run_id, f, value)
         self._record("env_retention_calls")
         reason = "accepted" if effective == int(version) else "clamped"
         if reason == "clamped":
@@ -1893,7 +2000,10 @@ class TrunkHome:
             )
             evicted = 0
             if result == "committed":
-                evicted = self.store.trunk_version_evict_blobs(run_id, f, self.keep_blobs)
+                # sealed relay_mirror_evict: the home relay too releases nothing above the newest absolute it
+                # holds (without the key: the base commit's release, by keep_blobs alone)
+                evicted = self.store.trunk_version_evict_blobs(
+                    run_id, f, self.keep_blobs, not_past_absolute=bool(getattr(self, "mirror_evict", False)))
         if result == "committed":
             self._record("publish_committed")
             if seal:
@@ -2078,7 +2188,7 @@ class TrunkHome:
             if getattr(self, "mirror_evict", False):
                 # sealed relay_mirror_evict: the home relay's own retention, on a mirror's own head
                 with self._frag_lock(run_id, f):
-                    evicted = self.store.trunk_version_evict_blobs(run_id, f, self.keep_blobs)
+                    evicted = self.store.trunk_version_evict_blobs(run_id, f, self.keep_blobs, not_past_absolute=True)
                 if evicted:
                     self._record("mirror_blobs_evicted", float(evicted))
             return self._pub_ack(run_id, f, v, True, "installed")
@@ -2185,12 +2295,16 @@ class TrunkHome:
         return out
 
     def head(self, run_id: str, fragment_id: int, *, protocol_revision: int = 0,
-             successor_config_sha256: str = "") -> dict:
+             successor_config_sha256: str = "", stale_if_home_silent: bool = False) -> dict:
         self._maybe_refresh_home_map(run_id)
         f = int(fragment_id)
         if protocol_revision and not self.is_home(f):
             # Profile identity belongs to the active syncer lease, never the
             # mirror's environment or a cached version record.
+            if self.stale_head_when_home_silent and stale_if_home_silent:
+                # the run seals the rule AND this caller asked for it (a learner whose start check ran
+                # by the majority rule): every other caller gets what it always got
+                return self._head_through_home_or_stale(run_id, f, protocol_revision, successor_config_sha256)
             response = self._stub(self.home_of(f)).TrunkHead(pb.TrunkHeadRequest(
                 run_id=run_id, fragment_id=f, protocol_revision=protocol_revision,
                 successor_config_sha256=successor_config_sha256), timeout=self.peer_timeout_s)
@@ -2200,6 +2314,54 @@ class TrunkHome:
         else:
             self._maybe_sync_adopted_fragment(run_id, f)
         return self._guarded_head(run_id, f)
+
+    # Set by the relay when the run seals legacy_trunk_home.outage.start_relay_majority. False (every
+    # other run): a head asked with a protocol revision for a fragment whose home is another relay is
+    # forwarded to that relay with the peer timeout and its failure leaves the handler as an exception.
+    stale_head_when_home_silent = False
+    # The call metadata key by which a reader asks for such an answer (mesh/runtime/backbone/trunk_transport.py
+    # sends it on a transport whose start check ran by the majority rule). A reader that does not send it
+    # (a trunk home, a learner of another run, any older client) is answered as before, key or no key.
+    STALE_HEAD_OK_METADATA = "x-mesh-trunk-stale-head-ok"
+    # With the key: what the forward may cost, and for how long a relay that did not answer it is not
+    # asked again by head requests (each of them is then answered at once from what this relay holds).
+    HOME_SILENT_FORWARD_BOUND_S = 3.0
+    HOME_SILENT_REMEMBER_S = 5.0
+
+    def _head_through_home_or_stale(self, run_id: str, f: int, protocol_revision: int,
+                                    successor_config_sha256: str) -> dict:
+        """Sealed outage.start_relay_majority. The head of a fragment whose home is another relay, asked
+        with a protocol revision: the home relay's own answer when it gives one within a short bound.
+        When it does not ANSWER (UNAVAILABLE or DEADLINE_EXCEEDED, nothing else): what this relay holds
+        as a mirror, marked ``stale`` and with NO profile identity (``successor_config_sha256`` empty,
+        ``is_home`` false): this relay cannot vouch for the home's lease, and a reader must never take
+        such an answer as fresh. Any other failure of the forward leaves as before."""
+        home = self.home_of(f)
+        silent = self.__dict__.setdefault("_home_silent_until", {})
+        now = time.monotonic()
+        if now >= float(silent.get(home, 0.0)):
+            try:
+                response = self._stub(home).TrunkHead(pb.TrunkHeadRequest(
+                    run_id=run_id, fragment_id=f, protocol_revision=protocol_revision,
+                    successor_config_sha256=successor_config_sha256),
+                    timeout=max(.01, min(float(self.peer_timeout_s), self.HOME_SILENT_FORWARD_BOUND_S)))
+                silent.pop(home, None)
+                return {field.name: getattr(response, field.name) for field in response.DESCRIPTOR.fields}
+            except grpc.RpcError as exc:
+                code = exc.code() if hasattr(exc, "code") else None
+                if code not in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED):
+                    raise
+                if home not in silent:
+                    logger.warning("trunk home: TRUNK_HEAD_HOME_SILENT %s did not answer a head read (%s); "
+                                   "its fragments are answered stale from this mirror until it answers",
+                                   home, rpc_status(exc))
+                silent[home] = time.monotonic() + self.HOME_SILENT_REMEMBER_S
+        self._record("head_home_silent_stale_answers")
+        head = dict(self._guarded_head(run_id, f))
+        head["stale"] = True
+        head["is_home"] = False
+        head["successor_config_sha256"] = ""
+        return head
 
     def _head_dict(self, run_id: str, f: int) -> dict:
         row, lease = self.store.trunk_public_head(run_id, f)
@@ -2655,7 +2817,7 @@ class TrunkHome:
                     self._store_absolute(run_id, f, c["version"], c["digest"], bytes(payloads["pub"]), c["term"])
                 self.store.trunk_checkpoint_evict(run_id, f, self.keep_checkpoints)
                 if from_peer:
-                    self.store.trunk_env_collect(run_id, f, int(c["version"]))
+                    self._collect_offers(run_id, f, int(c["version"]))
         self._record("checkpoints_stored")
         self._record("checkpoint_bytes", float(total))
         # Replication is asynchronous: the ack never waits on a peer; the
@@ -2752,7 +2914,7 @@ class TrunkHome:
                     )
                 self.store.trunk_checkpoint_evict(run_id, f, self.keep_checkpoints)
                 if from_peer:
-                    self.store.trunk_env_collect(run_id, f, int(c["version"]))
+                    self._collect_offers(run_id, f, int(c["version"]))
         self._record("checkpoints_stored")
         self._record("checkpoint_bytes", float(total))
         key = (run_id, f, int(c["version"]))
@@ -3418,10 +3580,21 @@ class TrunkHome:
             self._pull_inflight.add(key)
             return True
 
+    # The memo of finished pulls answers one question: did a pull of this key finish within min_interval
+    # (at most a few seconds) or while this caller waited. An entry older than _PULL_MEMO_KEEP_S can change
+    # no answer, and the memo had one entry for every blob and absolute a relay ever pulled.
+    _PULL_MEMO_KEEP_S = 900.0
+    _PULL_MEMO_SWEEP_AT = 4096
+
     def _single_flight_done(self, key: tuple) -> None:
         with self._pull_cv:
             self._pull_inflight.discard(key)
-            self._pull_last[key] = self._clock()
+            now = self._clock()
+            self._pull_last[key] = now
+            if len(self._pull_last) > self._PULL_MEMO_SWEEP_AT:
+                floor = now - max(self._PULL_MEMO_KEEP_S, 4.0 * float(self.peer_timeout_s), 4.0 * float(self.mirror_pull_min_s))
+                for k in [k for k, t in self._pull_last.items() if t < floor and k not in self._pull_inflight]:
+                    del self._pull_last[k]
             self._pull_cv.notify_all()
 
     def _mirror_rebuild(self, run_id: str, f: int, reason: str) -> None:
@@ -3494,7 +3667,7 @@ class TrunkHome:
                     if result == "installed":
                         self._record("mirror_records_installed")
                         if getattr(self, "mirror_evict", False):     # sealed relay_mirror_evict (the pull leg)
-                            _ev = self.store.trunk_version_evict_blobs(run_id, f, self.keep_blobs)
+                            _ev = self.store.trunk_version_evict_blobs(run_id, f, self.keep_blobs, not_past_absolute=True)
                             if _ev:
                                 self._record("mirror_blobs_evicted", float(_ev))
                     elif result != "duplicate":

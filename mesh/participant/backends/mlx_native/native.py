@@ -53,8 +53,10 @@ def configure_resident_device(mx, *, policy=None, cache_cap_gib=None):
 def to_device(tensor):
     import numpy as np
     import mlx.core as mx
-    # uint8 upload + reinterpretation preserves all BF16/FP32 payload bits.
-    raw = mx.array(np.frombuffer(tensor.data, dtype=np.uint8).copy())
+    # uint8 upload + reinterpretation preserves all BF16/FP32 payload bits.  The device array
+    # copies the bytes it is given, so the received bytes are handed over as they are (a host
+    # copy first was a second full copy of every tensor during the restore).
+    raw = mx.array(np.frombuffer(tensor.data, dtype=np.uint8))
     return raw.view(getattr(mx, tensor.dtype)).reshape(tensor.shape)
 
 

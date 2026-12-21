@@ -830,6 +830,9 @@ def _model_documents(spec: dict, evidence: list[dict]) -> tuple[dict, bytes, byt
     hidden = spec.get("cpu_qualification_hidden", 8)
     if hidden != 8 and (profile not in ("cpu", "sim") or not spec.get("bootstrap_contributors")):
         raise ArtifactError("width-2 CPU shape requires the qualification ceremony")
+    if spec.get("join_transport") and (profile in ("cpu", "sim") or is_hwfirst_spec(spec)):
+        # These model documents do not carry the key: an export made with it would be refused by every learner.
+        raise ArtifactError("join_transport is sealed only on the production model path with a native export")
     if profile in ("cpu", "sim"):
         shape, _recipe, shape_cid, _base = cpu_seal(hidden=hidden)
         if spec.get("geometry") != CPU_GEOMETRY:
@@ -904,6 +907,9 @@ def _model_documents(spec: dict, evidence: list[dict]) -> tuple[dict, bytes, byt
         model["optimized_recipe"] = True
         if ord_flag:
             model["ordered_reductions"] = True
+    if spec.get("join_transport"):
+        from mesh.control import schema as _schema
+        model["join_transport"] = "+".join(_schema.join_transport_features(spec["join_transport"]))
     return model, shape_raw, recipe_raw, model["shape_cid"], model["recipe_cid"]
 
 
@@ -1133,10 +1139,22 @@ def build_run_object(spec: dict, route: list[dict], corpus_cid: bytes | None, *,
         ts_cfg = dict(spec['transport_security'])
         if 'run_ca_sha256' in ts_cfg and isinstance(ts_cfg['run_ca_sha256'], str):
             ts_cfg['run_ca_sha256'] = bytes.fromhex(ts_cfg['run_ca_sha256'])
+        for _ck_list in ('content_key_dealers', 'content_key_publishers', 'content_key_auditors'):
+            # epoch content keys (sealed by finalize as hex public keys); absent without the flags
+            if isinstance(ts_cfg.get(_ck_list), list):
+                ts_cfg[_ck_list] = [bytes.fromhex(x) if isinstance(x, str) else bytes(x) for x in ts_cfg[_ck_list]]
         body['transport_security'] = ts_cfg
     if 'update_guards' in spec and spec['update_guards'] is not None:
         from mesh.control import update_guards as _ug
         body['update_guards'] = _ug.validate_policy(dict(spec['update_guards']))
+    if spec.get('release_pins') is not None:      # before attestation: its release keys must equal these pins
+        body['release_pins'] = dict(spec['release_pins'])
+    if 'attestation' in spec and spec['attestation'] is not None:
+        from mesh.control import attestation as _att
+        body['attestation'] = _att.validate_policy(_att.policy_from_template(spec['attestation']), body)
+    if spec.get('learner_protection') is not None:
+        from mesh.control import learner_protection as _lp
+        body['learner_protection'] = _lp.validate_policy(dict(spec['learner_protection']), body)
     if 'scale_profile' in spec and spec['scale_profile'] is not None:
         from mesh.control import scale_profile as _sp
         body['scale_profile'] = _sp.validate(dict(spec['scale_profile']))

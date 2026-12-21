@@ -251,6 +251,12 @@ class WorkerSupervisor:
         self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._watch, name="relay-worker-supervisor", daemon=True)
         self._spec_path = Path(self.spec["socket"]).with_suffix(".spec.json")
+        # Sealed relay_capacity.worker_health_probe_ms only (spec["health_probe_s"]; absent: no probe, as before):
+        # a worker that is alive and does not answer on its own local socket is ended, and so started again.
+        self.stuck_kills = 0
+        self._spawned_at: dict[int, float] = {}
+        self._probe_fails: dict[int, int] = {}
+        self._health_thread = threading.Thread(target=self._health, name="relay-worker-health", daemon=True)
 
     def _spawn(self, idx: int) -> None:
         argv = [self.python, "-u", "-m", "mesh.runtime.backbone.relay_workers", "--spec", str(self._spec_path), "--index", str(idx)]
@@ -258,6 +264,8 @@ class WorkerSupervisor:
         # the worker writes to the relay's own log (inherited), with the relay's environment and keys
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, env=dict(os.environ), cwd=os.getcwd())
         self.procs[idx] = proc
+        self._spawned_at[idx] = time.monotonic()
+        self._probe_fails.pop(idx, None)
         logger.info("RELAY_WORKER_STARTED index=%d pid=%d port=%s", idx, proc.pid, self.spec["port"])
 
     def start(self) -> None:
@@ -267,6 +275,46 @@ class WorkerSupervisor:
             for idx in range(self.n):
                 self._spawn(idx)
         self._thread.start()
+        if self.spec.get("health_probe_s"):
+            self._health_thread.start()
+
+    def _health(self) -> None:
+        """Every probe period: one call to each worker's own local socket. A worker that gives no answer at
+        all three times in a row (a stopped or hung process still holds its share of the public port, and
+        the kernel keeps handing it connections) is ended by its pid; the watch loop starts it again."""
+        import grpc
+        period = float(self.spec["health_probe_s"])
+        timeout = min(2.0, max(0.3, period))
+        while not self._stop.wait(period):
+            with self._lock:
+                live = {i: p for i, p in self.procs.items() if p.poll() is None}
+                ages = dict(self._spawned_at)
+            for idx, proc in live.items():
+                path = worker_probe_socket(self.spec, idx)
+                if not self._ready_path(idx).exists() or not os.path.exists(path) or time.monotonic() - ages.get(idx, 0.0) < 5.0:
+                    continue
+                answered = True
+                channel = grpc.insecure_channel(f"unix:{path}")
+                try:
+                    channel.unary_unary("/mesh.backbone.Backbone/Ping")(b"", timeout=timeout)
+                except grpc.RpcError as exc:
+                    code = exc.code() if callable(getattr(exc, "code", None)) else None
+                    # any answer of the worker, a refusal included, is an answer
+                    answered = code not in (grpc.StatusCode.DEADLINE_EXCEEDED, grpc.StatusCode.UNAVAILABLE)
+                finally:
+                    channel.close()
+                if answered:
+                    self._probe_fails.pop(idx, None)
+                    continue
+                self._probe_fails[idx] = self._probe_fails.get(idx, 0) + 1
+                if self._probe_fails[idx] >= 3 and proc.poll() is None and not self._stop.is_set():
+                    logger.error("RELAY_WORKER_STUCK index=%d pid=%d: no answer to %d probes; ending it", idx, proc.pid, self._probe_fails[idx])
+                    self.stuck_kills += 1
+                    self._probe_fails.pop(idx, None)
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
 
     def _ready_path(self, idx: int) -> Path:
         return Path(f"{self.spec['socket']}.ready.{int(idx)}")
@@ -497,10 +545,31 @@ class WorkerFront(grpc.GenericRpcHandler):
         details = exc.details() if callable(getattr(exc, "details", None)) else "relay writer unreachable"
         context.abort(code or grpc.StatusCode.UNAVAILABLE, details or "")
 
+    def _caller_stream(self, request_iterator, upstream_calls: list, ended: threading.Event):
+        """The caller's request stream as the request stream of the call to the writer. When the CALLER's
+        stream ends in an error (the caller is gone or cancelled its call) the call to the writer is
+        cancelled and the stream simply ends: without this the network library's own request thread logs
+        "Exception iterating requests!" at error level with a traceback and no word of who was gone (the two
+        unexplained lines of rung 8e0359b05_t02_s202, 78 ms after the calling relay was killed)."""
+        try:
+            for item in request_iterator:
+                yield item
+        except grpc.RpcError:
+            ended.set()
+            self.counters["caller_stream_ended"] = self.counters.get("caller_stream_ended", 0) + 1
+            for call in list(upstream_calls):
+                call.cancel()
+
     def _pass_unary_out(self, method: str, kind: str):
         def behavior(request_or_iterator, context):
             self.counters["proxied"] += 1
+            calls, ended = [], threading.Event()
+            if kind.startswith("stream_"):
+                request_or_iterator = self._caller_stream(request_or_iterator, calls, ended)
             fut = self._upstream(method, kind).future(request_or_iterator, timeout=self._timeout(context), metadata=self._metadata(context))
+            calls.append(fut)
+            if ended.is_set():
+                fut.cancel()
             context.add_callback(fut.cancel)
             try:
                 response = fut.result()
@@ -519,7 +588,13 @@ class WorkerFront(grpc.GenericRpcHandler):
     def _pass_stream_out(self, method: str, kind: str):
         def behavior(request_or_iterator, context):
             self.counters["proxied"] += 1
+            calls, ended = [], threading.Event()
+            if kind.startswith("stream_"):
+                request_or_iterator = self._caller_stream(request_or_iterator, calls, ended)
             stream = self._upstream(method, kind)(request_or_iterator, timeout=self._timeout(context), metadata=self._metadata(context))
+            calls.append(stream)
+            if ended.is_set():
+                stream.cancel()
             context.add_callback(stream.cancel)
             try:
                 first = True
@@ -710,6 +785,18 @@ def _parent_watch(parent_pid: int, server, spec: Mapping[str, Any], index: int) 
             os._exit(0)
 
 
+def worker_probe_socket(spec, index: int) -> str:
+    """The local socket of one worker that only the relay's supervisor calls (sealed health probe)."""
+    return f"{spec['socket']}.w{int(index)}"
+
+
+def worker_switch_interval_s(spec) -> float:
+    """A worker's interpreter switch interval: 0.5 ms, or what the relay put into the spec because its run
+    seals relay_tier_policy.relay_capacity.switch_interval_us (mesh/control/relay_capacity.py)."""
+    value = spec.get("switch_interval_s") if isinstance(spec, Mapping) else None
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and 0.0005 <= value <= 0.005 else 0.0005
+
+
 def worker_main(argv=None) -> int:
     import argparse
     from concurrent import futures
@@ -723,12 +810,16 @@ def worker_main(argv=None) -> int:
     parent = int(spec["parent_pid"])
     if os.getppid() != parent:
         return 0
-    sys.setswitchinterval(0.0005)
+    sys.setswitchinterval(worker_switch_interval_s(spec))
     front = WorkerFront(spec, args.index)
     interceptors = []
     binding = spec.get("tls_binding")
     if isinstance(binding, dict):
         from .tls import make_tls_run_binding_interceptor
+        if binding.get("pq_kex") in ("preferred", "required"):
+            # the worker speaks TLS under the same sealed key exchange mode as the relay that started it
+            from . import pq_kex as _pq_kex_mode
+            _pq_kex_mode.adopt_sealed_mode({"transport_security": {"pq_kex": binding["pq_kex"]}})
         interceptors.append(make_tls_run_binding_interceptor(
             bytes.fromhex(binding["run_genesis_hex"]), Path(binding["ca_path"]).read_bytes(),
             require_client_cert=bool(binding["require_client_cert"]),
@@ -754,6 +845,14 @@ def worker_main(argv=None) -> int:
     if not add_grpc_server_port(server, f"{address}:{int(spec['port'])}"):
         logger.error("relay worker could not bind %s:%s", address, spec["port"])
         return 2
+    if spec.get("health_probe_s"):
+        probe = worker_probe_socket(spec, args.index)
+        try:
+            os.unlink(probe)
+        except OSError:
+            pass
+        if not server.add_insecure_port(f"unix:{probe}"):
+            logger.warning("relay worker %d could not bind its probe socket; it is not probed", args.index)
     server.start()
     Path(f"{spec['socket']}.ready.{int(args.index)}").write_text(str(os.getpid()), encoding="utf-8")
     threading.Thread(target=_parent_watch, args=(parent, server, spec, args.index), name="relay-worker-parent-watch", daemon=True).start()

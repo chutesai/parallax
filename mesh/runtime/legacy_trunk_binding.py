@@ -31,6 +31,57 @@ import torch
 from mesh.control import trunk_authority as _ta
 from mesh.control import trunk_outage as _trunk_outage
 from mesh.runtime.backbone.trunk_transport import RelayLearnerTransport
+
+
+def _learner_key_ring(run_object: dict, auth_ctx: Any, participant_id: str, node_key_path: Any = None) -> Any:
+    """The learner's epoch key ring under sealed content keys (content_key_service.EpochKeyRing).
+
+    Evidence for the validators is the learner's quorum-signed admission record: the file its join
+    wrote next to its node key (``admit-record.cbor``) or the one inside its session proof."""
+    from mesh.control import content_keys as _content_keys
+    from mesh.control.content_key_service import EpochKeyRing
+    from mesh.wire import cbor as _cbor
+
+    if auth_ctx is None or not getattr(auth_ctx, "seed", None):
+        raise _content_keys.ContentKeyError(
+            "REFUSED_CONTENT_KEY_NOT_ADMITTED: sealed content keys need the learner's node key (fleet_ed25519 trunk auth)")
+
+    def _record_file() -> bytes:
+        import os as _os
+        for cand in (node_key_path, _os.environ.get("MESH_TRUNK_NODE_KEY_FILE"), _os.environ.get("MESH_NODE_VOLUME")):
+            if not cand:
+                continue
+            base = Path(cand)
+            path = (base if base.is_dir() else base.parent) / "admit-record.cbor"
+            if path.is_file():
+                return path.read_bytes()
+        return b""
+
+    asked = [0]
+
+    def _evidence() -> bytes:
+        # The record the join wrote first; a request that is refused is asked again (after the ring's
+        # back-off) with the record of the session proof, then the file again, and so on.
+        candidates = []
+        on_file = _record_file()
+        if on_file:
+            candidates.append(on_file)
+        provider = getattr(auth_ctx, "learner_proof_provider", None)
+        try:
+            proof = provider() if callable(provider) else None
+            if proof:
+                in_proof = bytes(_cbor.decode(bytes(proof))["admission_record_bytes"])
+                if in_proof not in candidates:
+                    candidates.append(in_proof)
+        except Exception:  # noqa: BLE001 - no record in the proof
+            pass
+        if not candidates:
+            return b""              # the validators refuse by name
+        asked[0] += 1
+        return candidates[(asked[0] - 1) % len(candidates)]
+
+    return EpochKeyRing(run_object, role="learner", participant_id=participant_id, signer_seed=bytes(auth_ctx.seed),
+                        evidence=_evidence)
 from mesh.runtime.coupled_sparse_rda import (
     CoupledSparseRDAConfig,
     TensorFragmentView,
@@ -367,15 +418,17 @@ def _mlx_array_to_torch_cpu(arr: Any) -> torch.Tensor:
         mx.eval(arr)
         raw = mx.contiguous(arr).view(mx.uint8)
         mx.eval(raw)
-        buf = bytearray(np.asarray(raw).tobytes())
         dtype_name = str(arr.dtype).split(".")[-1]
         torch_dtype = getattr(torch, dtype_name, None)
         if torch_dtype is None:
             raise TypeError(f"unsupported MLX dtype for trunk binding: {arr.dtype}")
+        # One copy, straight out of the device array's memory (it was three: bytes, a
+        # bytearray of them, then the clone; 4.6 GiB of scratch for the embedding alone).
+        host = torch.from_numpy(np.asarray(raw).reshape(-1))
         if torch_dtype in (torch.bfloat16, torch.float16):
-            t = torch.frombuffer(buf, dtype=torch.int16).view(torch_dtype)
+            t = host.view(torch.int16).view(torch_dtype)
         else:
-            t = torch.frombuffer(buf, dtype=torch_dtype)
+            t = host.view(torch_dtype)
         return t.reshape(tuple(int(s) for s in arr.shape)).clone()
     np_arr = np.ascontiguousarray(np.asarray(arr))
     return torch.from_numpy(np_arr.copy())
@@ -394,11 +447,8 @@ def _torch_cpu_to_mlx_array(tensor: torch.Tensor, template: Any) -> Any:
         target_dtype_name = str(template.dtype).split(".")[-1]
         torch_dtype = getattr(torch, target_dtype_name)
         casted = cpu.to(dtype=torch_dtype).contiguous()
-        if torch_dtype in (torch.bfloat16, torch.float16):
-            raw_bytes = casted.view(torch.int16).numpy().tobytes()
-        else:
-            raw_bytes = casted.numpy().tobytes()
-        arr = mx.array(np.frombuffer(raw_bytes, dtype=np.uint8).copy()).view(template.dtype)
+        # The device array copies the bytes it is given: no host copies before it.
+        arr = mx.array(casted.reshape(-1).view(torch.uint8).numpy()).view(template.dtype)
         return arr.reshape(tuple(int(s) for s in template.shape))
     return np.ascontiguousarray(cpu.numpy(), dtype=np.asarray(template).dtype)
 
@@ -583,6 +633,38 @@ def _apply_policy_process_env(policy: Mapping[str, Any]) -> dict[str, str]:
     return applied
 
 
+def _say_operator_hold(since_wall: float, waited_s: float, *, ended: bool = False) -> None:
+    """Sealed operator_pause: the plain line for the person at the machine while the learner holds for the
+    operator's pause (once a minute), and one when it ends. Through the volunteer's message module when
+    this tree has it, else a line of the same form. Never raises into the training loop."""
+    try:
+        try:
+            from mesh.node_supervisor import volunteer_says as _says
+        except ImportError:
+            _says = None
+        if _says is not None:
+            _says.set_output(lambda text: print(text, flush=True))
+            if ended:
+                _says.resumed("operator_pause")
+            else:
+                _says.holding("operator_pause", float(since_wall), None)
+            return
+        if ended:
+            print(f"LEARNER: resumed: the operators resumed the run after {int(waited_s // 60)} min; training continues.", flush=True)
+        else:
+            print(f"LEARNER: holding: the operators paused the whole run ({int(waited_s // 60)} min ago). Nothing is wrong "
+                  "with your machine; it keeps its place and continues by itself when they resume.", flush=True)
+    except Exception:  # noqa: BLE001 - a line for a person, never a fault of the step
+        pass
+
+
+def _operator_pause_learner_fields(policy: Mapping[str, Any]) -> dict:
+    """Sealed legacy_trunk_home.operator_pause: the operator key and run id the learner verifies a pause
+    record with ({} when the run does not seal it)."""
+    from mesh.runtime.trunk_syncer import operator_pause as _operator_pause
+    return _operator_pause.learner_fields(policy)
+
+
 def learner_config_from_policy(
     policy: Mapping[str, Any],
     *,
@@ -709,6 +791,7 @@ def learner_config_from_policy(
         state_device=state_device,
         require_adapter=True,
         **_trunk_outage.learner_fields(policy),
+        **_operator_pause_learner_fields(policy),
     )
 
 
@@ -989,7 +1072,12 @@ class LegacyTrunkAdapter:
 
     def restore_state(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Transactionally restore TrunkLearner state before worker threads start."""
-        return _trunk_ckpt.restore(self.learner, dict(payload))
+        admitted = int(self.learner.incarnation)
+        info = _trunk_ckpt.restore(self.learner, dict(payload))
+        if admitted > int(self.learner.incarnation):
+            with self.learner._inc_lock:
+                self.learner._incarnation = admitted
+        return info
 
     def save_checkpoint(self, path: str | os.PathLike | None = None) -> Path:
         """Atomically persist TrunkLearner state to ``path`` (temp file + fsync + replace)."""
@@ -1047,6 +1135,8 @@ class LegacyTrunkAdapter:
         if not callable(pause_due) or not pause_due():
             return 0.0
         started = time.monotonic()
+        started_wall = time.time()
+        operator_hold = False
         last_line = 0.0
         self._report_trunk_health()
         while not self._stopped:
@@ -1054,6 +1144,9 @@ class LegacyTrunkAdapter:
             if waited - last_line >= 60.0 or last_line == 0.0:
                 last_line = max(waited, 1e-9)
                 print(f"trunk_PAUSED {json.dumps({'step': int(step), 'waited_s': round(waited, 1), 'health': self.learner.health()}, sort_keys=True)}", flush=True)
+                if self.learner.health().get("state") == "operator_paused":
+                    operator_hold = True
+                    _say_operator_hold(started_wall, waited)
             time.sleep(float(sleep_s))
             swap()
             self.learner.evaluate_health()
@@ -1061,6 +1154,8 @@ class LegacyTrunkAdapter:
                 break
         waited = time.monotonic() - started
         print(f"trunk_RESUMED {json.dumps({'step': int(step), 'paused_s': round(waited, 1), 'health': self.learner.health()}, sort_keys=True)}", flush=True)
+        if operator_hold:
+            _say_operator_hold(started_wall, waited, ended=True)
         self._report_trunk_health()
         self._last_step_t = time.monotonic()      # the pause is not a slow training step
         return waited
@@ -1852,6 +1947,12 @@ class MLXLegacyTrunkAdapter(LegacyTrunkAdapter):
         self.dense_sensitive_names = tuple(cfg.csrda.dense_sensitive_names)
         self.pull_calls = 0
         self.pull_tensors_copied = 0
+        self.pull_tensors_viewed = 0
+        # Views instead of copies need every install to refresh its fragment first (it then gets
+        # memory of its own): that is what fold_on_install does.  Without it the shadow stays the
+        # copy it always was.
+        self.shadow_zero_copy = False
+        self._shadow_views: set[str] = set()
 
         def _on_reset(fragment_id: int, views: Sequence[TensorFragmentView]) -> None:
             reset_mlx_optimizer_slices(self._session, self._canon_to_mlx, views)
@@ -1887,6 +1988,9 @@ class MLXLegacyTrunkAdapter(LegacyTrunkAdapter):
             checkpoint_every_steps=checkpoint_every_steps,
             max_install_history=max_install_history,
         )
+        if bool(cfg.fold_on_install) and len(getattr(learner, "_aliases", ())) == 1:
+            self.shadow_zero_copy = True
+            self.pull_from_mlx()
 
     def _participant_lock_ctx(self):
         lock = getattr(self._participant, "_lock", None)
@@ -1898,24 +2002,63 @@ class MLXLegacyTrunkAdapter(LegacyTrunkAdapter):
             guard = getattr(self._session, "_commit_guard", None)
         return guard() if callable(guard) else contextlib.nullcontext()
 
+    @staticmethod
+    def _host_view_of(arr: Any, like: torch.Tensor) -> torch.Tensor | None:
+        """A torch tensor over the device array's own memory (no copy), or None when the array cannot
+        stand in for ``like`` as it is.  The tensor keeps the array alive; device arrays are never
+        changed in place by the session (an update makes a new array), so the tensor is a fixed
+        picture of the parameter at this moment."""
+        try:
+            import mlx.core as mx  # type: ignore[import-not-found]
+        except ModuleNotFoundError:
+            return None
+        if not isinstance(arr, mx.array) or arr.dtype != mx.float32 or like.dtype != torch.float32:
+            return None
+        if tuple(int(s) for s in arr.shape) != tuple(like.shape):
+            return None
+        mx.eval(arr)
+        host = np.asarray(arr)
+        if host.dtype != np.float32 or host.flags.owndata or not host.flags.writeable:
+            return None
+        return torch.from_numpy(host)
+
     @torch.no_grad()
-    def pull_from_mlx(self, names: Sequence[str] | None = None) -> None:
-        """Copy live MLX trunk arrays into the CPU torch shadow dict in-place."""
+    def pull_from_mlx(self, names: Sequence[str] | None = None, *, writable: bool = False) -> None:
+        """Bring the shadow tensors of ``names`` up to the live MLX trunk arrays.
+
+        Without ``shadow_zero_copy`` (and always for ``writable``): the bytes are copied, as in
+        every release so far.  With it, a shadow tensor that is only read becomes a view of the
+        device array's memory: on this hardware that is the same bytes without a second 4.7 GiB
+        of them.  ``writable`` (an install is about to write the fragment) gives the tensor memory
+        of its own, so a view is never written through."""
         target_names = list(self.shadow) if names is None else list(dict.fromkeys(names))
         if not target_names:
             return
         self.pull_calls += 1
         for canon in target_names:
             if canon in self._canon_to_mlx:
-                mlx_name = self._canon_to_mlx[canon]
-                src = _mlx_array_to_torch_cpu(self._session.model.params[mlx_name])
-                self.shadow[canon].copy_(src.to(dtype=self.shadow[canon].dtype))
-                self.pull_tensors_copied += 1
+                arr = self._session.model.params[self._canon_to_mlx[canon]]
             elif canon in self._canon_to_beta:
-                layer_idx = self._canon_to_beta[canon]
-                src = _mlx_array_to_torch_cpu(self._session.model.beta[layer_idx])
-                self.shadow[canon].copy_(src.to(dtype=self.shadow[canon].dtype))
-                self.pull_tensors_copied += 1
+                arr = self._session.model.beta[self._canon_to_beta[canon]]
+            else:
+                continue
+            dst = self.shadow[canon]
+            if self.shadow_zero_copy and not writable:
+                view = self._host_view_of(arr, dst)
+                if view is not None:
+                    dst.set_(view)
+                    self._shadow_views.add(canon)
+                    self.pull_tensors_viewed += 1
+                    continue
+            src = _mlx_array_to_torch_cpu(arr).to(dtype=dst.dtype)
+            if canon in self._shadow_views:
+                # The tensor is a view of a device array: give it this fresh copy as its memory
+                # (copying INTO it would write the device array).
+                dst.set_(src)
+                self._shadow_views.discard(canon)
+            else:
+                dst.copy_(src)
+            self.pull_tensors_copied += 1
 
     def _due_fragment_names(self, step: int) -> list[str]:
         """Return canonical parameter names belonging ONLY to fragments due at ``step``."""
@@ -1996,7 +2139,7 @@ class MLXLegacyTrunkAdapter(LegacyTrunkAdapter):
                 layout = self.learner.layout(item.fragment_id)
                 ready_names.extend(v.name for v in layout.views)
             if self.learner.cfg.fold_on_install and ready_names:
-                self.pull_from_mlx(ready_names)
+                self.pull_from_mlx(ready_names, writable=True)
             installed = self.learner.swap_installs(ready)
             if installed:
                 touched: list[str] = []
@@ -2004,6 +2147,9 @@ class MLXLegacyTrunkAdapter(LegacyTrunkAdapter):
                     layout = self.learner.layout(item.fragment_id)
                     touched.extend(v.name for v in layout.views)
                 self.push_to_mlx(touched)
+            if self.shadow_zero_copy and ready_names:
+                # The install is in the session's arrays now: back to views of them.
+                self.pull_from_mlx(ready_names)
             if phase_timer is not None:
                 swap_ns = phase_timer.elapsed_ns(t_swap, cuda=True)
                 fold_ns = int(getattr(self.learner, "_last_swap_fold_ns", 0))
@@ -2033,9 +2179,14 @@ class MLXLegacyTrunkAdapter(LegacyTrunkAdapter):
         self.last_step = int(step)
         with self._participant_lock_ctx():
             t_offer = phase_timer.start() if phase_timer is not None else 0
-            due_names = self._due_fragment_names(int(step))
-            if due_names:
-                self.pull_from_mlx(due_names)
+            if self.shadow_zero_copy:
+                # Views cost nothing to refresh, and a view left on an older array would keep
+                # that array (a whole superseded parameter) alive: all of them, every step.
+                self.pull_from_mlx()
+            else:
+                due_names = self._due_fragment_names(int(step))
+                if due_names:
+                    self.pull_from_mlx(due_names)
             self.learner.on_step_completed(int(step), int(tokens_this_step), step_s=step_s)
             if phase_timer is not None:
                 phase_timer.stop("trunk_offer_build", t_offer)
@@ -2280,6 +2431,10 @@ def attach_legacy_trunk_adapter(
             )
             if auth_ctx.open_admission_reader is not None:
                 auth_ctx.verify_self_admission(incarnation=int(incarnation))
+        # the run's sealed keepalive for the trunk lane's channels (relay_tier_policy.wide_area), if any
+        from mesh.control import wide_area as _wide_area
+        from mesh.runtime.backbone import trunk_transport as _trunk_transport
+        _trunk_transport.use_keepalive(_wide_area.keepalive_options(run_object))
         transport = RelayLearnerTransport(
             relays,
             run_id=run_id,
@@ -2296,9 +2451,32 @@ def attach_legacy_trunk_adapter(
             _seat_dir = _trunk_seats.SeatDirectory(dict(run_object), relay_set=relay_set_provider, poll_s=2.0)
             from mesh.runtime.backbone.trunk_transport import endpoint_order_for as _order
             transport.use_seats(source=lambda _d=_seat_dir, _n=node_id: _order(_d.endpoints(), _n, prefer_local=False))
+        # Sealed relay_tier_policy.wide_area.relay_band_ms: the trunk lane reads from and sends to the relays
+        # nearest by this learner's own measurement at its start (mesh/participant/relay_latency.py), instead
+        # of every relay in an order by node id. Measured once here: the periodic measurement and the move
+        # back to a nearer relay are not wired into this process (unpublished engineering notes).
+        from mesh.participant import relay_latency as _relay_latency
+        _latency = _relay_latency.for_run(dict(run_object), key=str(int(node_id)).encode())
+        if _latency is not None:
+            _keep = int(_wide_area.value(dict(run_object), "nearest_relays") or 3)
+            _all = (lambda _d=_seat_dir: list(_d.endpoints())) if (
+                _trunk_seats.enabled(dict(run_object)) and relay_set_provider is not None) else (lambda: list(relays))
+            try:
+                transport.adopt_channels(_relay_latency.measure_endpoints(
+                    _latency, _all(), parallel=int(_wide_area.value(dict(run_object), "join_fanout") or 8),
+                    keep=lambda order: order[:_keep]))
+                transport.use_seats(source=lambda: _latency.order(_all())[:_keep])
+            except Exception:  # noqa: BLE001 - no measurement: the order by node id, as without the key
+                logger.warning("relay round trips could not be measured; relays in the order by node id", exc_info=True)
         # sealed offer_coding: the upload's coding (the frames and the envelope are built as always)
         transport.offer_coding = str(policy.get("offer_coding", "") or "")
         transport.accept_zstd_absolute = int(policy.get("publication_zstd_level", 0) or 0) > 0   # sealed: absolutes through zstd
+        from mesh.control import content_keys as _content_keys
+        if _content_keys.policy_from_run_object(run_object)["mode"] == "required":
+            # sealed transport_security.content_keys: relays serve this learner sealed envelopes. Its hybrid key
+            # is made here, in memory; epoch keys are asked for through the sealed gateway with its admission
+            # record as evidence, signed with its node key, and are never written anywhere.
+            transport.content_keys = _learner_key_ring(dict(run_object), auth_ctx, str(participant_id), node_key_path)
         if isinstance(policy.get("relay_egress_budget"), dict):
             transport.reader_id = str(int(node_id))      # sealed relay_egress_budget: name this node on reads
         _swarm_control = str(swarm_control_file or "")
@@ -2368,6 +2546,10 @@ def attach_legacy_trunk_adapter(
     # update_guards hook: offers cite the grants the data client completed (None unless sealed).
     from mesh.guards.grant_citation import ledger_for as _citation_ledger_for
     adapter.learner.grant_citations = _citation_ledger_for(dict(run_object), str(participant_id), int(incarnation))
+    from mesh.guards.spot_commit import attach_native_state_commitment as _spot_commit; _spot_commit(adapter, dict(run_object))  # update_guards hook: sealed spot_state_commitment (key absent: nothing attached)
+    from mesh.guards.spot_span import attach_native as _spot_span; _spot_span(adapter, dict(run_object), str(participant_id), int(incarnation))  # update_guards hook: sealed spot_data_span (key absent: nothing attached)
+    from mesh.guards.spot_window import attach_native_audit as _spot_audit; _spot_audit(adapter, dict(run_object), str(participant_id), int(incarnation))  # update_guards hook: sealed spot_data_span + spot_audit_every (either absent: nothing attached)
+    from mesh.guards.spot_window_mlx import attach_mlx_audit as _spot_audit_mlx; _spot_audit_mlx(adapter, dict(run_object), str(participant_id), int(incarnation))  # the same sealed keys, the Mac (MLX) adapter only (either key absent, or the torch adapter: nothing attached)
     _quorum_hold_s = float(policy.get("quorum_hold_s", 0.0) or 0.0)
     if _quorum_hold_s > 0.0:
         # sealed quorum_hold_s: the home holds a round for its owners, so an owner's offer that no relay
@@ -2376,7 +2558,18 @@ def attach_legacy_trunk_adapter(
 
     restored_info = None
     if checkpoint_path is not None and Path(checkpoint_path).is_file():
-        restored_info = adapter.load_checkpoint(checkpoint_path)
+        try:
+            restored_info = adapter.load_checkpoint(checkpoint_path)
+        except Exception as _refusal:  # noqa: BLE001 - re-raised below, as before, unless the learner chose the fallback
+            from mesh.runtime import local_checkpoint_fallback as _ckpt_fallback
+            _line = _ckpt_fallback.refused_by_restore(checkpoint_path, _refusal)
+            if _line is None:
+                raise
+            # learner-local ckpt_fallback_previous: the directory is set aside and latest.json names the checkpoint
+            # before it; this process has already read the model from the refused one, so it ends as retryable
+            raise DynError(D.RETRY_UNAVAILABLE,
+                           "local checkpoint refused by the trunk restore and set aside; the next start uses "
+                           f"{_line.get('fallback_dir') or 'no local checkpoint'}") from _refusal
 
     effective_summary = {
         "backend": backend,

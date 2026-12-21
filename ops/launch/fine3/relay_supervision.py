@@ -14,8 +14,12 @@ The class starts and watches processes and nothing else. It holds no key and pla
 """
 from __future__ import annotations
 
+import json
 import os
 import signal
+import socket
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Callable
@@ -61,6 +65,188 @@ def descendants(root: int, table: dict[int, tuple[int, int]] | None = None) -> l
     return sorted(out)
 
 
+def tree_pids(root: int) -> set[int]:
+    """``root`` and every living descendant of it (Linux ``/proc``; elsewhere ``ps``)."""
+    table = process_table()
+    if table:
+        return {int(root)} | {pid for pid, _start in descendants(int(root), table)}
+    try:
+        text = subprocess.run(['ps', '-axo', 'pid=,ppid='], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {int(root)}
+    kids: dict[int, list[int]] = {}
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) == 2 and f[0].isdigit() and f[1].isdigit():
+            kids.setdefault(int(f[1]), []).append(int(f[0]))
+    out, stack = {int(root)}, [int(root)]
+    while stack:
+        for pid in kids.get(stack.pop(), ()):
+            if pid not in out:
+                out.add(pid)
+                stack.append(pid)
+    return out
+
+
+def _command_of(pid: int) -> str:
+    try:
+        raw = Path(f'/proc/{int(pid)}/cmdline').read_bytes()
+        return raw.replace(b'\0', b' ').decode('utf-8', 'replace').strip()[:160]
+    except OSError:
+        pass
+    try:
+        return subprocess.run(['ps', '-o', 'command=', '-p', str(int(pid))], capture_output=True, text=True,
+                              timeout=5).stdout.strip()[:160]
+    except (OSError, subprocess.SubprocessError):
+        return ''
+
+
+def listeners(port: int) -> list[dict] | None:
+    """The processes that hold a LISTENING TCP socket on ``port`` of this host, as the operating system
+    says: ``[{'pid': int | None, 'command': str}]`` (``pid`` None: a socket whose process this user cannot
+    see, a process of another user). ``[]``: no listening socket. ``None``: this host cannot tell (no
+    ``/proc/net/tcp`` and no ``lsof``): the caller then knows only what a connection says."""
+    port = int(port)
+    if Path('/proc/net/tcp').is_file():
+        inodes: dict[str, str] = {}
+        for table in ('/proc/net/tcp', '/proc/net/tcp6'):
+            try:
+                lines = Path(table).read_text(encoding='ascii', errors='replace').splitlines()[1:]
+            except OSError:
+                continue
+            for line in lines:
+                f = line.split()
+                # sl local_address rem_address st ... uid(7) timeout inode(9); st 0A is LISTEN
+                if len(f) > 9 and f[3] == '0A' and int(f[1].rsplit(':', 1)[-1], 16) == port:
+                    inodes[f[9]] = f[7]
+        if not inodes:
+            return []
+        want = {f'socket:[{ino}]': ino for ino in inodes}
+        out, seen = [], set()
+        for entry in Path('/proc').iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                fds = list((entry / 'fd').iterdir())
+            except OSError:
+                continue
+            for fd in fds:
+                try:
+                    target = os.readlink(fd)
+                except OSError:
+                    continue
+                if target in want:
+                    seen.add(want[target])
+                    out.append({'pid': int(entry.name), 'command': _command_of(int(entry.name))})
+                    break
+        for ino, uid in inodes.items():
+            if ino not in seen:
+                out.append({'pid': None, 'command': f'a process of uid {uid} that this user cannot see'})
+        return out
+    try:
+        res = subprocess.run(['lsof', '-nP', f'-iTCP:{port}', '-sTCP:LISTEN', '-Fpc'], capture_output=True,
+                             text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode not in (0, 1):      # 1: nothing matched
+        return None
+    out, pid = [], None
+    for line in res.stdout.splitlines():
+        if line.startswith('p') and line[1:].isdigit():
+            pid = int(line[1:])
+            out.append({'pid': pid, 'command': ''})
+        elif line.startswith('c') and out and pid is not None and not out[-1]['command']:
+            out[-1]['command'] = _command_of(pid) or line[1:]
+    return out
+
+
+def port_holder(host: str, port: int, tree: set[int] | None) -> tuple[str, str]:
+    """Who answers on ``host:port``, for a relay whose processes are ``tree`` (the relay process and its
+    descendants; None: no such relay is known).
+
+    ``('closed', why)``: nothing accepts a connection. ``('own', '')``: every listening socket on the port
+    belongs to the relay's own processes. ``('other', why)``: something accepts connections there and it is
+    NOT this relay; ``why`` names the process. ``('unknown', '')``: a connection is accepted and this host
+    cannot say whose socket it is (``listeners`` returned None): the caller knows what it knew before."""
+    try:
+        with socket.create_connection((host, int(port)), timeout=0.5):
+            pass
+    except OSError as exc:
+        return 'closed', f'{host}:{port} does not accept connections ({type(exc).__name__})'
+    found = listeners(int(port))
+    if found is None:
+        return 'unknown', ''
+    if found and tree and all(row['pid'] in tree for row in found):
+        return 'own', ''
+    if tree and any(row['pid'] is None for row in found) and Path('/proc').is_dir():
+        # A socket whose process cannot be seen: if this user cannot read the descriptors of the relay's
+        # own processes either (a hardened host), it may be the relay's: this host cannot tell.
+        for pid in tree:
+            try:
+                os.listdir(f'/proc/{int(pid)}/fd')
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return 'unknown', ''
+    foreign = [row for row in found if not tree or row['pid'] not in tree]
+    if not foreign:
+        # A connection was accepted and no listening socket shows: a listener that ended just now, or one in
+        # a network namespace this process does not see. Not this relay's answer either way.
+        return 'other', f'{host}:{port} accepts connections and no listening socket of this relay holds it'
+    names = '; '.join(f'pid={row["pid"]} command={row["command"]!r}' for row in foreign[:3])
+    return 'other', f'{host}:{port} is held by another process, not by this relay: {names}'
+
+
+def process_birth(pid: int) -> str:
+    """The kernel start identity of ``pid``, exactly as the relay writes it beside its sidecar's pid
+    (``mesh.runtime.backbone.dyn_relay.sidecar._process_birth``; kept equal by a test)."""
+    if sys.platform.startswith('linux'):
+        return Path(f'/proc/{int(pid)}/stat').read_text().rsplit(') ', 1)[1].split()[19]
+    if sys.platform == 'darwin':
+        import ctypes
+        buf = ctypes.create_string_buffer(136)
+        if ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True).proc_pidinfo(int(pid), 3, 0, buf, len(buf)) != len(buf):
+            raise OSError('process start identity unavailable')
+        return buf.raw[120:136].hex()
+    raise OSError('process start identity unavailable on this platform')
+
+
+def relay_ports_holder(host: str, ports, tree: set[int] | None) -> tuple[str, str]:
+    """``port_holder`` over all of a relay's ports: ``'own'`` only when every port is the relay's own;
+    ``'closed'`` when one does not answer; ``'other'`` (with the first such port named) when one is answered
+    by another process; ``'unknown'`` when this host cannot tell for a port and no port is another's."""
+    states = [port_holder(host, int(p), tree) for p in ports]
+    for want in ('other', 'closed', 'unknown'):
+        for state, why in states:
+            if state == want:
+                return state, why
+    return 'own', ''
+
+
+def relay_tree_from_volume(volume: Path) -> set[int] | None:
+    """The processes of the relay that serves from ``volume`` now, found through the relay's own record of
+    its sidecar (``sidecar.pid`` under the volume: the pid and the kernel start identity the relay wrote when
+    it started it). The relay is that sidecar's parent. None: no such record, the recorded process is gone,
+    or its start identity differs (a reused pid)."""
+    for path in sorted(Path(volume).rglob('sidecar.pid')):
+        try:
+            saved = json.loads(path.read_text(encoding='utf-8'))
+            pid, birth = int(saved['pid']), saved.get('birth')
+            os.kill(pid, 0)
+            if birth is None or process_birth(pid) != birth:
+                continue
+            ppid = int(subprocess.run(['ps', '-o', 'ppid=', '-p', str(pid)], capture_output=True, text=True,
+                                      timeout=5).stdout.strip() or 0)
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            continue
+        if ppid > 1:
+            return tree_pids(ppid)
+        # The relay process itself is gone and its sidecar lives on (a killed relay): that is not a
+        # serving relay; its sidecar alone holds the discovery port.
+        return {pid}
+    return None
+
+
 def end_leftovers(noted: list[tuple[int, int]], *, grace_s: float = 5.0, table=process_table,
                   kill=os.kill, sleep=time.sleep, clock=time.monotonic) -> list[int]:
     """SIGTERM, then SIGKILL after ``grace_s``, those noted children of a dead relay that still live."""
@@ -88,7 +274,9 @@ class RelaySupervisor:
     """One entry per relay index; ``poll()`` is called from the launcher's loop.
 
     ``spawn(index)`` starts that relay and returns its ``Popen``. ``probe(index)`` is true when the
-    relay's ports accept a connection. ``before_start(index, none_running)`` runs before every start
+    relay's ports accept a connection. ``holder(index, pid)`` (optional) says WHO answers there: READY and
+    ALREADY_SERVING then come only from the relay's own processes, and another process on a relay's port is
+    named in a PORT_TAKEN line, never taken for the relay. ``before_start(index, none_running)`` runs before every start
     made by the supervisor (never for a process handed over by ``adopt``); ``none_running`` is true
     when no relay of this supervisor is alive at that moment. ``status(index)`` is a short text for
     the progress line (the last line of the relay's log). ``children(pid)`` lists a relay's living
@@ -106,7 +294,8 @@ class RelaySupervisor:
     starts a relay of its own only when they have stopped answering for ``adopted_gone_s``.
     """
 
-    def __init__(self, *, spawn: Callable, probe: Callable, before_start: Callable | None = None,
+    def __init__(self, *, spawn: Callable, probe: Callable, holder: Callable | None = None,
+                 before_start: Callable | None = None,
                  children: Callable | None = None, end_leftovers: Callable | None = None,
                  status: Callable | None = None, children_every_s: float = 3.0,
                  read_bytes: Callable | None = None,
@@ -117,6 +306,12 @@ class RelaySupervisor:
                  backoff_s: float = 1.0, backoff_max_s: float = 30.0, stable_s: float = 120.0,
                  progress_every_s: float = 10.0, slow_s: float = 60.0):
         self._spawn, self._probe, self._before_start = spawn, probe, before_start
+        # ``holder(index, pid)`` -> ``(state, why)``: who answers on the relay's ports. ``pid``: the relay
+        # process this supervisor started, or None for a relay it did not start. ``'own'``: that relay
+        # itself; ``'closed'``: a port does not answer; ``'other'``: something that is NOT the relay answers
+        # (``why`` names it). Without ``holder`` an open port is all that is known (``probe``), as before.
+        self._holder = holder
+        self.taken_every_s = 10.0
         self._children, self._end_leftovers, self._status = children, end_leftovers, status
         self.children_every_s = float(children_every_s)
         self._none_serving = none_serving
@@ -130,6 +325,23 @@ class RelaySupervisor:
         self.progress_every_s, self.slow_s = float(progress_every_s), float(slow_s)
         self.relays: dict[int, dict] = {}
         self.all_ready_announced = False
+
+    def _serving(self, index: int, pid, word: str) -> bool:
+        """Whether relay ``index`` answers on its own ports. An answer of another process is never the
+        relay's: it is named in a PORT_TAKEN line (once every ``taken_every_s``), and this returns False."""
+        if self._holder is None:
+            return bool(self._probe(index))
+        state, why = self._holder(index, pid)
+        if state == 'own':
+            return True
+        if state == 'unknown':          # this host cannot say whose socket it is: what was known before
+            return bool(self._probe(index))
+        if state == 'other':
+            ent, now = self.relays[index], self._clock()
+            if ent.get('taken_at') is None or now - ent['taken_at'] >= self.taken_every_s:
+                ent['taken_at'] = now
+                self._log(f'[relays] relay-{index} PORT_TAKEN {why}; {word}')
+        return False
 
     def _entry(self, index: int) -> dict:
         return self.relays.setdefault(int(index), dict(
@@ -221,7 +433,8 @@ class RelaySupervisor:
             ent = self.relays[index]
             if ent['foreign']:
                 # Left running by an earlier launcher: only its ports can be watched.
-                if self._probe(index):
+                if self._serving(index, None, 'the relay left running by an earlier launcher no longer '
+                                              'holds its port'):
                     ent['foreign_gone_since'] = None
                 elif ent['foreign_gone_since'] is None:
                     ent['foreign_gone_since'] = now
@@ -233,7 +446,9 @@ class RelaySupervisor:
             if ent['proc'] is None:
                 if ent['next_start_at'] is None or now < ent['next_start_at']:
                     continue
-                if ent['restarts'] == 0 and self._probe(index):
+                if ent['restarts'] == 0 and self._serving(
+                        index, None, 'that is NOT this relay left running by an earlier launcher: the relay is '
+                                     'started, and it cannot serve until the port is free'):
                     ent.update(foreign=True, foreign_gone_since=None, ready=True, ready_at=now, next_start_at=None)
                     self._log(f'[relays] relay-{index} ALREADY_SERVING left running by an earlier launcher; '
                               f'not started again, its ports are watched')
@@ -256,7 +471,8 @@ class RelaySupervisor:
             if ent['ready']:
                 continue
             waited = now - ent['started_at']
-            if self._probe(index):
+            if self._serving(index, ent['pid'], f'relay-{index} pid={ent["pid"]} is NOT ready: free the port '
+                                                 f'(the relay is started again until it can bind it)'):
                 ent.update(ready=True, ready_at=now)
                 self._log(f'[relays] relay-{index} READY after_s={waited:.1f} pid={ent["pid"]} '
                           f'starts_by_supervisor={ent["restarts"]}')

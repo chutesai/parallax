@@ -145,7 +145,36 @@ class LearnerBehavior:
     # a learner that keeps downloading and installs nothing from it (seen on real hardware): after each
     # poll of a fragment it reads everything the relay holds of that fragment again, this many times
     greedy_reads: int = 0
+    # sealed attestation only. attestation_dir: where this learner finds its attestation config
+    # ("<label>.json", else "default.json": what a package's installer would have written into its volume;
+    # none found = it asks for admission as class none). attestation_fault: "none" | "no_renewal" (attests
+    # at admission, then never renews) | "forged_renewal" (renews with evidence made for something else)
+    #   "relayed_quote" (its admission evidence was made for ANOTHER session: a quote taken from another
+    #   machine) | "replayed_renewal" (sends one valid renewal, then the same envelope again and again)
+    attestation_dir: str = ""
+    attestation_fault: str = "none"
+    # sealed learner_protection only. bundle_root: the release bundle this learner is installed from (what
+    # its package holds); the protected start verifies it and loads its protection library.
+    # protection_fault: "none" | "forged_commitment" (no library: a commitment made by hand that claims the
+    # release's protection class, sent as the envelope's runtime component)
+    bundle_root: str = ""
+    protection_fault: str = "none"
     receipt_log_dir: str = ""               # a proof driver's directory for the transport's receipt log ("" = no log)
+
+
+def learner_relays(peers, endpoint_of, allowed_endpoints) -> list:
+    """Dedicated control relay placement: the peers whose endpoint has the port of one of the relays a learner
+    is given (the control relays are not among them). The order is kept; with nothing left, the peers as given."""
+    ports = {str(ep).rsplit(":", 1)[-1] for ep in allowed_endpoints}
+
+    def _allowed(peer) -> bool:
+        try:
+            return str(endpoint_of(bytes(peer))).rsplit(":", 1)[-1] in ports
+        except Exception:
+            return False
+
+    kept = [p for p in peers if _allowed(p)]
+    return kept or list(peers)
 
 
 def bench_relay_first(peers, endpoint_of, bench_endpoint: str) -> list:
@@ -194,6 +223,7 @@ class ClusterEndpoints:
     dist_registrar: str = ""                # sealed volunteers: where a learner that serves announces itself
     dist_serve_pid_dir: str = ""            # proof drivers: where serve processes write their pids
     bench_relay: str = ""                   # single-relay load bench only: the relay every learner's session prefers
+    learner_relays_only: bool = False       # dedicated control relay placement: sessions use trunk_relays only
 
 
 @dataclass
@@ -309,10 +339,23 @@ class LearnerTelemetry:
     install_journal: list[dict[str, Any]] = field(default_factory=list)
     expert_payloads: list[bytes] = field(default_factory=list)
     fragment_versions: dict[int, int] = field(default_factory=dict)
+    trust: dict[str, Any] = field(default_factory=dict)     # sealed learner_protection / content keys only
+
+    def _trust_now(self) -> dict[str, Any]:
+        """Sealed learner_protection only: the protected start's status as it is NOW (claim bound, secret
+        installed, armed, proofs made), not as it was when the learner started."""
+        trust = dict(self.trust)
+        if "protect" in trust:
+            from mesh.participant.protect import start as _protect_start
+            cur = _protect_start.current()
+            if cur is not None:
+                trust["protect"] = cur.status()
+        return trust
 
     def summary_dict(self) -> dict[str, Any]:
         return {
             "label": self.label,
+            **({"trust": self._trust_now()} if self.trust else {}),
             "participant_id": self.participant_id,
             "node_id": self.node_id,
             "incarnation": self.incarnation,
@@ -477,6 +520,50 @@ def _fetch_anchors_with_retry(root: bytes, discovery: DiscoveryClient, stop_even
     raise RuntimeError(f"timed out fetching trust anchors from pxp2p sidecar: {last_exc}")
 
 
+class _Ahead:
+    """One call on its own thread (sealed wide_area.join_fanout: connections opened while the join goes on).
+    ``take()`` waits for it and returns what it built, or raises what it raised; ``drop(close)`` is for a
+    join that failed before taking it."""
+
+    def __init__(self, fn, name: str) -> None:
+        self._out: list = []
+        self._err: list = []
+        self.taken = False
+
+        def run() -> None:
+            try:
+                self._out.append(fn())
+            except BaseException as exc:  # noqa: BLE001 - handed to the taker
+                self._err.append(exc)
+
+        self._thread = threading.Thread(target=run, name=name, daemon=True)
+        self._thread.start()
+
+    def wait(self) -> None:
+        self._thread.join()
+
+    def done(self) -> bool:
+        return not self._thread.is_alive()
+
+    def take(self):
+        self._thread.join()
+        self.taken = True
+        if self._err:
+            raise self._err[0]
+        return self._out[0]
+
+    def drop(self, close) -> None:
+        if self.taken:
+            return
+        self._thread.join(timeout=30.0)
+        self.taken = True
+        if self._out:
+            try:
+                close(self._out[0])
+            except Exception:  # noqa: BLE001
+                pass
+
+
 class SyntheticLearner:
     """One synthetic learner exercising every real wire protocol with bounded memory."""
 
@@ -563,6 +650,235 @@ class SyntheticLearner:
         self._sealed_declare_nominal: bool = False
         self._seen_receipt_keys: set[tuple[int, int]] = set()
         self._reads = None
+        self._join_fanout = 0                 # sealed relay_tier_policy.wide_area.join_fanout (0: one after the other)
+        self._ahead: dict[str, _Ahead] = {}   # connections being opened beside the join
+        # Sealed wide_area.relay_band_ms: this learner's own measurement of its round trip to every relay
+        # (None: relays by a hash of the key, as before). Kept over rejoins.
+        self._latency = None
+        self._latency_keep = 3                # sealed nearest_relays: the trunk lane's relays
+        self._latency_period_s = 0.0          # sealed relay_probe_s (0: measured at the join only)
+        self._latency_next = 0.0
+        self._latency_task: _Ahead | None = None
+        self._grant_shared = False            # the grant lane rides on the pool's connection (not closed here)
+        self._keep_canon_connections = False  # a sealed wide area block: corpus connections kept between blocks
+        self._canon_conns: dict[str, Any] = {}
+
+    # Defaults of the latency lane's state for an object built without __init__ (some tests build the learner
+    # with __new__ and set only what their path reads): everything off, as without the sealed keys.
+    _join_fanout = 0
+    _latency = None
+    _latency_keep = 3
+    _latency_period_s = 0.0
+    _latency_next = 0.0
+    _latency_task = None
+    _grant_shared = False
+    _keep_canon_connections = False
+    _ahead: dict = {}             # replaced per object in __init__; read-only here
+    _canon_conns: dict = {}       # the same
+
+    _EVL_CHANNEL_OPTIONS = [
+        ("grpc.max_send_message_length", 64 * 1024 * 1024),
+        ("grpc.max_receive_message_length", 64 * 1024 * 1024),
+    ]
+
+    def _start_ahead(self, fanout: int, new_pool, nid: int) -> None:
+        """Open, beside the join, the connections it will use (sealed wide_area.join_fanout)."""
+        import grpc as _grpc
+
+        from mesh.runtime.backbone.tls import make_grpc_channel
+        from mesh.runtime.backbone.trunk_transport import open_channels
+
+        def connected(endpoint: str, options=None):
+            channel = make_grpc_channel(endpoint, options=options) if options else make_grpc_channel(endpoint)
+            future = _grpc.channel_ready_future(channel)
+            try:
+                future.result(timeout=10.0)
+            except _grpc.FutureTimeoutError:
+                pass
+            finally:
+                future.cancel()
+            return channel
+
+        self._drop_ahead()
+        relays = list(self.endpoints.trunk_relays)
+        latency = self._latency
+        if latency is not None and relays:
+            # Sealed relay_band_ms: every relay is measured now (all at once); the trunk lane keeps its
+            # channels to the nearest, and the pool connects a client to every relay because the nearest is
+            # not known yet. The grant and expert lanes then ride on the nearest relay's two connections.
+            from mesh.participant import relay_latency as _relay_latency
+            par = max(int(fanout), 8)
+            keepn = self._latency_keep
+
+            def pool_to_all():
+                pool = new_pool(fanout)
+                pool.open_clients(relays, parallel=par)
+                return pool
+
+            self._ahead["pool"] = _Ahead(pool_to_all, "join-ahead-pool")
+            self._ahead["trunk"] = _Ahead(
+                lambda: _relay_latency.measure_endpoints(latency, relays, parallel=par, keep=lambda order: order[:keepn]),
+                "join-ahead-measure")
+            return
+        self._ahead["pool"] = _Ahead(lambda: new_pool(fanout), "join-ahead-pool")
+        if relays:
+            self._ahead["trunk"] = _Ahead(lambda: open_channels(relays, parallel=fanout), "join-ahead-trunk")
+            mine = relays[nid % len(relays)]
+            if self.behavior.enable_grants:
+                self._ahead["grant"] = _Ahead(lambda: connected(mine), "join-ahead-grant")
+            if self.behavior.enable_experts:
+                self._ahead["evl"] = _Ahead(lambda: connected(mine, self._EVL_CHANNEL_OPTIONS), "join-ahead-evl")
+
+    # ---- sealed relay_band_ms: relays by this learner's own measured round trip -----------------
+    def _extra(self) -> dict:
+        extra = getattr(self.telemetry, "extra", None)
+        if extra is None:
+            extra = self.telemetry.extra = {}
+        return extra
+
+    def _relays_in_use(self) -> list[str]:
+        """Every relay endpoint, nearest first (the plain list when nothing is measured)."""
+        relays = list(self.endpoints.trunk_relays)
+        return self._latency.order(relays) if self._latency is not None else relays
+
+    def _note_session_relay(self, _proof: bytes, peer: bytes) -> None:
+        """Telemetry: the relay the session is on, each time it changes, with its measured round trip."""
+        try:
+            endpoint = str(self._pool.endpoint(bytes(peer))) if self._pool is not None else ""
+        except Exception:  # noqa: BLE001
+            endpoint = ""
+        rows = self._extra().setdefault("session_relays", [])
+        if rows and rows[-1][1] == endpoint:
+            return
+        rtt = self._latency.rtt_ms(endpoint) if self._latency is not None else None
+        if len(rows) < 64:
+            rows.append([round(time.monotonic() - self._worker_t0, 1), endpoint, None if rtt is None else round(rtt, 1)])
+
+    def _latency_tick(self) -> None:
+        """Once per step: start the periodic measurement when it is due (on a thread of its own: it opens a
+        channel to every relay), and when one has finished follow it: the session, the grant lane and the
+        expert lane go back to the nearest relay if theirs is a whole band farther or has failed."""
+        latency = self._latency
+        if latency is None or self._latency_period_s <= 0:
+            return
+        now = time.monotonic()
+        task = self._latency_task
+        if task is None:
+            if now >= self._latency_next:
+                from mesh.participant import relay_latency as _relay_latency
+                relays = list(self.endpoints.trunk_relays)
+                self._latency_next = now + self._latency_period_s
+                self._latency_task = _Ahead(
+                    lambda: _relay_latency.measure_endpoints(latency, relays, parallel=8), "relay-latency-measure")
+            return
+        if not task.done():
+            return
+        self._latency_task = None
+        try:
+            task.take()
+        except Exception as exc:  # noqa: BLE001
+            self.telemetry.refusals_by_status[f"relay_measure:{type(exc).__name__}"] += 1
+            return
+        self._extra()["relay_rtt_ms"] = latency.snapshot()["rtt_ms"]
+        order = self._relays_in_use()
+        client, pool = self._learner_client, self._pool
+        if client is not None and pool is not None and not self._active_grants:
+            try:
+                current = str(pool.endpoint(client.active_relay))
+                if latency.nearer_than(current, order) is not None:
+                    from mesh.participant import relay_latency as _relay_latency
+                    peers = _relay_latency.order_peers(latency, pool, list(pool.peers()))
+                    client.set_relays(peers)
+                    client.reopen_on(peers[0])
+                    self._extra()["session_moves_nearer"] = int(self._extra().get("session_moves_nearer", 0)) + 1
+            except Exception as exc:  # noqa: BLE001 - stay where the session is
+                self.telemetry.refusals_by_status[f"relay_move:{type(exc).__name__}"] += 1
+        if self._grant_shared and self._grant_transport is not None and order:
+            in_use = self._grant_endpoint
+            if latency.nearer_than(in_use, order) is not None:
+                self._use_grant_relay(order[0])
+        if getattr(self, "_evl_relay", None) and self._evl_stub is not None and self._trunk_transport is not None and order:
+            if latency.nearer_than(self._evl_relay, order) is not None:
+                self._evl_relay = order[0]
+                self._evl_stub = self._trunk_transport.stub_for(self._evl_relay)
+
+    def _evl_relay_failed(self, exc) -> None:
+        """Sealed relay_band_ms: the expert lane's relay did not answer: rank it last, take the next nearest."""
+        if self._latency is None or not getattr(self, "_evl_relay", None) or self._trunk_transport is None:
+            return
+        if exc.code() not in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED):
+            return
+        self._latency.note_failed(self._evl_relay)
+        self._evl_relay = self._relays_in_use()[0]
+        self._evl_stub = self._trunk_transport.stub_for(self._evl_relay)
+
+    def _use_grant_relay(self, endpoint: str) -> None:
+        """Sealed relay_band_ms: the grant lane on the pool's connection to ``endpoint``."""
+        from mesh.data.trainer import GrpcGrantTransport
+
+        self._grant_endpoint = str(endpoint)
+        self._grant_channel, self._grant_shared = self._pool.client_for_endpoint(endpoint).channel, True
+        self._grant_transport = GrpcGrantTransport(
+            self._grant_channel,
+            self._signer.sign,
+            timeout_s=15.0,
+            learner_proof_provider=(self._learner_client.proof if self._learner_client is not None else None),
+        )
+
+    def _drop_ahead(self) -> None:
+        """Close what was opened beside a join that did not get to use it."""
+        ahead, self._ahead = dict(self._ahead), {}
+        for name, task in ahead.items():
+            if name == "trunk":
+                task.drop(lambda channels: [c.close() for c in channels.values()])
+            else:
+                task.drop(lambda thing: thing.close())
+
+    def _catch_up_together(self, fanout: int) -> None:
+        """The first catch-up with sealed wide_area.join_fanout: every fragment's head in ONE batched read,
+        then the record of each fragment that has a version, ``fanout`` at a time. For a fragment whose
+        head moved, what is read and what is done with it are those of ``_poll_single_fragment(fid,
+        catchup=True)``; a fragment without an answer or with a stale mirror's answer takes that path itself."""
+        fids = list(self.layouts)
+        try:
+            heads = self._trunk_transport.batch_heads(fids)
+        except Exception as exc:  # noqa: BLE001 - the path that asks fragment by fragment
+            self.telemetry.refusals_by_status[f"trunk_batch_heads:{type(exc).__name__}"] += 1
+            heads = {}
+        one_by_one, moved = [], []
+        for fid in fids:
+            head = heads.get(int(fid))
+            if head is None or getattr(head, "stale", False):
+                one_by_one.append(fid)      # no answer, or a mirror behind its home: ask as before
+                continue
+            if head.known and int(head[0]) > self._frag_version[fid]:
+                self._frag_version[fid] = int(head[0])
+                self._frag_cov[fid] = None
+                if head[1]:
+                    self._frag_digest[fid] = str(head[1])
+                if head.term:
+                    self._frag_term[fid] = int(head.term)
+                self.telemetry.fragment_versions[fid] = self._frag_version[fid]
+                moved.append(fid)
+            # else: a fresh answer that names nothing newer than what is held (at a run's start: nothing
+            # published yet). The fragment-by-fragment path then asks for records after the held version,
+            # which that same head says do not exist; the periodic poll asks again in its turn.
+        if moved:
+            gate = threading.Semaphore(max(1, int(fanout)))
+
+            def plan(fid: int) -> None:
+                with gate:
+                    self._read_coverage_plan(fid)
+
+            threads = [threading.Thread(target=plan, args=(fid,), name="join-plan", daemon=True) for fid in moved]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        for fid in one_by_one:
+            if self.stop_event.is_set():
+                return
+            self._poll_single_fragment(fid, catchup=True)
 
     def _sleep(self, seconds: float) -> bool:
         """Sleep up to ``seconds``; returns True if stop_event fired."""
@@ -608,10 +924,14 @@ class SyntheticLearner:
         """Request dynamic validator-quorum admission over verified TLS (zero pre-sealed identities)."""
         from mesh.control import open_admission as _OA
 
+        # None unless the run seals attestation. Called on the class: this function is also driven with a
+        # bare stand-in for the learner (tests/control/_join_client_proc.py), which has no methods.
+        att_digest = SyntheticLearner._attest_for_admission(self, seed, run_object)
         req_bytes = _OA.build_admission_request(
             run_object=dict(run_object),
             node_seed=bytes(seed),
             capacity_class=self.behavior.capacity_class,
+            **({"attestation_digest": att_digest} if att_digest is not None else {}),
         )
         # The service answers 429 or 503 to a request it has not processed (its rate per address, its
         # worker pool): the same request is made again after a wait, inside a total budget.  Any
@@ -627,6 +947,8 @@ class SyntheticLearner:
                     "capacity_class": self.behavior.capacity_class,
                     "incarnation_min": 1,
                     "incarnation_max": 256,
+                    **({"attestation_digest_b64": base64.b64encode(att_digest).decode("ascii")}
+                       if att_digest is not None else {}),
                 },
                 timeout_s=20.0,
                 tls_sha256=self.endpoints.admission_tls_sha256 or None,
@@ -657,6 +979,90 @@ class SyntheticLearner:
             fh.write(tok_bytes)
         return rec_bytes, tok_bytes
 
+    def _attest_for_admission(self, seed: bytes, run_object: Mapping[str, Any]) -> bytes | None:
+        """Sealed attestation only: copy this learner's attestation config into its volume (once) and run
+        the admission exchange with the validators. None: not sealed, or no config (class none)."""
+        from mesh.control import attestation as _ATT
+        if not _ATT.is_enabled(run_object):
+            return None
+        from mesh.participant.attest import client as _AC
+        self._protected_start(run_object)       # sealed learner_protection only; refuses by name
+        src_dir = Path(self.behavior.attestation_dir) if self.behavior.attestation_dir else None
+        cfg_path = self.volume / _AC.CONFIG_FILE
+        if src_dir is not None:
+            src = next((p for p in (src_dir / f"{self.behavior.label}.json", src_dir / "default.json") if p.is_file()), None)
+            if src is not None:
+                cfg = json.loads(src.read_bytes())
+                cfg.setdefault("base_dir", str(src_dir if cfg.get("kind") != _ATT.CLASS_SOFTWARE else self.volume))
+                cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+
+        def _post(path: str, body: Mapping[str, Any]) -> Mapping[str, Any]:
+            _code, _resp = _http_json(f"{self.endpoints.admission_url.rstrip('/')}{path}", body, timeout_s=30.0,
+                                      tls_sha256=self.endpoints.admission_tls_sha256 or None)
+            return _resp
+        hook = None
+        if self.behavior.attestation_fault == "relayed_quote":
+            # the attacker presents evidence a machine made for ANOTHER session (other qualifying data)
+            def hook(attestor: Any) -> Any:
+                real = attestor.evidence
+                attestor.evidence = lambda q, renewal: real(os.urandom(32), renewal=renewal)
+                return attestor
+        try:
+            digest = _AC.admission_digest_for(self.volume, run_object=run_object, node_seed=bytes(seed), post=_post,
+                                              **({"attestor_hook": hook} if hook is not None else {}),
+                                              **({"runtime": self._forged_runtime(run_object)}
+                                                 if self.behavior.protection_fault == "forged_commitment" else {}))
+        except RuntimeError as exc:
+            self.telemetry.refusals_by_status["attest:refused"] += 1
+            self.telemetry.trust["admission_refused"] = str(exc)[:600]
+            raise DynError(D.REFUSED_AUTH, str(exc)) from None
+        return digest
+
+    def _protected_start(self, run_object: Mapping[str, Any]) -> None:
+        """Sealed learner_protection only: THE protected start of this process (the same function the real
+        learner boot calls), over this learner's installed bundle."""
+        from mesh.control import learner_protection as _LP
+        if _LP.optional(run_object) is None or self.behavior.protection_fault == "forged_commitment":
+            return
+        from mesh.participant.protect import start as _PS
+        try:
+            st = _PS.begin(run_object, bundle_root=self.behavior.bundle_root or None)
+        except _PS.ProtectionRefused as exc:
+            self.telemetry.refusals_by_status[f"protect:{exc.reason}"] += 1
+            self.telemetry.trust["protect_refused"] = exc.reason
+            raise DynError(D.REFUSED_AUTH, str(exc)) from None
+        self._protected = st
+        self.telemetry.trust["protect"] = st.status()
+
+    def _forged_runtime(self, run_object: Mapping[str, Any]) -> Any:
+        """An ATTACKER's runtime component: no protection library runs here; the commitment is made by hand
+        with the Python fallback's code, claims the release's protection class and bundle digest."""
+        from mesh.sim.adversary import forged_guard
+        return forged_guard.ForgedRuntime(run_object, bundle_root=self.behavior.bundle_root)
+
+    def _attach_attestation(self, learner_client: Any, seed: bytes, run_object: Mapping[str, Any]) -> None:
+        """Sealed attestation only: this learner's continuity chain on its session (unless its fault is to
+        never renew)."""
+        from mesh.participant.attest import client as _AC
+        if self.behavior.attestation_fault == "no_renewal":
+            return
+        chain = _AC.attach_continuity(learner_client, self.volume, run_object=run_object, node_seed=bytes(seed))
+        if chain is not None and self.behavior.attestation_fault == "forged_renewal":
+            real = chain.attestor.evidence
+            chain.attestor.evidence = lambda q, renewal: real(os.urandom(32), renewal=renewal)
+        if chain is not None and self.behavior.attestation_fault == "replayed_renewal":
+            # one honest renewal; from then on the SAME envelope is sent again at every renewal
+            honest, kept = chain.renew, {}
+
+            def _replay(challenge: Mapping[str, Any]) -> bytes:
+                if "raw" not in kept:
+                    kept["raw"] = honest(challenge)
+                    return kept["raw"]
+                self.telemetry.trust["replayed_renewals"] = int(self.telemetry.trust.get("replayed_renewals", 0)) + 1
+                return kept["raw"]
+            chain.renew = _replay
+        self._attestation_chain = chain
+
     def _release_admission(self) -> None:
         if not self.telemetry.participant_id:
             return
@@ -682,6 +1088,7 @@ class SyntheticLearner:
 
     def _boot_and_join(self, *, is_rejoin: bool = False) -> None:
         t0 = time.monotonic()
+        _t0_unix_ms = time.time() * 1000.0
         ident = NodeIdentity.start(self.volume)
         self._identity = ident
         seed = bytes(ident.seed)
@@ -712,7 +1119,8 @@ class SyntheticLearner:
         )
         keeper.cancel = self.stop_event
         keeper.deadline = time.monotonic() + 60.0
-        _ph = {"anchors": (time.monotonic() - t0) * 1000.0} if not is_rejoin else None
+        # t0_unix_ms is the wall time the join began (not a duration): a trace of the learner's link is cut by it
+        _ph = {"anchors": (time.monotonic() - t0) * 1000.0, "t0_unix_ms": _t0_unix_ms} if not is_rejoin else None
         _t_ph = time.monotonic()
         accepted = None
         for _ in range(40):
@@ -770,6 +1178,32 @@ class SyntheticLearner:
             self._sealed_density_policy = bool(lth.get("density_policy", False))
             self._sealed_declare_nominal = bool(lth.get("declare_nominal", False))
 
+        from mesh.participant.rpc import client_factory as _relay_client_factory
+
+        def _new_pool(fanout: int = 0):
+            return SS.RelayPool(
+                accepted.relay_set,
+                selection=ro.get("selection") or None,
+                seed=int.from_bytes(ids.sha256(pubkey)[:8], "big"),
+                rpc_factory=_relay_client_factory(ro),   # the run's sealed connection deadline, if any
+                **({"fanout": fanout} if fanout else {}),
+            )
+
+        from mesh.control import wide_area as _wide_area
+        self._join_fanout = _fan = int(_wide_area.value(ro, "join_fanout") or 0)
+        from mesh.runtime.backbone import trunk_transport as _trunk_transport_mod
+        _trunk_transport_mod.use_keepalive(_wide_area.keepalive_options(ro))    # the sealed keepalive, if any
+        from mesh.participant import relay_latency as _relay_latency
+        if self._latency is None:
+            self._latency = _relay_latency.for_run(ro, key=pubkey)
+            self._latency_keep = int(_wide_area.value(ro, "nearest_relays") or 3)
+            self._latency_period_s = float(_wide_area.value(ro, "relay_probe_s") or 0)
+        if _fan or self._latency is not None:
+            # Sealed join_fanout: what the join needs later and can be opened now is opened beside the
+            # admission request: the pool's relay clients, the trunk lane's channel to every relay, and the
+            # grant and expert channels. The same objects as the path below builds one after the other.
+            self._start_ahead(_fan, _new_pool, nid)
+
         # 2. Dynamic validator admission (NEVER pre-sealed! Ed25519 PoP signed request)
         if _ph is not None:
             _ph["manifest_and_policy"] = (time.monotonic() - _t_ph) * 1000.0
@@ -780,11 +1214,7 @@ class SyntheticLearner:
             _t_ph = time.monotonic()
 
         # 3. Real RelayPool & DynJoin.Join
-        pool = SS.RelayPool(
-            accepted.relay_set,
-            selection=ro.get("selection") or None,
-            seed=int.from_bytes(ids.sha256(pubkey)[:8], "big"),
-        )
+        pool = self._ahead.pop("pool").take() if "pool" in self._ahead else _new_pool()
         self._pool = pool
 
         floor_path = dyn_dir / SS.PARTICIPANT_FLOOR_FILE
@@ -807,8 +1237,16 @@ class SyntheticLearner:
             self._signer = signer
             pool.set_signer(signer)
             raw_peers = list(pool.peers())
+            if self.endpoints.learner_relays_only:
+                raw_peers = learner_relays(raw_peers, pool.endpoint, self.endpoints.trunk_relays)
             rot = int.from_bytes(ids.sha256(pubkey)[:4], "big") % len(raw_peers)
             relays_list = raw_peers[rot:] + raw_peers[:rot]
+            if self._latency is not None:
+                if "trunk" in self._ahead:
+                    self._ahead["trunk"].wait()       # the measurement
+                # nearest first by this learner's own measurement; a relay that is full refuses the session
+                # (RELAY_BUSY) and the session client takes the next of this list
+                relays_list = _relay_latency.order_peers(self._latency, pool, raw_peers)
             if self.endpoints.bench_relay:
                 relays_list = bench_relay_first(relays_list, pool.endpoint, self.endpoints.bench_relay)
             learner_client = LearnerSessionClient(
@@ -819,10 +1257,23 @@ class SyntheticLearner:
                 admission_record=_admit_rec,
                 pool=pool,
                 signer=signer,
+                **({"on_proof_update": self._note_session_relay} if self._latency is not None else {}),
             )
+            self._attach_attestation(learner_client, seed, ro)      # a no-op unless the run seals attestation
             learner_client.heartbeat()
             SS.write_participant_floor(floor_path, binding["run_genesis_id"], incarnation)
             self._learner_client = learner_client
+            if self._latency is not None:
+                # every relay was connected to be measured: the session's relay and the nearest ones are kept
+                pool.close_clients_except([pool.endpoint(learner_client.active_relay),
+                                           *self._relays_in_use()[:self._latency_keep]])
+            self._keep_canon_connections = _wide_area.settings(ro) is not None
+            if _wide_area.settings(ro) is not None:
+                # A run sealed for wide area links: the session is renewed from a thread of its own, as the
+                # production supervisor renews it beside the training (its own 3 s loop). Without it this
+                # simulated learner renews only between its blocking exchanges, which on a 300 ms link with
+                # stalls are longer than the session lease.
+                learner_client.start_keepalive()
             self.telemetry.incarnation = incarnation
             self.telemetry.joined = True
             if is_rejoin:
@@ -915,7 +1366,15 @@ class SyntheticLearner:
 
             self._grant_relay_idx = nid % len(self.endpoints.trunk_relays)
             grant_ep = self.endpoints.trunk_relays[self._grant_relay_idx]
-            self._grant_channel = make_grpc_channel(grant_ep)
+            if self._latency is not None:
+                # the nearest relay, over the connection the pool already has to it
+                self._grant_relay_idx = 0
+                grant_ep = self._grant_endpoint = self._relays_in_use()[0]
+                self._grant_channel, self._grant_shared = pool.client_for_endpoint(grant_ep).channel, True
+            else:
+                self._grant_shared = False
+                self._grant_channel = (self._ahead.pop("grant").take() if "grant" in self._ahead
+                                       else make_grpc_channel(grant_ep))
             self._grant_transport = GrpcGrantTransport(
                 self._grant_channel,
                 signer.sign,
@@ -994,6 +1453,14 @@ class SyntheticLearner:
             # the same per-node rotation the fixed list gets, so learners do not all start at one relay
             self._trunk_transport.use_seats(
                 source=lambda _d=self._seat_directory, _n=nid: _order(_d.endpoints(), _n, prefer_local=False))
+            if self._latency is not None:
+                self._trunk_transport.use_seats(
+                    source=lambda _d=self._seat_directory: self._latency.order(_d.endpoints())[:self._latency_keep])
+        elif self._latency is not None:
+            # the trunk lane reads from and sends to the nearest relays; the list follows the measurement
+            self._trunk_transport.use_seats(source=lambda: self._relays_in_use()[:self._latency_keep])
+        if "trunk" in self._ahead:
+            self._trunk_transport.adopt_channels(self._ahead.pop("trunk").take())
         if self.behavior.receipt_log_dir:
             self._trunk_transport.log_receipts_to(self.behavior.receipt_log_dir)
 
@@ -1002,14 +1469,15 @@ class SyntheticLearner:
             from mesh.runtime.backbone.tls import make_grpc_channel
 
             relay_ep = self.endpoints.trunk_relays[nid % len(self.endpoints.trunk_relays)]
-            self._evl_channel = make_grpc_channel(
-                relay_ep,
-                options=[
-                    ("grpc.max_send_message_length", 64 * 1024 * 1024),
-                    ("grpc.max_receive_message_length", 64 * 1024 * 1024),
-                ],
-            )
-            self._evl_stub = pb_grpc.BackboneStub(self._evl_channel)
+            if self._latency is not None:
+                # the expert lane rides on the trunk lane's connection to the nearest relay
+                self._evl_channel = None
+                self._evl_relay = self._relays_in_use()[0]
+                self._evl_stub = self._trunk_transport.stub_for(self._evl_relay)
+            else:
+                self._evl_channel = (self._ahead.pop("evl").take() if "evl" in self._ahead
+                                     else make_grpc_channel(relay_ep, options=self._EVL_CHANNEL_OPTIONS))
+                self._evl_stub = pb_grpc.BackboneStub(self._evl_channel)
 
         if _ph is not None:
             _ph["join_call_to_transports"] = (time.monotonic() - _t_ph) * 1000.0
@@ -1080,14 +1548,22 @@ class SyntheticLearner:
             # certificate hash below); a context per block loaded the host's authorities each time
             from mesh.sim.validator_node import _pinned_client_context
             ctx = _pinned_client_context()
-            conn = http.client.HTTPSConnection(host, port, timeout=10.0, context=ctx)
+            # A run sealed for wide area links: the connection to a corpus server is KEPT between blocks, as
+            # the production client keeps it (mesh/data/canon_stream.py); a connection per block is three
+            # round trips before the request. Its certificate was checked against the pin when it was made.
+            keep = self._keep_canon_connections
+            conn = self._canon_conns.pop(url_base, None) if keep else None
+            kept = conn is not None
+            if conn is None:
+                conn = http.client.HTTPSConnection(host, port, timeout=10.0, context=ctx)
             try:
-                conn.connect()
-                if conn.sock is None:
-                    raise ConnectionError(f"TLS connect failed for {url_base}")
-                der = conn.sock.getpeercert(binary_form=True)
-                if not der or hashlib.sha256(der).digest() != self._canon_tls_pin:
-                    raise ssl.SSLError(f"TLS certificate pin mismatch for {url_base}")
+                if not kept:
+                    conn.connect()
+                    if conn.sock is None:
+                        raise ConnectionError(f"TLS connect failed for {url_base}")
+                    der = conn.sock.getpeercert(binary_form=True)
+                    if not der or hashlib.sha256(der).digest() != self._canon_tls_pin:
+                        raise ssl.SSLError(f"TLS certificate pin mismatch for {url_base}")
                 headers = sign_block_http_request(
                     method="GET",
                     path=block_path,
@@ -1097,10 +1573,30 @@ class SyntheticLearner:
                     timestamp_ms=int(time.time_ns() // 1_000_000),
                     nonce=os.urandom(12).hex(),
                 )
-                headers["Connection"] = "close"
-                conn.request("GET", block_path, headers=headers)
-                resp = conn.getresponse()
-                raw_frame = resp.read()
+                if not keep:
+                    headers["Connection"] = "close"
+                try:
+                    conn.request("GET", block_path, headers=headers)
+                    resp = conn.getresponse()
+                    raw_frame = resp.read()
+                except (OSError, http.client.HTTPException):
+                    if not kept:
+                        raise
+                    # the kept connection had been closed by the server (its idle time): once more on a new one
+                    conn.close()
+                    kept = False
+                    conn = http.client.HTTPSConnection(host, port, timeout=10.0, context=ctx)
+                    conn.connect()
+                    der = conn.sock.getpeercert(binary_form=True) if conn.sock is not None else None
+                    if not der or hashlib.sha256(der).digest() != self._canon_tls_pin:
+                        raise ssl.SSLError(f"TLS certificate pin mismatch for {url_base}")
+                    conn.request("GET", block_path, headers=headers)
+                    resp = conn.getresponse()
+                    raw_frame = resp.read()
+                if keep and resp.status == 200 and not resp.will_close:
+                    if "_canon_conns" not in self.__dict__:
+                        self._canon_conns = {}
+                    self._canon_conns[url_base], conn = conn, None      # kept for the next block
                 if resp.status != 200:
                     self.telemetry.refusals_by_status[f"canon_http:{resp.status}"] += 1
                     last_err = f"HTTP {resp.status}"
@@ -1140,7 +1636,8 @@ class SyntheticLearner:
                 last_err = f"{type(exc).__name__}: {exc}"
             finally:
                 try:
-                    conn.close()
+                    if conn is not None:
+                        conn.close()
                 except Exception:
                     pass
         if last_err:
@@ -1399,6 +1896,28 @@ class SyntheticLearner:
             trace["complete_inter_step_wait_ms"] += (time.monotonic() - float(trace["complete_last_return_t"])) * 1000.0
             trace["complete_last_return_t"] = 0.0
         all_ok = True
+        if self._join_fanout and self.behavior.enable_corpus and self.endpoints.canon_urls:
+            # Sealed wide_area.join_fanout: the grant's blocks are fetched and verified side by side (the
+            # production stream fetches ahead on a pool: mesh/data/canon_stream.py); each part is still
+            # completed only after ITS block was verified, one Complete after the other, below.
+            todo = [(p_idx, member, b_idx) for p_idx, member, b_idx, _tok in parts_to_run
+                    if p_idx not in completed_parts and p_idx not in verified_parts]
+            if len(todo) > 1:
+                t_corp = time.monotonic()
+                gate = threading.Semaphore(max(1, int(self._join_fanout)))
+
+                def _one(p_idx: int, member: str, b_idx: int) -> None:
+                    with gate:
+                        if self._fetch_and_verify_canon_block(member, b_idx):
+                            verified_parts.add(p_idx)
+
+                threads = [threading.Thread(target=_one, args=t, name="grant-blocks", daemon=True) for t in todo]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                if isinstance(trace, dict):
+                    trace["corpus_fetch_verify_ms"] += (time.monotonic() - t_corp) * 1000.0
         for p_idx, member, b_idx, p_tok in parts_to_run:
             if p_idx in completed_parts:
                 continue
@@ -1647,16 +2166,37 @@ class SyntheticLearner:
             kwargs.pop("objective_bias")
         if getattr(self, "_offer_canonical", False):
             kwargs["canonical"] = True          # sealed offer_coding: frames with ascending positions
+        if "state_root" not in kwargs and SyntheticLearner._commits_state(self):
+            # sealed spot_state_commitment. The simulator's learner has no optimizer and no weights: its
+            # "state" is what its update is a function of. A stand-in that exercises the field, not a state.
+            from mesh.guards.spot_commit import state_root
+            kwargs["state_root"] = state_root({
+                "stand_in": "the simulator's learner holds no state", "content_key": str(kwargs.get("content_key") or ""),
+                "version": str(int(kwargs["version"])), "step": str(int(kwargs["step"])), "fragment": str(int(kwargs["layout"].fragment_id)),
+                "previous_root": str(getattr(self, "_prev_state_root", {}).get(int(kwargs["layout"].fragment_id), ""))})
+            self.__dict__.setdefault("_prev_state_root", {})[int(kwargs["layout"].fragment_id)] = kwargs["state_root"]
         return build_trunk_offer(**kwargs)
 
-    def _window_content_key(self, grant_ids: tuple[str, ...], version: int) -> str | None:
+    @staticmethod
+    def _commits_state(self) -> bool:
+        """Is spot_state_commitment sealed for this learner's run? (Takes the learner as an argument: callers
+        reach the offer builder with stand-in objects that have none of this class's methods.)"""
+        flag = self.__dict__.get("_spot_state_commitment")
+        if flag is None:
+            from mesh.control.update_guards import UpdateGuardsPolicy
+            ro = getattr(self, "_run_object", None)
+            if not ro:
+                return False                   # not admitted yet: nothing is known, nothing is cached
+            pol = UpdateGuardsPolicy.from_run_object(ro)
+            flag = self.__dict__["_spot_state_commitment"] = bool(pol is not None and pol.spot_state_commitment)
+        return bool(flag)
+
+    def _window_content_key(self, grant_ids: tuple[str, ...], version: int, steps: int | None = None) -> str | None:
         """Duplicate assignment sealed (one grant per offer): the synthetic update is a function
-        of the granted block window and the base version, as a real update is of its data and base."""
-        led = getattr(self, "_citations", None)
-        if led is None or led.grants_per_offer != 1 or len(grant_ids) != 1:
-            return None
-        from mesh.guards.grant_citation import window_content_key
-        return window_content_key(led.interval_of(grant_ids[0]), int(version))
+        of the granted block window and the base version, as a real update is of its data and base.
+        Spot validation sealed: also of the inner steps made (`steps`; None without that key)."""
+        from mesh.guards.grant_citation import offer_content_key
+        return offer_content_key(getattr(self, "_citations", None), grant_ids, int(version), int(steps or 0))
 
     def _submit_trunk_offer(self, fid: int, *, step: int) -> None:
         if self._trunk_transport is None:
@@ -1731,7 +2271,7 @@ class SyntheticLearner:
             steps_in_window=win_steps,
             tokens_in_window=win_tokens,
             grant_ids=tuple(grant_fields.get("grant_ids", ())),
-            content_key=self._window_content_key(tuple(grant_fields.get("grant_ids", ())), cur_v),
+            content_key=self._window_content_key(tuple(grant_fields.get("grant_ids", ())), cur_v, win_steps),
             density=self._sealed_density,
             debt_density_ratio=0.0 if lay.is_router_fragment else self._sealed_debt_ratio,
             step_s=max(0.01, self.behavior.step_time_s),
@@ -2368,6 +2908,9 @@ class SyntheticLearner:
                 self._poll_single_fragment(fid)
 
     def _poll_trunk_updates(self, *, initial_catchup: bool = False) -> None:
+        if initial_catchup and self._join_fanout and self._trunk_transport is not None:
+            self._catch_up_together(self._join_fanout)
+            return
         for fid in self.layouts:
             if self.stop_event.is_set():
                 return
@@ -2493,6 +3036,7 @@ class SyntheticLearner:
                                     idem=idem + "-ev", raw=raw, ev_auth=ev_auth)
             except grpc.RpcError as exc:
                 self.telemetry.refusals_by_status[f"evl_deliver_rpc:{exc.code().name}"] += 1
+                self._evl_relay_failed(exc)
             except Exception as exc:
                 self.telemetry.refusals_by_status[f"evl_deliver:{type(exc).__name__}"] += 1
 
@@ -2562,10 +3106,23 @@ class SyntheticLearner:
                     break
         except grpc.RpcError as exc:
             self.telemetry.refusals_by_status[f"evl_sync_rpc:{exc.code().name}"] += 1
+            self._evl_relay_failed(exc)
         except Exception as exc:
             self.telemetry.refusals_by_status[f"evl_sync:{type(exc).__name__}"] += 1
 
     def _close_connections(self) -> None:
+        self._drop_ahead()
+        _conns, self._canon_conns = dict(self._canon_conns), {}
+        for _conn in _conns.values():
+            try:
+                _conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if self._learner_client is not None:
+            try:
+                self._learner_client.stop_keepalive()     # a learner that left or crashed renews nothing
+            except Exception:  # noqa: BLE001
+                pass
         if getattr(self, "_dist", None) is not None:
             try:
                 from mesh.runtime.trunk_syncer import dist as _dist
@@ -2589,12 +3146,15 @@ class SyntheticLearner:
                 pass
             self._trunk_transport = None
         if self._grant_channel is not None:
-            try:
-                self._grant_channel.close()
-            except Exception:
-                pass
+            if not self._grant_shared:
+                try:
+                    self._grant_channel.close()
+                except Exception:
+                    pass
             self._grant_channel = None
             self._grant_transport = None
+        self._grant_shared = False
+        self._evl_relay = None
         if self._evl_channel is not None:
             try:
                 self._evl_channel.close()
@@ -2616,6 +3176,11 @@ class SyntheticLearner:
             return
         from mesh.data.trainer import GrpcGrantTransport
 
+        if self._grant_shared and self._latency is not None and self._pool is not None:
+            # relays by measured round trip: the relay just used is ranked last and the next nearest taken
+            self._latency.note_failed(getattr(self, "_grant_endpoint", ""))
+            self._use_grant_relay(self._relays_in_use()[0])
+            return
         if self._grant_channel is not None:
             try:
                 self._grant_channel.close()
@@ -2715,6 +3280,7 @@ class SyntheticLearner:
 
                     self.telemetry.steps += 1
                     step = self.telemetry.steps
+                    self._latency_tick()
 
                     # Periodic signed heartbeat with advancing progress
                     now_m = time.monotonic()
@@ -2765,10 +3331,16 @@ class SyntheticLearner:
                                 self._install_ahead(frag_ids)
                             last_poll = now_m
                     elif (now_m - last_poll) >= max(0.5, self.behavior.step_time_s * 2.0):
-                        # Poll a rotating slice of fragments to keep RPCs smooth
-                        slice_start = (step * 4) % n_frags
-                        for off in range(min(n_frags, 6)):
-                            self._poll_single_fragment(frag_ids[(slice_start + off) % n_frags])
+                        if self._join_fanout:
+                            # Sealed wide_area.join_fanout: one batched head read for all fragments and the
+                            # record poll only where a head moved (the production trunk learner's sealed
+                            # multi_fragment_poll), instead of six polls one after the other.
+                            self._poll_moved_fragments(frag_ids)
+                        else:
+                            # Poll a rotating slice of fragments to keep RPCs smooth
+                            slice_start = (step * 4) % n_frags
+                            for off in range(min(n_frags, 6)):
+                                self._poll_single_fragment(frag_ids[(slice_start + off) % n_frags])
                         last_poll = now_m
 
                     _ss5 = time.monotonic()

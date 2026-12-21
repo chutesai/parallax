@@ -29,6 +29,7 @@ import ssl
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -44,7 +45,12 @@ SYNC_FILES = (
     "keys/control-service.pub", "keys/canon-replica.seed", "keys/canon-replica.pub",
     "prodshape_port_base",
 )
-SYNC_DIRS = ("pki", "tls", "trunk_home_keys", "trunk_genesis", "canon_stage", "run")
+# `run/` is NOT copied as a directory: after `finalize` its `native-exports` holds the whole model export (100 GiB
+# at the launch shape); the three files of it a second host's roles read are named in SYNC_FILES.
+SYNC_DIRS = ("pki", "tls", "trunk_home_keys", "trunk_genesis", "canon_stage")
+# what only the trunk homes read: left out for a second host that runs none (`sync --without-trunk-homes`)
+SYNC_TRUNK_HOME_FILES = ("trunk_home_config.json", "trunk_roster.json", "trunk_auth.json", "trunk_genesis_info.json")
+SYNC_TRUNK_HOME_DIRS = ("trunk_home_keys", "trunk_genesis")
 # never copied, whatever directory they are in
 SYNC_NEVER = ("tls_ca.key", "root.seed", "validator.seed", "control-service.seed", "operator.seed",
               "qualifier.seed", "admission_coordinator.seed", "revocation_operator.seed")
@@ -77,18 +83,73 @@ def run_ca_path(work: Path) -> Path:
 
 
 # ----------------------------------------------------------------------------------------------- template
+def guard_calibration_keys(shape: str) -> dict | None:
+    """The per-shape update_guards keys of the shape's calibration record
+    (ops/launch/fine3/guard_calibration/<shape>.json), or None when the shape has no record. A record that
+    exists and is not valid is refused."""
+    from mesh.control import production_policy as PP
+
+    if not PP.guard_calibration_record_path(shape).is_file():
+        return None
+    return dict(PP.load_guard_calibration_record(shape, where="template", as_system_exit=True)["update_guards"])
+
+
+def _record_note(shape: str) -> str:
+    from mesh.control import production_policy as PP
+
+    if guard_calibration_keys(shape) is None:
+        return "NONE"
+    rec = PP.load_guard_calibration_record(shape, where="template", as_system_exit=True)
+    return f"scope={rec['scope']},sha256={PP.guard_calibration_record_sha256(shape)}"
+
+
 def build_template(shape: str, *, tokens_per_step: int, physical_inner_lr_ppm: int | None,
                    checkpoint_min_free_gib: int | None, owner_host_slots: int = 4,
-                   relay_count: int = 3) -> dict:
+                   relay_count: int = 3, owner_fold_lean: bool = True,
+                   physical_window_steps: int | None = None) -> dict:
+    """The shape's template plus every block production requires. The update guards: the named profile
+    public_v2, the calibration rule keys production pins True, and the per-shape keys of the shape's
+    calibration record (the priors, the window, the physical rate). ``recorded_ledger`` is sealed by the
+    document's own --set line, as before.
+
+    A shape WITH a record: the record's values are sealed; ``physical_inner_lr_ppm`` may be given at or above
+    the record's and ``physical_window_steps`` only equal to it (anything else is refused, naming the key).
+    A shape WITHOUT a record (the small CPU shape of the one-machine proof run): no number is invented; the
+    profile's own priors stay, the rate and the window are the ones given, and ``NO_GUARD_CALIBRATION_RECORD``
+    is printed: finalize --production refuses such a template by the shape's name."""
     from mesh.control import update_guards as UG
     from mesh.runtime.legacy_expert_profile import scale_1k_expert_lane_config
 
     tmpl = _json(_REPO / "ops/launch/fine3/templates" / f"{shape}.json")
     guards = UG.public_v2_policy(tokens_per_step=int(tokens_per_step))
+    guards.update(UG.GUARD_PRODUCTION_PINNED_RULE_KEYS)
+    record = guard_calibration_keys(shape)
+    if record is not None:
+        if physical_inner_lr_ppm is not None and int(physical_inner_lr_ppm) < record["physical_inner_lr_ppm"]:
+            raise SystemExit(f"REFUSED_GUARD_CALIBRATION_MISMATCH: update_guards.physical_inner_lr_ppm={int(physical_inner_lr_ppm)} "
+                  f"is below {record['physical_inner_lr_ppm']} of the guard calibration record of shape {shape!r}; "
+                  "leave --physical-inner-lr-ppm out (the record's value is sealed) or give the record's value or more")
+        if physical_window_steps is not None and int(physical_window_steps) != record["physical_window_steps"]:
+            raise SystemExit(f"REFUSED_GUARD_CALIBRATION_MISMATCH: update_guards.physical_window_steps={int(physical_window_steps)} "
+                  f"differs from {record['physical_window_steps']} of the guard calibration record of shape {shape!r}; "
+                  "leave --physical-window-steps out (the record's value is sealed)")
+        guards.update(record)
+        # the record's digest, named by the template: a PROVISIONAL record is sealed only by a run that names it
+        from mesh.control import production_policy as PP
+        tmpl[PP.GUARD_CALIBRATION_DIGEST_KEY] = PP.guard_calibration_record_sha256(shape)
+        # ... and the same digest as a sealed field of the run object, beside the values it vouches for
+        guards[PP.UG_CALIBRATION_RECORD_KEY] = tmpl[PP.GUARD_CALIBRATION_DIGEST_KEY]
+    else:
+        _say(f"NO_GUARD_CALIBRATION_RECORD shape={shape}: no ops/launch/fine3/guard_calibration/{shape}.json; the "
+             "priors are the profile's own (a 197,120-parameter toy), NOT measured at this shape; a proof run only: "
+             "prepare and finalize --production refuse this shape by name")
     if physical_inner_lr_ppm is not None:
         guards["physical_inner_lr_ppm"] = int(physical_inner_lr_ppm)
-    tmpl["update_guards"] = guards
-    tmpl["relay_tier_policy"] = {"v": 1, "relay_count": int(relay_count), "classed_admission": True}
+    if physical_window_steps is not None:
+        guards["physical_window_steps"] = int(physical_window_steps)
+    tmpl["update_guards"] = UG.validate_policy(guards)
+    tmpl["relay_tier_policy"] = {"v": 1, "relay_count": int(relay_count), "classed_admission": True,
+                                 "services_archive_prune_retain_revs": 20000}
     tmpl["ownership_epochs"] = {"v": 1, "enabled": True}
     canon = tmpl.setdefault("canon", {})
     # production requires at least 2 reports before a corpus block is quarantined (one reporter cannot do it alone)
@@ -99,9 +160,24 @@ def build_template(shape: str, *, tokens_per_step: int, physical_inner_lr_ppm: i
     lth["exact_publication"] = True
     lth["relay_keep_checkpoints"] = 1
     lth["relay_keep_absolutes"] = 1
+    # What a run that lasts needs (an internal lane): a mirror releases published blobs as the home relay does; a
+    # covered offer stays 30 minutes for the independent check's copy (run the check every 5 minutes); a home
+    # keeps 512 records a fragment and 262,144 offer ids in memory; the services replay archive is pruned
+    # (design ruling 2: ALLOWED, sealed here, not REQUIRED; the grants archive key stays PROOF-ONLY
+    # and is not sealed).
+    lth["relay_mirror_evict"] = True
+    lth["relay_offer_hold_s"] = 1800
+    lth["relay_offer_hold_max_mib"] = 20000
+    lth["max_retained_records"] = 512
+    lth["max_seen_offers"] = 262144
+    # design ruling 2: a fragment's checkpoint carries only the guard windows a successor home can
+    # still use (without it every fragment checkpoint holds the home's whole window list as decimal text: the
+    # relay stores and the homes' memory grew with it); ALLOWED, sealed here, changes no published state.
+    lth["guard_windows_live_only"] = True
     if checkpoint_min_free_gib is not None:
         lth["checkpoint_min_free_gib"] = int(checkpoint_min_free_gib)
-    lth["relay_egress_budget"] = {"v": 1, "mib_per_learner_hour": 4096, "refuse": True}
+    # design ruling 3: per-address cap sealed at 30x per-learner budget for shared public NAT addresses.
+    lth["relay_egress_budget"] = {"v": 1, "mib_per_learner_hour": 4096, "mib_per_address_hour": 4096 * 30, "refuse": True}
     # relay trunk intake caps, REQUIRED in production: one learner may park 4 slots and 256 MiB for one round
     # of one fragment (the relay's own defaults, now sealed); one relay parks at most 2,048 envelopes and 8 GiB
     # for one home. Size the last two to the relay's memory: learners x fragments x one envelope, and no more
@@ -110,14 +186,23 @@ def build_template(shape: str, *, tokens_per_step: int, physical_inner_lr_ppm: i
     lth["max_bytes_per_learner_round"] = 4 * 64 * 1024 * 1024
     lth["max_pending_envelopes"] = 2048
     lth["max_pending_bytes"] = 8 * 1024 * 1024 * 1024
+    # The owner slots' lean fold is the template's default (ruling 2 with design ruling; the key stays ALLOWED):
+    # a slot folds an expert in about a third of the processor time and the bits are the same.
     lth["expert_lane_config"] = scale_1k_expert_lane_config(
-        open_fleet_sparse_fold=True, poll_auth=True, owner_host_slots=int(owner_host_slots))
+        open_fleet_sparse_fold=True, poll_auth=True, owner_host_slots=int(owner_host_slots),
+        owner_host_fold_lean=bool(owner_fold_lean))
     return tmpl
 
 
 def _cmd_template(a) -> int:
     tmpl = build_template(a.shape, tokens_per_step=a.tokens_per_step, physical_inner_lr_ppm=a.physical_inner_lr_ppm,
-                          checkpoint_min_free_gib=a.checkpoint_min_free_gib, owner_host_slots=a.owner_host_slots)
+                          checkpoint_min_free_gib=a.checkpoint_min_free_gib, owner_host_slots=a.owner_host_slots,
+                          owner_fold_lean=(a.owner_fold_lean == "on"),
+                          physical_window_steps=a.physical_window_steps)
+    if a.signed_terms:
+        # validator-signed lease terms: `finalize` seals legacy_trunk_home.signed_terms; the run then needs a
+        # term signer beside every validator (section 6.6 of the document)
+        tmpl["legacy_trunk_home"]["signed_terms"] = True
     for item in a.set or ():
         key, _, raw = item.partition("=")
         cur = tmpl
@@ -132,7 +217,11 @@ def _cmd_template(a) -> int:
     (out.parent / PORT_BASE_FILE).write_text(f"{int(a.port_base)}\n", encoding="utf-8")
     g = tmpl["update_guards"]
     _say(f"TEMPLATE_WRITTEN {out} shape={a.shape} tokens_per_step={g['tokens_per_step']} "
-         f"physical_inner_lr_ppm={g['physical_inner_lr_ppm']} owner_host_slots={a.owner_host_slots}")
+         f"physical_inner_lr_ppm={g['physical_inner_lr_ppm']} physical_window_steps={g.get('physical_window_steps')} "
+         f"norm_prior_avg_ppm={g['norm_prior_avg_ppm']} norm_prior_rda_ppm={g['norm_prior_rda_ppm']} "
+         f"guard_calibration_record={_record_note(a.shape)} "
+         f"owner_host_slots={a.owner_host_slots}"
+         + (" signed_terms=true" if a.signed_terms else ""))
     return 0
 
 
@@ -220,25 +309,55 @@ def _cmd_pins(a) -> int:
     return 0
 
 
-def sync_file_list(work: Path) -> list[str]:
-    """Relative paths a second trusted host needs; the CA private key and every seed but the replica's stay."""
+def _per_host_skip(work: Path, host: str):
+    """A tree made with per-host certificates (`prepare --per-host-certs-json`): what the copy to ``host`` leaves
+    out. The first host's own client pair and corpus pairs, and every other host's directory; ``host`` gets its own
+    directory (installed at the paths its launchers read by `_cmd_sync`). None for a tree made before them."""
+    from ops.launch.fine3.fleet import hostcerts as _hc
+
+    if not _hc.per_host(work):
+        return None
+    if not host:
+        raise SystemExit("REFUSED: this work tree holds one control store client key and one corpus key per host: name the "
+                         "second host as `prepare` was told it (sync --host NAME); without it the copy could only carry "
+                         "a key that is not that host's")
+    own = (f"{_hc.CC_DIR}/{_hc.HOSTS}/{host}/", f"{_hc.TLS_DIR}/{_hc.HOSTS}/{host}/")
+    if not (work / own[0]).is_dir():
+        raise SystemExit(f"REFUSED: {work}/{own[0]} is missing: `prepare` issued no certificate for a host named {host!r}")
+    first = {f"{_hc.CC_DIR}/{_hc.CC_NAME}{e}" for e in (".crt", ".key")} | {f"{_hc.TLS_DIR}/{n}{e}" for e in (".crt", ".key")
+                                                                         for n in (_hc.REPLICA_NAME,)} | {f"{_hc.TLS_DIR}/{_hc.ORIGIN_NAME}.key"}
+    others = (f"{_hc.CC_DIR}/{_hc.HOSTS}/", f"{_hc.TLS_DIR}/{_hc.HOSTS}/")
+    return lambda rel: rel in first or (rel.startswith(others) and not rel.startswith(own))
+
+
+def sync_file_list(work: Path, host: str = "", *, trunk_homes: bool = True) -> list[str]:
+    """Relative paths a second trusted host needs; the CA private key and every seed but the replica's stay.
+    ``trunk_homes=False``: the host runs no trunk home (the corpus replica only): no home key, no trunk genesis.
+    ``host``: the second host's name on a tree with per-host certificates (it gets its own pairs and no other's)."""
+    from ops.launch.fine3.fleet.keyaudit import second_host_reads as _second_host_reads  # no voter, relay or validator TLS key
+    skip = _per_host_skip(work, host)
     out: list[str] = []
     for rel in SYNC_FILES:
+        if not trunk_homes and rel in SYNC_TRUNK_HOME_FILES:
+            continue
         if (work / rel).is_file():
             out.append(rel)
     for d in SYNC_DIRS:
+        if not trunk_homes and d in SYNC_TRUNK_HOME_DIRS:
+            continue
         base = work / d
         if not base.is_dir():
             continue
         for p in sorted(base.rglob("*")):
-            if p.is_file() and p.name not in SYNC_NEVER:
-                out.append(str(p.relative_to(work)))
+            if p.is_file() and p.name not in SYNC_NEVER and _second_host_reads(str(p.relative_to(work))):
+                if skip is None or not skip(str(p.relative_to(work))):
+                    out.append(str(p.relative_to(work)))
     return sorted(set(out))
 
 
 def _cmd_sync(a) -> int:
     work = Path(a.work_dir).resolve()
-    files = sync_file_list(work)
+    files = sync_file_list(work, str(getattr(a, "host", "") or ""), trunk_homes=not a.without_trunk_homes)
     bad = [f for f in files if Path(f).name in SYNC_NEVER]
     if bad:
         raise SystemExit(f"REFUSED: the copy list names a key that must not leave this host: {bad}")
@@ -256,6 +375,12 @@ def _cmd_sync(a) -> int:
         lst.unlink(missing_ok=True)
     if rc != 0:
         raise SystemExit(f"SYNC_FAILED rsync exit {rc}")
+    if getattr(a, "host", ""):
+        # the second host's own client and corpus pairs, to the paths its launchers read
+        from ops.launch.fine3.fleet import hostcerts as _hc
+        for src, dst in _hc.install_pairs(str(a.host)):
+            if (work / src).is_file() and subprocess.run(["rsync", "-a", str(work / src), dest + dst]).returncode != 0:
+                raise SystemExit(f"SYNC_FAILED could not put {src} at {dst} on the second host")
     _say(f"SYNC_DONE files={len(files)} to={dest} (not copied: {', '.join(SYNC_NEVER[:2])}, validator and operator seeds)")
     return 0
 
@@ -273,7 +398,10 @@ def ports_of(base: int) -> dict[str, int]:
     if not 1024 <= base <= 65000:
         raise SystemExit(f"--port-base {base} is not a usable port")
     return {"canon_origin": base, "canon_replica": base + 1, "signer_base": base + 101, "coordinator": base + 110,
-            "public_params": base + 120}
+            "public_params": base + 120,
+            # only in a run that seals signed terms: one term signer per validator (9731 to 9739), and 9741 to
+            # 9749 for a signer started again at another address (`--moved`)
+            "term_signer_base": base + 131, "term_signer_moved_base": base + 141}
 
 
 def ports_for(work: Path) -> dict[str, int]:
@@ -289,7 +417,7 @@ def ports_for(work: Path) -> dict[str, int]:
 PORTS = ports_of(PORT_BASE_DEFAULT)
 ROLE_HELP = ("etcd, canon-origin, canon-replica, relays, public-params, admission-signer:<validator id>, "
              "admission-coordinator, ownership-validator:<validator id>, owner-assigner:<validator id>, owner-host, "
-             "trunk-homes, reference-worker")
+             "trunk-homes, reference-worker, term-signer:<validator id> (a run that seals signed terms)")
 
 
 def _root_pin(a) -> str:
@@ -304,6 +432,83 @@ def _root_pin(a) -> str:
     return str(pin)
 
 
+def admission_leaves(work: Path) -> dict:
+    """The admission certificates of the kit (``cluster_info.json`` -> ``tls_pki.admission``), or ``{}``:
+    a kit that has them runs the signers and the coordinator over TLS (https URLs)."""
+    try:
+        pki = json.loads((Path(work) / "cluster_info.json").read_text(encoding="utf-8")).get("tls_pki") or {}
+        adm = pki.get("admission")
+        return dict(adm) if isinstance(adm, dict) and adm.get("coordinator") else {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def admission_scheme(work: Path) -> str:
+    return "https" if admission_leaves(work) else "http"
+
+
+# ------------------------------------------------------------------------------- the control store's retention
+# What the production shape starts its three voters with. The launcher's own defaults (a raft snapshot every
+# 10,000 entries, three hours of history) are sized for short runs: on the first production soak (a hardware run:
+# 2,000 raft entries an hour of 99 KB on average, 71 percent of the bytes the head deliveries) a voter kept up
+# to 15,000 entries (1.5 GB) in memory and three hours of history (0.6 GB) in its file, and no voter had
+# reached its level in five hours. A voter keeps in memory every entry since its last snapshot plus the 5,000
+# the store binary always keeps for a follower that lags (not a flag of this binary version); its write-ahead
+# log files are deleted only below the newest snapshot; its file holds the history inside the compaction window.
+PRODSHAPE_ETCD_SNAPSHOT_COUNT = 1000
+PRODSHAPE_ETCD_MAX_WALS = 2
+PRODSHAPE_ETCD_COMPACTION_RETENTION = "30m"
+# `wait etcd` refuses a control store started with more than this (read from the etcd_info.json the launcher wrote)
+PRODSHAPE_ETCD_SNAPSHOT_COUNT_MAX = 2000
+PRODSHAPE_ETCD_COMPACTION_RETENTION_MAX_S = 3600
+
+
+def _duration_s(text: str) -> float:
+    """Seconds of a store duration such as 30m, 1h, 45s, 1h30m (a bare number is hours, as the store reads it)."""
+    text = str(text).strip()
+    if re.fullmatch(r"\d+(\.\d+)?", text):
+        return float(text) * 3600.0
+    parts = re.findall(r"(\d+(?:\.\d+)?)(h|m|s)", text)
+    if not parts or "".join(n + u for n, u in parts) != text:
+        raise SystemExit(f"REFUSED_ETCD_STORAGE_FLAG: {text!r} is not a duration such as 30m")
+    return sum(float(n) * {"h": 3600.0, "m": 60.0, "s": 1.0}[u] for n, u in parts)
+
+
+def control_store_retention_args(a) -> list[str]:
+    """The retention flags `start etcd` hands to the launcher: the production shape's values unless the operator
+    gave others (which `wait etcd` then judges)."""
+    snap = int(getattr(a, "etcd_snapshot_count", None) or PRODSHAPE_ETCD_SNAPSHOT_COUNT)
+    wals = int(getattr(a, "etcd_max_wals", None) or PRODSHAPE_ETCD_MAX_WALS)
+    keep = str(getattr(a, "etcd_auto_compaction_retention", None) or PRODSHAPE_ETCD_COMPACTION_RETENTION)
+    if not 100 <= snap <= 100000:
+        raise SystemExit(f"REFUSED_ETCD_STORAGE_FLAG: --etcd-snapshot-count {snap} must be 100..100000")
+    if not 1 <= wals <= 64:
+        raise SystemExit(f"REFUSED_ETCD_STORAGE_FLAG: --etcd-max-wals {wals} must be 1..64")
+    if not 5.0 <= _duration_s(keep) <= 86400.0:
+        raise SystemExit(f"REFUSED_ETCD_STORAGE_FLAG: --etcd-auto-compaction-retention {keep!r} must be 5s..24h")
+    return ["--snapshot-count", str(snap), "--max-wals", str(wals),
+            "--auto-compaction-mode", "periodic", "--auto-compaction-retention", keep]
+
+
+def control_store_retention_verdict(info: dict) -> list[str]:
+    """What is wrong with the retention a control store was started with (its etcd_info.json), for a run that
+    is to last: empty when it is inside the production shape's bounds."""
+    bad: list[str] = []
+    snap = info.get("snapshot_count")
+    if not isinstance(snap, int) or snap > PRODSHAPE_ETCD_SNAPSHOT_COUNT_MAX:
+        bad.append(f"snapshot_count={snap!r} (at most {PRODSHAPE_ETCD_SNAPSHOT_COUNT_MAX}: a voter keeps every entry "
+                   f"since its last snapshot in memory and every log file since it on disk)")
+    mode, keep = info.get("auto_compaction_mode"), info.get("auto_compaction_retention")
+    try:
+        keep_s = _duration_s(keep) if mode == "periodic" else None
+    except SystemExit:
+        keep_s = None
+    if mode != "periodic" or keep_s is None or keep_s > PRODSHAPE_ETCD_COMPACTION_RETENTION_MAX_S:
+        bad.append(f"auto_compaction={mode!r}:{keep!r} (periodic, at most {PRODSHAPE_ETCD_COMPACTION_RETENTION_MAX_S} s "
+                   f"of history: the voters' files hold every write inside it)")
+    return bad
+
+
 def role_command(role: str, a) -> tuple[str, list[str], dict[str, str], list[str]]:
     """(pid/log name, argv, extra environment, environment names to remove) of one trusted role."""
     work = Path(a.work_dir).resolve()
@@ -316,20 +521,30 @@ def role_command(role: str, a) -> tuple[str, list[str], dict[str, str], list[str
     if kind == "etcd":
         drop = ["GOMEMLIMIT", "GOGC"]
         argv = [py, "-u", lc, "etcd", "--work-dir", str(work), "--etcd", str(a.etcd), "--voter-hosts", str(a.voter_host),
-                "--duration-s", "0"]
+                "--duration-s", "0", *control_store_retention_args(a)]
         return "etcd", argv, env, drop
     pin = _root_pin(a)
     if kind == "canon-origin":
-        return "canon_origin", [py, "-u", lc, "canon-server", "--work-dir", str(work), "--root-pub", pin,
-                                "--host", "0.0.0.0", "--port", str(PORTS["canon_origin"])], env, drop
+        argv = [py, "-u", lc, "canon-server", "--work-dir", str(work), "--root-pub", pin,
+                "--host", "0.0.0.0", "--port", str(PORTS["canon_origin"])]
+        # the cap of the on-disk index cache (the corpus server's default is 40 GiB): given when the cache
+        # directory is shared with earlier runs and holds more than the default, so that nothing is evicted
+        if getattr(a, "cidx_max_bytes", None):
+            argv += ["--cidx-max-bytes", str(int(a.cidx_max_bytes))]
+        return "canon_origin", argv, env, drop
     if kind == "canon-replica":
         return "canon_replica", [py, "-u", lc, "canon-replica", "--work-dir", str(work), "--root-pub", pin,
                                  "--upstream-url", f"https://{a.host_a}:{PORTS['canon_origin']}",
                                  "--host", "0.0.0.0", "--port", str(PORTS["canon_replica"])], env, drop
     if kind == "relays":
         env["MALLOC_ARENA_MAX"] = "2"
+        # --auto-resume (the launcher signs the re-entry record after an outage of ALL relays with the run's root
+        # seed) is PROOF-ONLY: the launcher of a production run refuses it (policy row flag.relays.auto_resume).
+        # A production run's launcher supervises its relays and nothing more; after an outage of all relays the
+        # operator issues the record (production_launch.py authorize-blackout-resume).
+        resume = [] if _is_production_run(work) else ["--auto-resume"]
         return "relays", [py, "-u", lc, "relays", "--work-dir", str(work), "--root-pub", pin, "--supervise",
-                          "--auto-resume", "--duration-s", "0"], env, drop
+                          *resume, "--duration-s", "0"], env, drop
     if kind == "public-params":
         info = _json(work / "cluster_info.json")
         r0 = info["tls_pki"]["relays"]["0"]
@@ -339,17 +554,37 @@ def role_command(role: str, a) -> tuple[str, list[str], dict[str, str], list[str
                                  "--tls-ca", str(run_ca_path(work)), "--tls-cert", str(r0["cert_path"]),
                                  "--tls-key", str(r0["key_path"]),
                                  "--cluster-public", str(work / "cluster_public.json"),
-                                 "--admission-url", f"http://{a.host_a}:{PORTS['coordinator']}"], env, drop
+                                 "--admission-url", f"{admission_scheme(work)}://{a.host_a}:{PORTS['coordinator']}"], env, drop
     if kind == "admission-signer":
         idx = _validator_index(arg)
         return f"admission_signer_{arg}", [py, "-u", lc, "admission-signer", "--work-dir", str(work), "--root-pub", pin,
                                             "--validator-id", arg, "--validator-dir", str(work / "validator_keys" / arg),
                                             "--bind", "127.0.0.1", "--port", str(PORTS["signer_base"] + idx)], env, drop
+    if kind == "term-signer":
+        # One validator's part of the term authority (sealed legacy_trunk_home.signed_terms). `--moved`: the
+        # signer comes back at ANOTHER address and WITHOUT the record file of the host it ran on (a validator
+        # host replaced): it starts recovering and signs nothing until it holds the other validators' floors.
+        idx = _validator_index(arg)
+        moved = bool(getattr(a, "moved", False))
+        port = PORTS["term_signer_moved_base" if moved else "term_signer_base"] + idx
+        argv = [py, "-u", lc, "term-signer", "--work-dir", str(work), "--root-pub", pin, "--validator-id", arg,
+                "--validator-dir", str(work / "validator_keys" / arg)]
+        if moved:
+            argv += ["--state-file", str(work / "validator_keys" / arg / "term_signer_moved" / "terms.json")]
+        if str(a.host_a) in ("127.0.0.1", "localhost"):
+            argv += ["--bind", "127.0.0.1", "--port", str(port)]
+        else:
+            # homes on another host reach it at host A's address (plain HTTP: every question and answer is signed)
+            argv += ["--bind", "0.0.0.0", "--port", str(port), "--advertise-url", f"http://{a.host_a}:{port}"]
+        return f"term_signer_{arg}", argv, env, drop
     if kind == "admission-coordinator":
         argv = [py, "-u", lc, "admission-coordinator", "--work-dir", str(work), "--root-pub", pin,
                 "--coordinator-seed-file", str(work / "offhost_keys/admission_coordinator.seed")]
-        for i in range(int(a.validators)):
-            argv += ["--validator-url", f"http://127.0.0.1:{PORTS['signer_base'] + i}"]
+        ids = [v.strip() for v in str(getattr(a, "validator_ids", "") or "").split(",") if v.strip()]
+        # the signers the coordinator asks: the first N validators, or exactly the ids named (after a validator
+        # was replaced under rotation the set is no longer val-00 .. val-0(N-1))
+        for i in ([_validator_index(v) for v in ids] if ids else range(int(a.validators))):
+            argv += ["--validator-url", f"{admission_scheme(work)}://127.0.0.1:{PORTS['signer_base'] + i}"]
         argv += ["--bind", "0.0.0.0", "--port", str(PORTS["coordinator"])]
         return "admission_coordinator", argv, env, drop
     if kind == "ownership-validator":
@@ -390,15 +625,34 @@ def role_command(role: str, a) -> tuple[str, list[str], dict[str, str], list[str
                                "--reference-spool", str(work / "reference_spool"), "--duration-s", "0"], env, drop
     if kind == "reference-worker":
         (work / "reference_spool").mkdir(exist_ok=True)
-        return "reference_worker", [py, "-u", "-m", "mesh.guards.reference_worker",
-                                    "--spool-root", str(work / "reference_spool"), "--backend", str(a.reference_backend),
-                                    "--status-out", str(work / "reference_worker.status.json")], env, drop
+        cmd = [py, "-u", "-m", "mesh.guards.reference_worker",
+               "--spool-root", str(work / "reference_spool"), "--backend", str(a.reference_backend),
+               "--status-out", str(work / "reference_worker.status.json")]
+        if str(a.reference_backend) == "native_cpu":
+            cmd.extend(["--work-dir", str(work), "--workers", "6", "--threads", "2"])
+            ca = run_ca_path(work)
+            if ca.is_file():
+                env["MESH_GRPC_TLS"] = "1"
+                env["MESH_GRPC_TLS_CA"] = str(ca)
+                env["MESH_CANON_TLS_CA"] = str(ca)
+            env.setdefault("OMP_NUM_THREADS", "2")
+            env.setdefault("MESH_HOST_MEMORY_RECLAIM", "0")
+        return "reference_worker", cmd, env, drop
     raise SystemExit(f"unknown role {role!r}; roles: {ROLE_HELP}")
+
+
+def _is_production_run(work: Path) -> bool:
+    """True when the sealed run object of the work tree carries the production marker. A tree whose run object
+    cannot be read counts as a proof run here: its roles refuse a proof-only flag themselves if it is not."""
+    try:
+        return bool(_sealed_run_object(work).get("production_launch"))
+    except Exception:  # noqa: BLE001 - no run object yet, or not readable
+        return False
 
 
 DOC_ROLES = ("etcd", "canon-origin", "canon-replica", "relays", "public-params", "admission-signer:val-00",
              "admission-coordinator", "ownership-validator:val-00", "owner-assigner:val-00", "owner-host", "trunk-homes",
-             "reference-worker")
+             "reference-worker", "term-signer:val-00")
 
 
 def documented_commands() -> list[str]:
@@ -417,10 +671,12 @@ def documented_commands() -> list[str]:
         (work / "owner_hosts_allowed.txt").write_text("00\n")
         (work / "pki" / "tls_ca.crt").write_text("x")
         (work / "cluster_info.json").write_text(json.dumps(
-            {"tls_pki": {"relays": {"0": {"cert_path": "$RELAY0_CERT", "key_path": "$RELAY0_KEY"}}}}))
+            {"tls_pki": {"relays": {"0": {"cert_path": "$RELAY0_CERT", "key_path": "$RELAY0_KEY"}},
+                         # a finalized TLS kit holds the admission leaves, so these roles speak https
+                         "admission": {"coordinator": {"cert_path": "$COORD_CERT", "key_path": "$COORD_KEY"}}}}))
         (work / "etcd_info.json").write_text(json.dumps({"endpoints": ["$ETCD_EPS"]}))
         a = SimpleNamespace(work_dir=str(work), pin_dir=str(pins), host_a="$HOST_A", etcd="$ETCD", voter_host="$HOST_A_LAN",
-                            validators=3, reference_backend="$REFERENCE_BACKEND")
+                            validators=3, reference_backend="$REFERENCE_BACKEND", moved=False, validator_ids="")
         for role in DOC_ROLES:
             _name, argv, env, _drop = role_command(role, a)
             line = " ".join(argv)
@@ -510,11 +766,27 @@ def _alive(pid_file: Path) -> bool:
         return False
 
 
-def _http_ok(url: str, *, ca: Path | None = None, timeout: float = 5.0) -> tuple[bool, str]:
+def adopt_sealed_kex(work: Path) -> str:
+    """Put this tool's own TLS clients under the kit's sealed ``transport_security.pq_kex``.
+
+    Read from the finalized run object of the work directory; before ``finalize`` there is none
+    and nothing changes. With ``required`` a probe refuses a classical-only endpoint by name.
+    """
+    from mesh.runtime.backbone import tls as btls
+
+    return btls.adopt_sealed_pq_kex_from_work_dir(work)
+
+
+def _http_ok(url: str, *, ca: Path | None = None, timeout: float = 5.0,
+             client: tuple[str, str] | None = None) -> tuple[bool, str]:
     try:
         ctx = None
         if url.startswith("https://"):
             ctx = ssl.create_default_context(cafile=str(ca))
+            if client is not None:
+                ctx.load_cert_chain(certfile=client[0], keyfile=client[1])
+            from mesh.runtime.backbone import pq_kex
+            pq_kex.apply_to_context(ctx, what=f"readiness probe of {url}")
         with urllib.request.urlopen(url, timeout=timeout, context=ctx) as r:
             return (r.status == 200), r.read(400).decode("utf-8", "replace")
     except Exception as exc:  # noqa: BLE001 - reported to the operator
@@ -544,6 +816,7 @@ def _log_has(path: Path, text: str, count: int = 1) -> tuple[bool, str]:
 
 def _cmd_wait(a) -> int:
     work = Path(a.work_dir).resolve()
+    adopt_sealed_kex(work)
     dl = time.monotonic() + float(a.timeout_s)
     role = a.role
     ca = run_ca_path(work) if (work / "prep_info.json").exists() or (work / "pki").exists() else None
@@ -557,7 +830,15 @@ def _cmd_wait(a) -> int:
         d = _json(work / "etcd_info.json")
         if int(d["cluster_id_hex"], 16) == 0 or not all(e.startswith("https://") for e in d["endpoints"]):
             _fail(f"etcd: cluster id zero or a plaintext endpoint in etcd_info.json: {d}")
-        _say(f"READY etcd cluster_id={d['cluster_id_hex']} endpoints={d['endpoints']}")
+        bad = control_store_retention_verdict(d)
+        if bad and not getattr(a, "allow_unbounded_control_store", False):
+            _fail("etcd: the control store was started with a retention that does not hold for a long run: "
+                  + "; ".join(bad) + ". Start it with `prodshape_ctl.py start etcd` (it passes the production "
+                  "shape's values) or, for a short proof run only, wait with --allow-unbounded-control-store")
+        _say(f"READY etcd cluster_id={d['cluster_id_hex']} endpoints={d['endpoints']} "
+             f"snapshot_count={d.get('snapshot_count')} max_wals={d.get('max_wals')} "
+             f"auto_compaction={d.get('auto_compaction_mode')}:{d.get('auto_compaction_retention')}"
+             + (" RETENTION_NOT_FOR_A_LONG_RUN" if bad else ""))
     elif role == "canon":
         for url in [u.strip().rstrip("/") for u in a.urls.split(",") if u.strip()]:
             _until(dl, lambda u=url: _http_ok(u + "/healthz", ca=ca), f"canon {url}/healthz")
@@ -565,7 +846,13 @@ def _cmd_wait(a) -> int:
     elif role == "relays":
         need_pid("relays")
         n = len(_json(work / "cluster_info.json").get("relays_meta") or [])
-        _until(dl, lambda: _log_has(work / "relays_launcher.log", "RELAYS_READY"), role)
+
+        def chk_relays():
+            ok, why = _log_has(work / "relays_launcher.log", "RELAYS_READY")
+            if not ok and not _alive(work / "relays.pid"):
+                _fail(f"relays: the launcher has ended: {why}")
+            return ok, why
+        _until(dl, chk_relays, role)
         line = [ln for ln in (work / "relays_launcher.log").read_text(errors="replace").splitlines() if "RELAYS_READY" in ln][-1]
         need_pid("relays")
         _say(f"READY relays count={n} {line.strip()[:200]}")
@@ -585,8 +872,15 @@ def _cmd_wait(a) -> int:
             return True, f"bootstraps={len(cp['bootstraps'])} admission_url={cp['admission_url']}"
         _say(f"READY public-params {a.url} verified under both pins; {_until(dl, chk, role)}")
     elif role == "admission":
+        # https (a TLS kit): the run CA is trusted, and the coordinator's client certificate is shown
+        # because the validator signers refuse every caller without it
+        _adm_work = Path(a.work_dir).resolve()
+        _adm_cli = admission_leaves(_adm_work).get("coordinator_client") or {}
+        _adm_pair = ((str(_adm_cli["cert_path"]), str(_adm_cli["key_path"]))
+                     if _adm_cli.get("cert_path") and _adm_cli.get("key_path") else None)
         for url in [u.strip().rstrip("/") for u in a.urls.split(",") if u.strip()]:
-            _until(dl, lambda u=url: _http_ok(u + "/healthz"), f"admission {url}/healthz")
+            _until(dl, lambda u=url: _http_ok(u + "/healthz", ca=run_ca_path(_adm_work), client=_adm_pair),
+                   f"admission {url}/healthz")
             _say(f"READY admission {url} /healthz 200")
     elif role == "ownership-validators":
         ids = [v.strip() for v in a.validators.split(",") if v.strip()]
@@ -639,19 +933,15 @@ def _cmd_wait(a) -> int:
     elif role == "trunk-homes":
         need_pid("trunk_homes")
         _until(dl, lambda: _log_has(work / "trunk_homes_launcher.log", "TRUNK_HOMES_READY"), role)
+        n_homes = len(_json(work / "trunk_home_config.json")["homes"])
+        for pos in range(n_homes):
+            def chk(pos=pos):
+                # read again at every look: the launcher writes a home's new status port here when the port
+                # finalize allocated was taken by another process before the home started
+                cfg = _json(work / "trunk_home_config.json")
+                return _home_status_started(cfg, cfg["homes"][pos])
+            _until(dl, chk, f"trunk home {pos}")
         homes = _json(work / "trunk_home_config.json")["homes"]
-        for h in homes:
-            port = int(h["status_port"])
-
-            def chk(p=port):
-                ok, body = _http_ok(f"http://127.0.0.1:{p}/status")
-                if not ok:
-                    return False, body
-                try:
-                    return bool(json.loads(_status_body(p)).get("started")), f"status port {p}"
-                except Exception as exc:  # noqa: BLE001
-                    return False, repr(exc)
-            _until(dl, chk, f"trunk home status port {port}")
         _say(f"READY trunk-homes count={len(homes)} status_ports={[int(h['status_port']) for h in homes]} started=true")
     elif role == "reference-worker":
         need_pid("reference_worker")
@@ -659,6 +949,91 @@ def _cmd_wait(a) -> int:
         st = _json(work / "reference_worker.status.json")
         _say(f"READY reference-worker backend={st.get('backend')} (a backend that is not implemented checks nothing: "
              f"guards layers 3 and 4 stay open)")
+    elif role in ("term-signers", "term-grants"):
+        # The term authority of a run that seals signed terms. `term-signers`: every named validator's signer
+        # runs, printed TERM_SIGNER_READY (and TERM_SIGNER_RECOVERED when it started without its record file),
+        # and its SIGNED address record in the control store verifies. `term-grants`: every fragment has a
+        # grant signed by a quorum of the validators that names a sealed home key (the homes lead under grants).
+        ids = [v.strip() for v in a.validators.split(",") if v.strip()]
+        lc = str(_REPO / "ops/launch/fine3/launch_common.py")
+        out_json = work / "term_status.json"
+
+        def status(extra=()):
+            cmd = [sys.executable, "-u", lc, "term-status", "--work-dir", str(work), "--root-pub", _root_pin(a),
+                   "--json-out", str(out_json), *extra]
+            got = subprocess.run(cmd, cwd=str(_REPO), capture_output=True, text=True,
+                                 env=dict(os.environ, PYTHONPATH=str(_REPO), PYTHONDONTWRITEBYTECODE="1"))
+            line = ([ln for ln in got.stdout.splitlines() if ln.startswith("TERM_STATUS")] or [""])[-1]
+            return got.returncode, line or (got.stderr.strip().splitlines() or ["(no output)"])[-1][:300]
+
+        if role == "term-signers":
+            def chk_signers():
+                for vid in ids:
+                    if not _alive(work / f"term_signer_{vid}.pid"):
+                        _fail(f"{role}: the process of {work / f'term_signer_{vid}.pid'} is not running; see "
+                              f"{work / f'term_signer_{vid}.log'}")
+                    log = work / f"term_signer_{vid}.log"
+                    ok, why = _log_has(log, "TERM_SIGNER_READY")
+                    if not ok:
+                        return False, why
+                    body = log.read_text(errors="replace")
+                    if "recovering=true" in body and "TERM_SIGNER_RECOVERED" not in body:
+                        return False, f"{vid} is recovering: it signs nothing until it holds the other validators' floors"
+                rc, line = status()
+                if rc != 0:
+                    return False, line
+                have = _json(out_json)["signer_addresses"]
+                miss = [v for v in ids if v not in have]
+                return not miss, (f"signed address records of {sorted(have)}" if not miss else f"no signed address record of {miss}")
+            _say(f"READY term-signers {','.join(ids)} running, none recovering; {_until(dl, chk_signers, role)}")
+        else:
+            before = _json(Path(a.not_before))["grants"] if a.not_before else {}
+
+            def chk_grants():
+                rc, line = status(("--require-all-fragments",))
+                if rc != 0:
+                    return False, line
+                now = _json(out_json)["grants"]
+                # against an earlier reading: the same home for every fragment, and no term went back
+                bad = {f: (g, now.get(f)) for f, g in before.items()
+                       if f not in now or now[f]["holder_id"] != g["holder_id"] or now[f]["term"] < g["term"]}
+                if bad:
+                    _fail(f"term-grants: a fragment changed its home or went back to a lower term: {bad}")
+                return True, line
+            line = _until(dl, chk_grants, role)
+            st = _json(out_json)
+            few = {f: g["signers"] for f, g in st["grants"].items() if len(g["signers"]) < int(st["threshold"])}
+            if few:
+                _fail(f"term-grants: grants with fewer signers than the threshold: {few}")
+            _say(f"READY term-grants {line}")
+    elif role == "learner-start":
+        # A new learner's sidecar asks ONE relay for the run's bundle. When that first contact does not pass
+        # (the answer is incomplete, or the sidecar's schema worker does not answer in time on a loaded host:
+        # `fetch_rejected` with `WITHHELD` or `closure schema`) the sidecar EXITS and nothing starts it again:
+        # the supervisor waits out its boot deadline and ends. The learner's keeper starts the learner again
+        # (its command, the same work directory); this check tells the keeper when. Exit 0: the sidecar adopted
+        # the run. Exit 3: the sidecar gave up before that and has been gone for SIDECAR_GONE_S (the supervisor
+        # itself starts a sidecar again after some failures: it is given that time). Exit 1: anything else.
+        lw = Path(a.learner_work).resolve()
+        log = lw / "volume/logs/pxp2p.log"
+
+        def chk_start():
+            if not _alive(lw / "learner.pid"):
+                _fail(f"learner-start: the process of {lw / 'learner.pid'} is not running; see {lw / 'learner.log'}")
+            try:
+                lines = [ln for ln in log.read_text(errors="replace").splitlines() if ln.strip()]
+                age = time.time() - log.stat().st_mtime
+            except OSError:
+                return False, "no sidecar log yet"
+            if any('"event":"adopted"' in ln.replace(" ", "") for ln in lines):
+                return True, f"the sidecar adopted the run ({len(lines)} log lines)"
+            if lines and '"parallax_exit"' in lines[-1] and age >= SIDECAR_GONE_S:
+                print(f"NOT_READY learner-start: its sidecar gave up on its first contact and nothing started it again "
+                      f"({lines[-1][:200]}); stop the learner and run its command again with the same work directory",
+                      flush=True)
+                raise SystemExit(3)
+            return False, (lines[-1][:200] if lines else "the sidecar wrote nothing yet")
+        _say(f"READY learner-start {_until(dl, chk_start, 'learner-start')}")
     elif role == "learner":
         lw = Path(a.learner_work).resolve()
 
@@ -687,6 +1062,32 @@ def _cmd_wait(a) -> int:
     else:
         raise SystemExit(f"unknown role {role}")
     return 0
+
+
+def _home_status_started(cfg: dict, h: dict) -> tuple[bool, str]:
+    """One look at one trunk home's status port: started, and that it IS that home (its status document
+    names its holder id and the run). Anything else that answers on the port is named as what it is."""
+    port, idx = int(h["status_port"]), h.get("home_index")
+    not_home = (f"status port {port} is answered by something that is not trunk home {idx}: another process "
+                f"holds the port (see the home's log trunk-home-{idx}.log and the STATUS_PORT_TAKEN lines of "
+                f"trunk_homes_launcher.log)")
+    try:
+        body = _status_body(port)
+    except urllib.error.HTTPError as exc:
+        return False, f"{not_home}; it answers HTTP {exc.code} on /status"
+    except Exception as exc:  # noqa: BLE001 - reported to the operator
+        return False, f"status port {port}: {type(exc).__name__}: {exc}"
+    try:
+        st = json.loads(body)
+    except ValueError:
+        st = None
+    if not isinstance(st, dict) or st.get("schema") != "syncer-home-status-v1":
+        return False, f"{not_home}; its /status is not a trunk home's status document"
+    for key, want in (("holder_id", h.get("holder_id")), ("run_id", cfg.get("run_id"))):
+        if want is not None and str(st.get(key)) != str(want):
+            return False, (f"status port {port} is answered by a trunk home that is not trunk home {idx} of this run: "
+                           f"its {key} is {st.get(key)!r}, not {want!r}")
+    return bool(st.get("started")), f"status port {port} started={st.get('started')}"
 
 
 def _status_body(port: int) -> str:
@@ -730,8 +1131,22 @@ def learner_counts(lw: Path) -> dict:
         "composer_ids": sorted(set(int(x) for x in re.findall(r'"composer_id": (\d+)', text)))[:8],
         "tracebacks": len(re.findall("Traceback", text)),
         "first_last_loss": [losses[0], losses[-1]] if losses else None,
-        "supervisor_exit": exit_file.read_text()[:400] if exit_file.exists() else None,
+        "supervisor_exit": _this_learners_exit(lw, exit_file),
     }
+
+
+def _this_learners_exit(lw: Path, exit_file: Path) -> str | None:
+    """The supervisor's exit record, unless it is the PREVIOUS process's: a learner stopped cleanly and started
+    again in the same directory keeps the old `supervisor_exit.json`; an exit file older than the pid file of
+    a learner that is alive is not this learner's end."""
+    try:
+        text = exit_file.read_text()[:400]
+        pf = lw / "learner.pid"
+        if _alive(pf) and exit_file.stat().st_mtime < pf.stat().st_mtime:
+            return None
+        return text
+    except OSError:
+        return None
 
 
 def _walk(o, path=""):
@@ -893,6 +1308,55 @@ def _cmd_wait_expert_lane(a) -> int:
     return 0
 
 
+LIBRARY_LANES = (1, 2, 4, 8, 16, 32, 64)     # the orders the fold specification restates (expert_fold_oracle)
+
+
+def _fold_order_of_the_owner_hosts(a, env: dict) -> dict:
+    """The order of the fold's two library sums that `check-folds` recomputes with, and where it came from.
+    The thread count is the one the expert profile seals for the owner hosts when it seals one (an owner host
+    then folds with it and not with its --threads), else --fold-threads."""
+    sealed_threads = str(env.get("MESH_EVL_OWNER_HOST_FOLD_THREADS", "") or "").strip()
+    threads = max(1, int(sealed_threads)) if sealed_threads else max(1, int(a.fold_threads))
+    threads_from = "the sealed expert profile" if sealed_threads else "--fold-threads"
+    if str(env.get("MESH_EVL_OWNER_HOST_FOLD_ARITH", "")) == "1":
+        return {"kind": "sealed fixed order", "norm_lanes": 0, "mean_lanes": 0, "threads": threads,
+                "threads_from": threads_from, "source": "the sealed expert profile (MESH_EVL_OWNER_HOST_FOLD_ARITH)"}
+    given = str(getattr(a, "library_lanes", "measure") or "measure").strip().lower()
+    if given == "measure":
+        from mesh.runtime.expert_owner_host_check import measured_library_order
+
+        try:
+            got = measured_library_order()
+        except ValueError as exc:
+            _fail(f"check-folds: {exc}; run it on a machine of the owner hosts' build or give --library-lanes")
+        return {"kind": "library order", "norm_lanes": int(got["norm_lanes"]), "mean_lanes": int(got["mean_lanes"]),
+                "threads": threads, "threads_from": threads_from, "source": "measured on this machine"}
+    try:
+        lanes = int(given)
+    except ValueError:
+        lanes = 0
+    if lanes not in LIBRARY_LANES:
+        _fail(f"check-folds: --library-lanes is `measure` or one of {list(LIBRARY_LANES)} (what `prodshape_ctl.py "
+              f"library-order` prints on an owner host), got {given!r}")
+    return {"kind": "library order", "norm_lanes": lanes, "mean_lanes": lanes, "threads": threads,
+            "threads_from": threads_from, "source": "given (--library-lanes)"}
+
+
+def _cmd_library_order(a) -> int:
+    """Print the order in which this machine's tensor library adds (run on an owner host; give the count to
+    `check-folds --library-lanes` on a machine of another build)."""
+    from mesh.runtime.expert_owner_host_check import measured_library_order
+
+    try:
+        got = measured_library_order()
+    except ValueError as exc:
+        _fail(f"library-order: {exc}")
+    _say(f"LIBRARY_ORDER norm_lanes={got['norm_lanes']} mean_lanes={got['mean_lanes']}"
+         + ("" if got["norm_lanes"] == got["mean_lanes"] else " (the two differ: --library-lanes takes one count for both; "
+            "this build cannot be named by it)"))
+    return 0 if got["norm_lanes"] == got["mean_lanes"] else 1
+
+
 def _cmd_check_folds(a) -> int:
     """Recompute every fold the owner slots journalled, from the run's sealed genesis bank, with the pure-NumPy
     fold of mesh/runtime/expert_fold_oracle.py (nothing of the owner's fold code), and compare the result with
@@ -900,7 +1364,19 @@ def _cmd_check_folds(a) -> int:
     for every version it installed.  Exit 0 only when every comparison is exact and there was something to
     compare.  NOT independent of the owner: the evidence bytes are the journal's (the kit's native learner keeps
     no signed record of what it sent); the proof driver of the owner rung checks that part with the learners'
-    own records."""
+    own records.
+
+    The order of two sums belongs to the build that FOLDED, and the recomputation follows it: the owner takes
+    the norm of a contributor's matrix (the clip) and the mean of |master| (a scale update, every 8th version
+    of an expert) with one call of the tensor library each, in single precision, and the library adds in an
+    order that depends on its build and, for the mean of a large matrix, on the fold's thread count.  The
+    state checksum compared here covers the scales, so a recomputation that adds in another order reports an
+    honest owner at its first scale update (rehearsal r2 of the fleet kit: NumPy's mean, one rounding unit in
+    a scale).  `--library-lanes measure` (the default) measures the order of THIS machine's library, which is
+    the owner's when this command runs on an owner host or on a machine of the same build; `--library-lanes
+    N` gives the count measured on the owner hosts (`prodshape_ctl.py library-order` there).  One order is
+    followed, bit for bit: a wrong one gives divergences, never a match.  A run that seals the fixed-order
+    fold arithmetic needs neither (the specification restates that rule)."""
     import numpy as np
     import torch
 
@@ -925,6 +1401,7 @@ def _cmd_check_folds(a) -> int:
     bank = G.GenesisBank(work / GENESIS_BANK_DIR, sealed=sealed, shape=shape)
     if bank.adapter is None:
         _fail("check-folds: the sealed genesis bank records no adapter scale")
+    order = _fold_order_of_the_owner_hosts(a, env)
     spec = KitFoldSpec(
         d_in=shape["d_in"], inter=shape["inter"], rank=shape["rank"], has_gate=False,
         adapter_alpha=float(bank.adapter["alpha"]), adapter_scaling=str(bank.adapter["scaling"]),
@@ -937,8 +1414,9 @@ def _cmd_check_folds(a) -> int:
         ternary_24=str(env.get("MESH_TERNARY_24", "0")) == "1",
         hysteresis=float(env.get("MESH_TERNARY_24_HYSTERESIS", "0") or 0.0), persistent_heads=True,
         merge_client_chunk=int(env.get("MESH_FEDERATED_RELORA_OWNER_FOLD_CLIENT_CHUNK", "32") or 32),
-        clip_norm_lanes=0, scale_mean_lanes=0, scale_mean_threads=int(a.fold_threads),
-        fold_arithmetic=(1 if str(env.get("MESH_EVL_OWNER_HOST_FOLD_ARITH", "")) == "1" else 0),
+        clip_norm_lanes=int(order["norm_lanes"]), scale_mean_lanes=int(order["mean_lanes"]),
+        scale_mean_threads=int(order["threads"]),
+        fold_arithmetic=(1 if order["kind"] == "sealed fixed order" else 0),
     )
 
     def first_version(layer, expert):
@@ -954,9 +1432,12 @@ def _cmd_check_folds(a) -> int:
     for wk in journal_by_key:
         journal_by_key[wk].sort(key=lambda e: int(e["new_version"]))
     keys = [(l, e) for l in range(shape["layers"]) for e in range(shape["experts"])]
+    from mesh.runtime.expert_owner_host_check import census_check_for_run_object
+
     states, rep = check_folds_from_journal_rows(
         spec=spec, keys=keys, journal_by_key=journal_by_key, first_version=first_version,
-        reanchor_lag=int(pol.reanchor_lag))
+        reanchor_lag=int(pol.reanchor_lag),
+        census=census_check_for_run_object(ro))     # a sealed learner census: each row's cohort from the signed records
     div = rep["divergences"]
 
     def kit_checksums(codes, alphas, version: int) -> set[str]:
@@ -1009,6 +1490,7 @@ def _cmd_check_folds(a) -> int:
         "adapter_scale": {"alpha": float(bank.adapter["alpha"]), "scaling": str(bank.adapter["scaling"]), "rank": int(bank.adapter["rank"])},
         "first_versions": "sealed genesis bank " + sealed[:16],
         "evidence_bytes_from": "the owner slots' journals (not from learners' signed records)",
+        "fold_arithmetic": order,
         "divergences": div[:50], "divergence_count": len(div),
     }
     if a.out:
@@ -1019,8 +1501,15 @@ def _cmd_check_folds(a) -> int:
          f"compared_with_owner={owner_compared} compared_with_learners={learner_compared} "
          f"learners_with_installs={learners_with_installs}/{len(lws)} parameters_changed={out['parameters_changed']} "
          f"divergences={len(div)}")
+    _say(f"CHECK_FOLDS_ARITHMETIC kind={order['kind']!r} norm_lanes={order['norm_lanes']} mean_lanes={order['mean_lanes']} "
+         f"threads={order['threads']} source={order['source']!r} threads_from={order['threads_from']!r}")
     for d in div[:8]:
         _say(f"  DIVERGENCE {json.dumps(d, sort_keys=True)[:300]}")
+    if div and order["kind"] == "library order" and order["source"] == "measured on this machine":
+        _say("  NOTE the two library sums of a fold were recomputed in the order of THIS machine's tensor library "
+             "(--library-lanes measure). If the owner hosts run another build, run `prodshape_ctl.py library-order` on "
+             "one of them and give its count with --library-lanes; a version whose scale update was folded by "
+             "another build is reported here even when the owner is honest.")
     return 0 if exact else 1
 
 
@@ -1066,6 +1555,18 @@ def _cmd_policy_readback(a) -> int:
          f"intake_caps={json.dumps({k: lth.get(k) for k in ('max_inc_per_learner_round', 'max_bytes_per_learner_round', 'max_pending_envelopes', 'max_pending_bytes')}, sort_keys=True)} "
          f"corrupt_quarantine_threshold={(ro.get('canon_corpus') or {}).get('corrupt_quarantine_threshold')}")
     want = 0 if mode == "production" else 1
+    also = [k for k in (getattr(a, "proof_only_key", None) or ()) if k]
+    if mode == "proof" and also:
+        # A proof run that seals a key the table holds proof-only ON PURPOSE (the document's variant says which):
+        # the production rule must refuse it for the proof marker and then for exactly that key, by name. The
+        # rule stops at the first key it refuses, so nothing after that key is judged here.
+        named = [r for r in refusals[1:] if any(k in r for k in also)]
+        if not (len(refusals) == 2 and "proof" in refusals[0].lower() and len(named) == 1 and "proof-only" in named[0]):
+            _say(f"POLICY_READBACK_DIFFERS: expected the proof marker and then the proof-only key {also}, by name")
+            return 1
+        _say(f"POLICY_READBACK_OK (the proof marker, then the proof-only key {also[0]} this variant seals on purpose; "
+             "the production rule stops there)")
+        return 0
     if mode == "proof" and not (len(refusals) == 1 and "proof" in refusals[0].lower()):
         _say("POLICY_READBACK_DIFFERS: a proof run of the production shape is refused for its proof marker and nothing else")
         return 1
@@ -1148,6 +1649,26 @@ def _cmd_stop(a) -> int:
     return 0
 
 
+SIDECAR_GONE_S = 12.0
+
+
+def _cmd_stop_learner(a) -> int:
+    """End one learner's processes before its keeper starts it again, and put aside what the next start must
+    not read as its own: the ended supervisor's exit file and the ended sidecar's log (kept under another
+    name). The learner's identity, admission and state are not touched."""
+    lw = Path(a.learner_work).resolve()
+    pids = stop_pid_file(lw / "learner.pid") if (lw / "learner.pid").is_file() else []
+    (lw / "volume/supervisor_exit.json").unlink(missing_ok=True)
+    log = lw / "volume/logs/pxp2p.log"
+    if log.is_file():
+        n = 1
+        while (log.parent / f"pxp2p.log.start_{n}").exists():
+            n += 1
+        log.rename(log.parent / f"pxp2p.log.start_{n}")
+    _say(f"STOPPED learner pids={pids} work={lw}")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1160,9 +1681,22 @@ def main(argv=None) -> int:
     t.add_argument("--tokens-per-step", type=int, required=True,
                    help="accum rows x microbatch rows x sequence length of ONE learner step")
     t.add_argument("--physical-inner-lr-ppm", type=int, default=None,
-                   help="peak inner learning rate of the sealed LR schedule, in millionths (default: the public profile's 300)")
+                   help="highest learning rate of the sealed LR schedule, in millionths. A shape with a guard calibration "
+                        "record: leave it out (the record's value is sealed) or give the record's value or more. A shape "
+                        "without a record (proof runs only): required for a bound that fits the shape (default: the public "
+                        "profile's 300)")
+    t.add_argument("--physical-window-steps", type=int, default=None,
+                   help="the learner's fragment period, for a shape WITHOUT a guard calibration record (proof runs only); "
+                        "a shape with a record seals the record's value")
     t.add_argument("--checkpoint-min-free-gib", type=int, default=None)
     t.add_argument("--owner-host-slots", type=int, default=4)
+    t.add_argument("--owner-fold-lean", choices=("on", "off"), default="on",
+                   help="seal the owner slots' lean fold, MESH_EVL_OWNER_HOST_FOLD_LEAN (default on: the same bits "
+                        "in about a third of the processor time; off: the kit's fold, as every template before)")
+    t.add_argument("--signed-terms", action="store_true",
+                   help="seal legacy_trunk_home.signed_terms: a trunk home leads a fragment only under a term a quorum of "
+                        "the validators granted to its key; learners and relays verify the grant offline (REQUIRED "
+                        "before anyone outside is invited: the owner's ruling of 2026-12-18)")
     t.add_argument("--set", action="append", default=[], metavar="dotted.key=JSON",
                    help="one more template key (the launch policy still judges it at finalize)")
 
@@ -1185,17 +1719,24 @@ def main(argv=None) -> int:
     s.add_argument("--work-dir", required=True)
     s.add_argument("--to", default="", help="rsync destination of the work tree on the second host, e.g. host:/path/work")
     s.add_argument("--list-only", action="store_true")
+    s.add_argument("--without-trunk-homes", action="store_true",
+                   help="the second host runs no trunk home (the corpus replica only): no home key, no trunk genesis")
+    s.add_argument("--host", default="", help="the second host's name as `prepare --per-host-certs-json` was told it (needed for a tree with per-host certificates: that host gets its own pairs and no other's)")
 
     w = sub.add_parser("wait")
-    w.add_argument("role", choices=("etcd", "canon", "relays", "public-params", "admission", "ownership-validators",
-                                    "owner-hosts", "trunk-homes", "reference-worker", "learner"))
+    w.add_argument("--pin-dir", default="", help="directory OUTSIDE the work tree holding root.pub (roles term-signers, term-grants)")
+    w.add_argument("role", choices=("term-signers", "term-grants", "etcd", "canon", "relays", "public-params", "admission", "ownership-validators",
+                                    "owner-hosts", "trunk-homes", "reference-worker", "learner", "learner-start"))
     w.add_argument("--work-dir", required=True)
     w.add_argument("--timeout-s", type=float, default=180.0)
+    w.add_argument("--allow-unbounded-control-store", action="store_true",
+                   help="role etcd: accept a control store started with the launcher's short-run retention")
     w.add_argument("--urls", default="")
     w.add_argument("--url", default="")
     w.add_argument("--trust-root-sha256", default="")
     w.add_argument("--tls-ca-sha256", default="")
     w.add_argument("--validators", default="val-00,val-01,val-02")
+    w.add_argument("--not-before", default="", help="role term-grants: an earlier term_status.json; every fragment must have the same home and no lower term")
     w.add_argument("--slots", type=int, default=4)
     w.add_argument("--host-dir", default="owner_host_0")
     w.add_argument("--ready-count", type=int, default=1,
@@ -1219,7 +1760,13 @@ def main(argv=None) -> int:
     cf = sub.add_parser("check-folds")
     cf.add_argument("--work-dir", required=True)
     cf.add_argument("--learner-work", action="append", default=[])
-    cf.add_argument("--fold-threads", type=int, default=4, help="the owner host's --threads (the document starts it with 4)")
+    cf.add_argument("--fold-threads", type=int, default=4,
+                    help="the owner host's --threads (the document starts it with 4); not used when the expert profile seals the count")
+    cf.add_argument("--library-lanes", default="measure",
+                    help="the order in which the OWNER HOSTS' tensor library adds (the fold's clip norm and scale mean): "
+                         "`measure` (default) takes this machine's, right when this runs on an owner host or the same "
+                         "build; else the count `prodshape_ctl.py library-order` prints on an owner host")
+    sub.add_parser("library-order")
     cf.add_argument("--out", default="")
 
     m = sub.add_parser("summary")
@@ -1229,12 +1776,18 @@ def main(argv=None) -> int:
 
     pr = sub.add_parser("policy-readback")
     pr.add_argument("--work-dir", required=True)
+    pr.add_argument("--proof-only-key", action="append", default=[],
+                    help="a key this run seals on purpose although the table holds it proof-only (a variant of the "
+                         "document): the read-back then expects the proof marker and that key's refusal, by name")
 
     x = sub.add_parser("stop")
     x.add_argument("--work-dir", required=True)
     x.add_argument("--all", action="store_true")
     x.add_argument("--keep-pid-file", action="store_true")
     x.add_argument("names", nargs="*")
+
+    sl = sub.add_parser("stop-learner")
+    sl.add_argument("--learner-work", required=True)
 
     def role_flags(p):
         p.add_argument("role", help=ROLE_HELP)
@@ -1243,8 +1796,22 @@ def main(argv=None) -> int:
         p.add_argument("--host-a", default="127.0.0.1", help="address of the host with the relays, corpus origin and coordinator")
         p.add_argument("--etcd", default="", help="path of the etcd binary (role etcd)")
         p.add_argument("--voter-host", default="127.0.0.1", help="address the control store voters listen on (role etcd)")
+        p.add_argument("--etcd-snapshot-count", type=int, default=None,
+                       help=f"role etcd: a raft snapshot every N entries (default {PRODSHAPE_ETCD_SNAPSHOT_COUNT})")
+        p.add_argument("--etcd-max-wals", type=int, default=None,
+                       help=f"role etcd: write-ahead log files kept at least (default {PRODSHAPE_ETCD_MAX_WALS})")
+        p.add_argument("--etcd-auto-compaction-retention", default=None,
+                       help=f"role etcd: history kept, a duration (default {PRODSHAPE_ETCD_COMPACTION_RETENTION})")
         p.add_argument("--validators", type=int, default=3, help="number of admission signers (role admission-coordinator)")
-        p.add_argument("--reference-backend", default="spark", choices=("synthetic", "spark", "mlx"))
+        p.add_argument("--reference-backend", default="spark", choices=("synthetic", "native_cpu", "spark", "mlx"))
+        p.add_argument("--cidx-max-bytes", type=int, default=None,
+                       help="cap of the corpus origin's on-disk index cache in bytes (role canon-origin; default: the server's own, 40 GiB)")
+        p.add_argument("--validator-ids", default="",
+                       help="role admission-coordinator: exactly these validators' signers (a comma list), in place of "
+                            "the first --validators ones")
+        p.add_argument("--moved", action="store_true",
+                       help="role term-signer: start it at its second address WITHOUT the record file it had (a "
+                            "validator host replaced); it recovers its floors from the other validators")
 
     st = sub.add_parser("start")
     role_flags(st)
@@ -1258,7 +1825,8 @@ def main(argv=None) -> int:
     return {"start": _cmd_start, "doc-commands": _cmd_doc_commands, "policy-readback": _cmd_policy_readback, "restart": _cmd_restart, "owner-host-key": _cmd_owner_host_key, "template": _cmd_template, "offhost-keys": _cmd_offhost_keys, "cpu-inputs": _cmd_cpu_inputs,
             "pins": _cmd_pins, "sync": _cmd_sync, "wait": _cmd_wait, "summary": _cmd_summary,
             "wait-expert-lane": _cmd_wait_expert_lane, "check-folds": _cmd_check_folds,
-            "stop": _cmd_stop}[a.cmd](a)
+            "library-order": _cmd_library_order,
+            "stop": _cmd_stop, "stop-learner": _cmd_stop_learner}[a.cmd](a)
 
 
 if __name__ == "__main__":

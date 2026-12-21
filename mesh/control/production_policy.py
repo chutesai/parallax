@@ -22,6 +22,7 @@ import re
 from collections.abc import Iterable, Mapping
 import hashlib
 import inspect
+import json
 import logging
 import math
 import os
@@ -37,6 +38,7 @@ from mesh.control import (
     trunk_authority as TA,
     trunk_outage as TO,
     update_guards as UG,
+    wide_area as _WA,
 )
 from mesh.runtime.backbone import trunk_egress as TE
 from mesh.runtime.trunk_syncer import compact as _trunk_compact, dist as _trunk_dist, zblob
@@ -351,6 +353,7 @@ _PREPARE_ALLOWED_FLAGS = (
     "cidx_cache_dir",
     "block_server_urls",
     "tls_san_ips",
+    "per_host_certs_json",
     "mix_weights_json",
     "signed_mix_weights",
     "stage_tokens",
@@ -365,6 +368,7 @@ _PREPARE_ALLOWED_FLAGS = (
     "open_admission_require_attestation",
     "open_admission_max_nodes",
     "open_admission_class_limits",
+    "open_admission_class_min_available_gib",
     "class_template_classes",
     "shard_tokens",
     "lr_warmup_tokens",
@@ -453,7 +457,64 @@ UG_PRODUCTION_CALIBRATION_RANGES: dict[str, tuple[int, int]] = {
     "max_elem_abs_ppm": (1_000_000, 250_000_000),
     "max_expert_factor_abs_ppm": (100_000, 50_000_000),
     "grant_record_retention_tokens": (1_000_000, 10**14),
+    "physical_window_steps": (1, 4096),
 }
+
+# The calibration rule keys of an internal lane (design ruling of 2026-12-19): REQUIRED in production.
+# The boolean keys (UG.GUARD_PRODUCTION_PINNED_RULE_KEYS) are part of the production profile and pinned True,
+# each refused by its own name when left out or sealed off. physical_window_steps is a per-shape calibration
+# key in UG_PRODUCTION_CALIBRATION_RANGES above (REQUIRED in 1..4096; 0 = "no window" is refused).
+UG_PRODUCTION_REQUIRED_RULE_KEYS: tuple[str, ...] = tuple(UG.GUARD_PRODUCTION_PINNED_RULE_KEYS)
+_UG_REQUIRED_RULE_KEY_REASON = (
+    "design ruling of 2026-12-19 (an internal lane): REQUIRED True in production; the calibration of the "
+    "update guards to a real learner. The first production run on hardware (a hardware run) was sealed without it "
+    "and its one honest learner was refused, quarantined and recommended for revocation; a proof run is not "
+    "asked for it and, without the key, runs the rule before the key"
+)
+_UG_PHYSICAL_WINDOW_REASON = (
+    "design ruling of 2026-12-19 (an internal lane): REQUIRED per-shape calibration key within 1..4096 "
+    "(the learner's fragment period: an offer cites one grant and carries the learner's whole window, so the "
+    "physical norm bound counts at least this many steps); a launch seals the value of its shape's "
+    "calibration record (ops/launch/fine3/guard_calibration/<shape>.json)"
+)
+
+# The calibration record of a SHAPE (a product file, one per shape): the per-shape update_guards keys a
+# production launch seals, measured on recorded honest offers at that shape (RUN_PRODUCTION_SHAPE.md, "How a
+# calibration record is made"). A production prepare and finalize hold the template to the record of the
+# shape it names: no record, no production launch of that shape.
+GUARD_CALIBRATION_DIR: Path = Path(__file__).resolve().parents[2] / "ops" / "launch" / "fine3" / "guard_calibration"
+# sealed key -> "equal": the template seals exactly the record's value; "at_least": never below it
+GUARD_CALIBRATION_RECORD_KEYS: dict[str, str] = {
+    "norm_prior_avg_ppm": "equal",
+    "norm_prior_rda_ppm": "equal",
+    "physical_window_steps": "equal",
+    "physical_inner_lr_ppm": "at_least",
+}
+# The scope of a record (design ruling of 2026-12-19). "reviewed": any production run. "provisional": only
+# a run whose template names the record's digest (template key guard_calibration_record_sha256: the sha256 of
+# the record file) and that does not admit learners beyond the operator's own: the run whose purpose is to
+# extend the record. NOTHING a run seals can say "only these participant keys": production requires open
+# admission and forbids pre-sealed identities. The strictest sealed thing that exists is asked instead:
+# open_admission.require_attestation true (the admission signers admit only what their attestation check
+# passes) and open_admission.max_nodes at most GUARD_PROVISIONAL_MAX_NODES. Who is admitted inside that
+# bound is still decided by the operator's validators at run time, not by the seal.
+GUARD_CALIBRATION_SCOPES: tuple[str, ...] = ("provisional", "reviewed")
+GUARD_CALIBRATION_DIGEST_KEY = "guard_calibration_record_sha256"
+GUARD_PROVISIONAL_MAX_NODES = 16
+# The same digest as a SEALED FIELD of the run object (design ruling 3 with design ruling, the
+# integration lane's item): update_guards.calibration_record_sha256, sealed by the template command beside the
+# values it vouches for. REQUIRED in production together with the calibration keys. Every process that judges a
+# sealed production run object (`enforce_run_object_policy`) reads it and holds the block to the record of that
+# digest and to the record's scope; no file path and no environment variable names the record.
+UG_CALIBRATION_RECORD_KEY = UG.CALIBRATION_RECORD_KEY
+_UG_CALIBRATION_RECORD_REASON = (
+    "design rulings 1 and 3 with design ruling: REQUIRED in production together with the calibration "
+    "keys: the sha256 of the guard calibration record (ops/launch/fine3/guard_calibration/<shape>.json) the "
+    "block's priors, window and physical rate were sealed from, 64 lowercase hex; a production run object is "
+    "held to the record of that digest (its values, and its scope: a provisional record at most 16 nodes) and a "
+    "digest no record has is refused; absent on a run that is not production: no record is named and nothing "
+    "changes"
+)
 
 # Trunk aggregation modes no run may seal (update_guards.validate_policy refuses them for every run): a home
 # must always be movable, a guarded trunk round is replayed from the numbers pinned in its record, and these
@@ -468,6 +529,54 @@ _UG_AGGREGATION_MODE_REASON = (
 
 _UG_FORBIDDEN_KEYS = ("allow_unauthenticated_anchor_reset",)
 _UG_PROFILE_META_KEYS = ("profile",)
+# Sealed only on a proof run (design ruling 5 of design ruling).
+_UG_PROOF_ONLY_KEYS = ("ledger_clock_bound_ms", "reference_verdicts")
+_UG_REFERENCE_VERDICTS_REASON = (
+    "design ruling 1 (design ruling): PROOF-ONLY until the reference machine signs its verdicts and the "
+    "home names them in its records (only the checkers' side exists); REQUIRED before a public run that seals "
+    "a reference machine, so that no reference strike is taken on a home's word"
+)
+_UG_LEDGER_CLOCK_BOUND_REASON = (
+    "design ruling 5 (design ruling): PROOF-ONLY. With it the independent checkers hold the recorded "
+    "ledger's time against the times the learners signed, so a home cannot erase or prolong a quarantine by "
+    "moving its own clock unseen. It has sealed no real run: no bound has been measured against the clocks "
+    "of real learners, and a bound too tight reports an honest home"
+)
+
+# Spot validation of the math (update_guards.spot_*; mesh/guards/spot_validator.py): PROOF-ONLY. A production
+# run that seals any of them is refused by the key's own name. What would make them REQUIRED is in the reason.
+_UG_SPOT_PROOF_ONLY_KEYS: tuple[str, ...] = tuple(sorted(UG.SPOT_KEYS))
+_UG_SPOT_PROOF_ONLY_REASON = (
+    "an internal lane: spot validation of the math by the operator's trusted machines; proof-only: proven with real "
+    "processes for the simulator's deterministic learner only (spot_exact). REQUIRED once (1) a replay backend "
+    "for the native learner exists that reproduces a real offer from recorded inputs (the learner's optimizer "
+    "state, installed fragment and expert versions and batch timeline are in no record today), (2) the honest "
+    "spread of the statistic is measured on real GB10 kernels and between a Mac learner and a Spark replay and "
+    "the tolerances are sealed from it, and (3) the relays' retained offers are readable by the spot validator "
+    "for as long as a sampled unit waits (TRUST_SPOT.md)"
+)
+
+# The debt-lane cap for contributors whose attestation class is not a hardware class
+# (update_guards.debt_weight_unattested_ppm): PROOF-ONLY. A production run that seals it is refused by the
+# key's own name, at any value. What would make it sealable in production is in the reason.
+_UG_DEBT_CAP_PROOF_ONLY_KEYS: tuple[str, ...] = tuple(sorted(UG.DEBT_CAP_KEYS))
+_UG_DEBT_CAP_PROOF_ONLY_REASON = (
+    "an internal lane: parts per million kept of the DEBT lane of an accepted trunk contributor whose attestation "
+    "class is not a hardware class (absent = 1000000 = no cap); the record names every capped contributor "
+    "and both independent checkers recompute who must be capped. Proof-only: it needs run.attestation, which "
+    "is itself proof-only; it is proven on a real home with a class table, not with admission records of a "
+    "real fleet; and a capped learner still drops the share of its debt the record says was applied "
+    "(s_debt), although the home merged only ppm / 1e6 of it. REQUIRED once attestation is production, the "
+    "learner carries what was not credited, and the value is sealed from a measured run"
+)
+
+_UG_SMALL_COHORT_REF_PROOF_ONLY_KEYS: tuple[str, ...] = tuple(sorted(UG.SMALL_COHORT_REF_KEYS))
+_UG_SMALL_COHORT_REF_PROOF_ONLY_REASON = (
+    "an internal lane: synchronous pre-merge reference-worker screen for small cohorts (1..N offers), checking "
+    "direction and scale against the reference worker's same-window update (or held-out loss probe fallback) "
+    "before merging. Proof-only until a real hardware reference backend (spark/mlx) is implemented and "
+    "calibrated on hardware rounds"
+)
 
 _UG_PROFILE_PINNED_KEYS = tuple(
     sorted(
@@ -475,10 +584,61 @@ _UG_PROFILE_PINNED_KEYS = tuple(
         - set(UG_PRODUCTION_CALIBRATION_RANGES)
         - set(_UG_FORBIDDEN_KEYS)
         - set(_UG_PROFILE_META_KEYS)
+        - set(_UG_PROOF_ONLY_KEYS)
+        - set(_UG_SPOT_PROOF_ONLY_KEYS)
+        - set(_UG_DEBT_CAP_PROOF_ONLY_KEYS)
+        - set(_UG_SMALL_COHORT_REF_PROOF_ONLY_KEYS)
+        - {UG.CALIBRATION_RECORD_KEY}      # a name, not a rule of the profile: its own REQUIRED row
     )
 )
 
 _TRANSPORT_SECURITY_REQUIRED_KEYS = ("v", "tls_required", "run_ca_sha256", "mtls_control")
+# What the sealed mtls_control=True is enforced to mean (TRUST_PQ.md, "mtls_control: what it covers").
+_TRANSPORT_SECURITY_MTLS_CONTROL_REASON = (
+    "public production requires mtls_control=True: mutual TLS on the links between trusted nodes. Enforced: "
+    "(1) control store: a voter is not started without client certificate authentication on its client and peer "
+    "ports, and a client without a run CA certificate is refused before it dials; (2) validator signers accept "
+    "only a caller whose run CA certificate has the admission coordinator's role, and the coordinator must "
+    "present it; (3) relay methods only homes and relays call need a run CA certificate of a trusted role, "
+    "checked before the signed statement, ONLY where transport_security.control_port_offset is sealed (gRPC "
+    "cannot ask for a certificate on the port learners use). Learners hold no certificate: their calls are "
+    "authenticated per request by signatures and an admission record"
+)
+# The second gRPC port that requires a run CA client certificate (distance from the public port).
+_TRANSPORT_SECURITY_CONTROL_PORT_KEYS = ("control_port_offset",)
+_TRANSPORT_SECURITY_CONTROL_PORT_REASON = (
+    "second gRPC port per server that requires a run CA client certificate, and certificate roles on the "
+    "trusted-only relay methods: proven with real processes on a relay-shaped server, not yet in a whole "
+    "production-shape run (relay worker processes do not open the port; firewall rules and the run document do "
+    "not name it); becomes ALLOWED when such a run passes with it sealed, REQUIRED when the relay's trusted-only "
+    "methods must not rest on signed statements alone"
+)
+# Hybrid post-quantum key exchange on every TLS link: off | preferred | required.
+_TRANSPORT_SECURITY_PROOF_ONLY_KEYS = ("pq_kex",)
+# Epoch content keys (mesh/control/content_keys.py): blobs sealed once, key released by k of n validators.
+_TRANSPORT_SECURITY_CONTENT_KEYS = (
+    "content_keys", "content_key_threshold", "content_key_dealers", "content_key_publishers", "content_key_auditors",
+    "content_key_gateways",
+)
+_TRANSPORT_SECURITY_CONTENT_KEYS_REASON = (
+    "epoch content keys with k-of-n release, sealed at the relay's serving edge: relays serve readers that are "
+    "not a proven relay or home sealed envelopes on the trunk reads (version blobs, absolutes, blobs by id); the "
+    "validators' share holders live in the admission signers and the coordinator is the gateway. The ALLOWED "
+    "condition is NOT met: the expert lane (SyncExperts, FetchBundle, keyframes) still serves learners "
+    "plaintext, the genesis export and a learner's own checkpoints are plaintext, the release pins "
+    "(cryptography >= 48, PyCryptodome) are not in the release, relay worker processes and the synthetic "
+    "learner backend are not wired, and the only whole-fleet run is a one-machine proof run. Becomes ALLOWED "
+    "when the expert lane serves envelopes too and a production-shape run on the release's own pins publishes, "
+    "installs and checks with the key sealed; REQUIRED when content confidentiality against non-admitted "
+    "parties is a launch requirement"
+)
+_TRANSPORT_SECURITY_PQ_KEX_REASON = (
+    "hybrid post-quantum key exchange (TLS 1.3 X25519MLKEM768) on every link: proven with real processes but the "
+    "production runtime pins (CPython >= 3.15 on OpenSSL >= 3.5, a gRPC that negotiates the group, control store "
+    "built with Go >= 1.24) are not in the release yet; becomes ALLOWED when the release ships those pins and a "
+    "production-shape run passes with it sealed, REQUIRED when harvest-now-decrypt-later is in the threat model "
+    "of a public launch and no supported peer is classical-only"
+)
 
 _RELAY_TIER_POLICY_REQUIRED_KEYS = ("v", "relay_count", "classed_admission")
 _RELAY_TIER_POLICY_ALLOWED_KEYS = (
@@ -493,6 +653,8 @@ _RELAY_TIER_POLICY_ALLOWED_KEYS = (
     "signed_bootstrap",
     "genesis_relays_ordinary",
     "services_archive_prune_retain_revs",
+    "grants_archive_prune_retain_revs",
+    "grants_terminal_prune_retain_revs",
 )
 # Design ruling: REQUIRED on every production run. relay_session_recovery: a running
 # relay whose session lapsed takes a new one (it was PROOF-ONLY: on the hardware its absence left two of three
@@ -513,6 +675,25 @@ _RELAY_TIER_POLICY_RECOVERY_REQUIRED_ROWS: dict[str, str] = {
 }
 RELAY_AUTHORITY_LOSS_EXIT_PRODUCTION_BOUNDS: tuple[int, int] = (30, 86400)
 _SIGNED_BOOTSTRAP_ALLOWED_KEYS = ("v", "period_s", "lifetime_s")
+# relay_tier_policy.blackout_reentry (mesh/control/blackout_quorum.py): re-entry after a control store stall
+# without the root key: the operator's record for the manual one, the validators' quorum for an outage up
+# to max_outage_s. ALLOWED now; to be REQUIRED once one production run on hardware has re-entered by the
+# validators with the proof-only --auto-resume off (unpublished engineering notes): until it is sealed a production run
+# stands still after ANY store stall longer than timing.T_stale until a person uses the root key.
+_BLACKOUT_REENTRY_ALLOWED_KEYS = ("v", "max_outage_s", "max_per_day")
+# relay_tier_policy.store_recovery (mesh/control/store_recovery.py): the control store after the loss of the
+# host that carried all its voters: one non-voting standby member the heads leader sets aside, and the
+# operator's signed statement for a store restored from it. PROOF-ONLY until the coordinator rules.
+_STORE_RECOVERY_ALLOWED_KEYS = ("v", "standby_peer_urls", "max_lost_heads")
+_STORE_RECOVERY_ALLOWED_REASON = (
+    "store lane: the control store's non-voting standby and the operator's statement for a store restored after "
+    "the loss of the voters' host (mesh/control/store_recovery.py). design ruling 1: proof-only at merge, "
+    "ALLOWED when the integration lane has repeated the 256 recovery run and the 256 attack run on its own tree. "
+    "Proven on the shared host with emulated regions, on no real host or link. The ruling also says REQUIRED "
+    "when the voters share a host: no sealed key says where a run's voters are, so this table does not require "
+    "the block and the launch checklist asks it of the run (go_no_go.py invited.10). A sealed block must pass "
+    "its own validator and name a standby member"
+)
 _RELAY_TIER_POLICY_OWNER_ALLOWED_KEYS = ("unverified_per_address",)
 _RELAY_TIER_POLICY_PROOF_ONLY_KEYS = (
     "head_sections",
@@ -521,12 +702,48 @@ _RELAY_TIER_POLICY_PROOF_ONLY_KEYS = (
     "grant_shard_balance",
     "head_publication",
     "request_line",
+    "relay_capacity",
+)
+# A relay's discovery sidecar serves peers outside the relay set by the admitted set its relay pushes.
+_RELAY_TIER_POLICY_SIDECAR_ADMISSION_GATE_REASON = (
+    "the relay's discovery sidecar serves a peer that is neither in the relay set nor in the admitted set its "
+    "relay pushes only the first-contact documents, inside a per-connection budget, and refuses the rest by name "
+    "(REFUSED_NOT_ADMITTED); proven with real processes against a separate unadmitted client, but no relay "
+    "passes its verified sessions as the admitted source yet; becomes ALLOWED when the relay runtime supplies "
+    "that source and a production-shape run passes with the key sealed, REQUIRED before anyone outside the "
+    "operator is invited to join"
 )
 _HEAD_SECTIONS_PROOF_ONLY_KEYS = ("v", "full_every", "batched_inventory")
 _PURE_MEMO_PROOF_ONLY_KEYS = ("v", "signatures")
 _GRANT_SHARD_BALANCE_PROOF_ONLY_KEYS = ("v", "settle_s", "lease_ttl_s")
 _HEAD_PUBLICATION_PROOF_ONLY_KEYS = ("v", "store_priority", "fresh_first_s")
 _REQUEST_LINE_PROOF_ONLY_KEYS = ("v", "trunk_reads_outside_the_line")
+_RELAY_CAPACITY_PROOF_ONLY_KEYS = ("v", "native_encoder", "native_encoder_sha256", "shard_follower_poll_ms", "shard_leader_tick_ms", "mirror_pull_min_ms", "switch_interval_us",
+                                   "store_deadline_watch", "worker_health_probe_ms",
+                                   "forward_close_grace_ms")
+# relay_tier_policy.wide_area (mesh/control/wide_area.py) and its sub-rows: PROOF-ONLY at merge, ALLOWED since both
+# rungs of design ruling 2 passed on the merged tree. Not REQUIRED by this table: the ruling requires
+# the block only of a run that admits learners outside the trusted hosts' own regions, which no sealed key
+# states; the launch checklist asks it at the invited stage (ops/launch/fine3/go_no_go.py, invited.9).
+# The store lane's two later fields of the block (the grant queue bound and the admission readers' reads, for
+# a layout with control store voters in three regions) were sealed by neither rung: PROOF-ONLY rows of their
+# own (the lane's request 4; not ruled). A production run object that seals either is refused by its name.
+_WIDE_AREA_PROOF_ONLY_KEYS = ("grant_queue_ms", "anchor_reads_together")
+_WIDE_AREA_PROOF_ONLY_REASON = (
+    "store lane: fields of relay_tier_policy.wide_area for control store voters in three regions "
+    "(mesh/control/wide_area.py); sealed by neither rung of design ruling 2 and proven at 256 learners "
+    "on the shared host with emulated regions only: proof-only until the coordinator rules"
+)
+_WIDE_AREA_ALLOWED_KEYS = tuple(k for k in _WA.KEYS if k not in _WIDE_AREA_PROOF_ONLY_KEYS)
+_WIDE_AREA_ALLOWED_REASON = (
+    "latency lane: time limits for links that cross regions and home internet (mesh/control/wide_area.py). "
+    "design ruling 2: proof-only at merge, ALLOWED when the bar rung (n256_wa_b) and the nearest-relay "
+    "rung (n256_near) pass on the merged tree; both passed on the merged tree 69b3613d7 on 2026-12-19, all seven "
+    "checks each (an unpublished measurement; runs 69b3613d7_n256_wa_b and 69b3613d7_n256_near). "
+    "Measured in the simulator behind a delay proxy on every link, not on real wide area links. A production "
+    "run may seal the block or leave it out; a sealed block must pass the block's own validator. The checklist "
+    "asks for it of any run that admits learners outside the trusted hosts' own regions (go_no_go.py invited.9)"
+)
 
 QUORUM_HOLD_MAX_PRODUCTION_S = 300.0
 
@@ -578,11 +795,20 @@ _OUTAGE_ALLOWED_KEYS = (
     # outside time query gave no measurement; the trunk client's protocol check by a strict majority of
     # its endpoints). Learner side only. Allowed: a run that does not seal it starts as before.
     "start_relay_majority",
+    # The killed heads leader (fifteenth integration shift, helper "heads"). Relay side only; meant to be sealed
+    # TOGETHER (the proof sealed both in every run; neither was proved alone).
+    # heads_orphan_import changes which predecessor a snapshot import is checked against in one state (a row no
+    # head cites, whose bytes the leader does not hold).
+    # heads_journal_resume: a head resumed from the publisher's journal reads the policy objects of its inputs
+    # from the journal's closure; a journaled head that was never committed and is past the staleness bound is
+    # built again; a journal whose head is below the committed head is removed before anything of it is signed;
+    # a heads leader whose own session rows are gone or replaced releases its lease at once.
+    # ALLOWED on the proof of an unpublished measurement/ (the fourteenth shift's ten assertions with real
+    # processes, both keys sealed: PROOF.md there has the counts). Were proof-only until then.
+    "heads_orphan_import",
+    "heads_journal_resume",
 )
-# heads_orphan_import changes which predecessor a snapshot import is checked against in one state (a row no
-# head cites, whose bytes the leader does not hold). Proof-only until the rule has been reviewed: a
-# production run can seal the give-up above and cannot seal this.
-_OUTAGE_PROOF_ONLY_KEYS: tuple[str, ...] = ("heads_orphan_import",)
+_OUTAGE_PROOF_ONLY_KEYS: tuple[str, ...] = ()
 # an internal work item (unpublished engineering notes): learner side only (trunk_syncer/learner.py): the offer generation of a
 # fragment is taken from the homes' signed records, and refused offers show in the learner's health.
 # Design ruling: REQUIRED True on every production run.
@@ -712,6 +938,23 @@ _EXPERT_LANE_ENV_PROFILE_KEYS = (
     "MESH_TERNARY_LS_REFRESH",
     "MESH_TERNARY_SUPPORT_DECAY",
 )
+# An owner slot's state copied to a standby owner host (mesh/runtime/expert_owner_host_replica.py).
+# Design ruling (design ruling, item G): ALLOWED in production as the design of record and no
+# other: ONE standby a slot and journal records only on the wire (checkpoint cadence 0, sealed in so many
+# words). Values: _check_owner_state_replica_env.
+_EXPERT_LANE_ENV_OWNER_STATE_KEY = "MESH_EVL_OWNER_HOST_REPLICA"
+_EXPERT_LANE_ENV_OWNER_STATE_ACK_KEY = "MESH_EVL_OWNER_HOST_REPLICA_ACK_S"
+_EXPERT_LANE_ENV_OWNER_STATE_CADENCE_KEY = "MESH_EVL_OWNER_HOST_REPLICA_CKPT_EVERY"
+_EXPERT_LANE_ENV_OWNER_STATE_KEYS = (
+    _EXPERT_LANE_ENV_OWNER_STATE_KEY,
+    _EXPERT_LANE_ENV_OWNER_STATE_ACK_KEY,
+    _EXPERT_LANE_ENV_OWNER_STATE_CADENCE_KEY,
+)
+_EXPERT_LANE_ENV_OWNER_STATE_REASON = (
+    "design ruling (design ruling, item G): owner slot state on a standby owner host; a production "
+    "run seals MESH_EVL_OWNER_HOST_REPLICA=1 (one standby) with MESH_EVL_OWNER_HOST_REPLICA_CKPT_EVERY=0 "
+    "(journal records only on the wire) or none of the three keys"
+)
 _EXPERT_LANE_ENV_PROOF_ONLY_KEYS = (
     "MESH_EVL_OWNER_HOST_FOLD_ARITH",      # design ruling: the fold's fixed-order arithmetic, not ready
     "MESH_EVL_OWNER_HOST_WINDOW_TOKENS",
@@ -731,6 +974,17 @@ _EXPERT_LANE_ENV_PROOF_ONLY_KEYS = (
     "MESH_EVL_AGG_COMPLAINT_SETTLE_S",
     "MESH_EVL_AGG_COMPLAINTS_PER_LEARNER",
     "MESH_EVL_AGG_COMPLAINT_BAN_S",
+)
+# The evidence cohort drawn from the validators' signed census of live learners
+# (mesh/runtime/expert_census.py; unpublished engineering notes). Proof-only until it has run at 1,024 simulated
+# learners with a relay death and on the hardware; then MESH_EVL_CENSUS is the candidate to become REQUIRED
+# (a run that seals evidence sampling and neither a census nor a fleet size has every learner send for
+# every expert).
+_EXPERT_LANE_ENV_CENSUS_PROOF_ONLY_KEYS = (
+    "MESH_EVL_CENSUS",
+    "MESH_EVL_CENSUS_EPOCH_S",
+    "MESH_EVL_CENSUS_OVERSAMPLE",
+    "MESH_EVL_CENSUS_REDRAW_EPOCHS",
 )
 _EXPERT_LANE_ENV_PROOF_ONLY_PREFIXES = (
     "MESH_EVL_SWARM_SEED_KEYS_",
@@ -765,6 +1019,7 @@ _OPEN_ADMISSION_ALLOWED_KEYS = (
     "attestation_allowlist_mode",
     "max_nodes",
     "class_limits",
+    "class_min_available_gib",
     "light_heads",
     "direct_open_join",
 )
@@ -801,7 +1056,8 @@ _SEC_PILOT_PROOF_ONLY_ROWS: dict[str, str] = {
     "signed_bootstrap.period_s": "design ruling: sub-key of relay_tier_policy.signed_bootstrap, which stays proof-only",
     "signed_bootstrap.lifetime_s": "design ruling: sub-key of relay_tier_policy.signed_bootstrap, which stays proof-only",
     "relay_tier_policy.genesis_relays_ordinary": "design ruling: genesis relays as ordinary members stays proof-only for the pilot",
-    "relay_tier_policy.services_archive_prune_retain_revs": "lane-real9: the heads service prunes housekeeping-only replay archive pages older than the sealed revisions (they grew by 1,000 an hour on a hardware run); proof-only, no real-hardware run (design ruling: PROOF-ONLY until the hardware soak shows it)",
+    "relay_tier_policy.grants_archive_prune_retain_revs": "an internal lane: the data authority's own housekeeping prunes the grants replay archive pages its own list names housekeeping-only, older than the sealed revisions (the existing pruning could only be switched on by an environment variable; on a hardware run the archive held 4.9 pages for every completed grant and nothing deleted them); proof-only, no real-hardware run (design ruling 2: PROOF-ONLY until a run with a non-empty grants archive shows it pruning, then ALLOWED; the production template does not seal it)",
+    "relay_tier_policy.grants_terminal_prune_retain_revs": "an internal lane: the data authority's housekeeping deletes, older than the sealed revisions, what a grant retired through the replay archive leaves for the replay of old client requests (archive pages with client receipts, grant-results rows), after appending every row to an off-store archive on the relay's disk and syncing it; a client request that old is then answered REFUSED_REPLAY instead of with the saved reply (the grants a learner tier run retires in batches already leave neither); changes no published state and no grant; proof-only, no real-hardware run",
     "legacy_trunk_home.relay_ids": "design ruling: trunk seats by relay key stay proof-only for the pilot",
 }
 
@@ -809,28 +1065,69 @@ _SEC_PILOT_PROOF_ONLY_ROWS: dict[str, str] = {
 # held PROOF-ONLY with the keys above since the security lane's merge and are ALLOWED now.
 _SIGNED_TERMS_ALLOWED_REASON = (
     "design ruling 3: validator-granted trunk terms are ALLOWED in production (held "
-    "proof-only since design ruling); the pilot may seal it or not; REQUIRED before any outside learner is "
-    "invited (open item, no mode for it yet)"
+    "proof-only since design ruling). design ruling 1 (design ruling 2026-12-18: signed terms before "
+    "outsiders): the row stays ALLOWED and the key is REQUIRED before any outside learner is invited, which the "
+    "table reads as: on a production run whose admission cap (open_admission.max_nodes) is above "
+    "SIGNED_TERMS_REQUIRED_ABOVE_MAX_NODES"
 )
+
+# design ruling 1. The owner's stages are sizes: 4 to 10 internal nodes, then 20 to 100 invited. A
+# production run that may admit more than this many identities must seal legacy_trunk_home.signed_terms.
+SIGNED_TERMS_REQUIRED_ABOVE_MAX_NODES = 16
+
+
+def signed_terms_required_for(run_or_policy: Any) -> tuple[bool, int]:
+    """(whether a production run with this admission cap must seal ``legacy_trunk_home.signed_terms``, the
+    cap). The cap is the one the coordinator and the validators enforce (``open_admission.max_nodes``, bounded
+    by ``run.max_nodes``); a run that states none can admit up to the code's ceiling, so the key is required."""
+    from mesh.control import open_admission as _OA
+
+    cap = int(_OA.effective_max_nodes(run_or_policy))
+    return cap > SIGNED_TERMS_REQUIRED_ABOVE_MAX_NODES, cap
+
+
+def _require_signed_terms_above_the_cap(run_or_policy: Any, lth: Any, *, where: str, as_system_exit: bool) -> None:
+    required, cap = signed_terms_required_for(run_or_policy)
+    if required and not (isinstance(lth, Mapping) and lth.get("signed_terms") is True):
+        _emit_refusal(
+            "REFUSED_MISSING_REQUIRED_KEY",
+            f"{where}: legacy_trunk_home.signed_terms is REQUIRED when open_admission.max_nodes > "
+            f"{SIGNED_TERMS_REQUIRED_ABOVE_MAX_NODES} (this run's admission cap is {cap}; anyone outside can only "
+            "be invited on a run that seals it: a trunk home then leads a fragment only under a term a quorum of "
+            "the validators granted to its key)",
+            as_system_exit=as_system_exit,
+        )
 
 MIN_PRODUCTION_VALIDATORS = 3
 MIN_PRODUCTION_QUORUM_THRESHOLD = 2
 
 # Other launch_common.py subcommand CLI flags (all 23 commands beyond prepare/finalize)
 _OTHER_LC_SUBCOMMAND_FLAGS: dict[str, tuple[str, ...]] = {
+    # the term authority (sealed legacy_trunk_home.signed_terms): one term signer per validator
+    "term-floor": ("root_pub", "seed_file", "state_file", "term", "trust_root_sha256", "validator_dir", "validator_id", "work_dir"),
+    "term-signer": ("advertise_url", "bind", "port", "root_pub", "seed_file", "state_file", "trust_root_sha256",
+                    "validator_dir", "validator_id", "work_dir"),
+    "term-status": ("json_out", "require_all_fragments", "root_pub", "trust_root_sha256", "work_dir"),
+    # a run that seals validator rotation (proof-only key): the operator's step and a read of the set
+    "validator-rotate": ("add_pubkey_json", "dry_run", "operator_seed_file", "remove", "root_pub", "trust_root_sha256",
+                         "validator_url", "work_dir"),
+    "validator-set": ("json_out", "root_pub", "trust_root_sha256", "work_dir"),
+    # an internal lane: the dealer of epoch content keys (it acts only in a run that seals the proof-only content_keys)
+    "content-key-deal": ("admission_url", "dealer_seed_file", "epoch", "root_pub", "run_object", "tls_ca", "work_dir"),
     "admission-coordinator": (
         "admit_burst", "admit_rate", "allow_legacy_unmarked_run_object", "bind",
         "capability_table", "coordinator_seed_file", "etcd_cluster_id", "etcd_endpoints",
         "max_batch_size", "no_bootstrap_head", "pending_join_ttl_ms", "port", "production",
         "revoke_burst", "revoke_rate", "root_pub", "rpc_timeout_s", "run_object", "state_dir",
+        "tls_ca", "tls_cert", "tls_client_cert", "tls_client_key", "tls_key",
         "trust_root_sha256", "validator_url", "work_dir",
     ),
     "admission-signer": (
         "admit_burst", "admit_rate", "allow_legacy_unmarked_run_object", "bind",
         "etcd_cluster_id", "etcd_endpoints", "joiner_burst", "joiner_rate",
         "pending_join_ttl_ms", "port", "production", "revoke_burst", "revoke_rate",
-        "root_pub", "run_object", "seed_file", "state_file", "trust_root_sha256",
-        "validator_dir", "validator_id", "work_dir",
+        "root_pub", "run_object", "seed_file", "state_file", "tls_ca", "tls_cert", "tls_key",
+        "trust_root_sha256", "validator_dir", "validator_id", "work_dir",
     ),
     "auto-reset-canon-quarantine-halt": ("quarantine_window_ms", "timeout_s", "urls", "work_dir"),
     "canon-quarantine-status": ("work_dir",),
@@ -869,7 +1166,8 @@ _OTHER_LC_SUBCOMMAND_FLAGS: dict[str, tuple[str, ...]] = {
         "seed_file", "state_file", "trust_root_sha256", "validator_dir", "validator_id",
         "work_dir",
     ),
-    "refresh-peers": ("work_dir",),
+    "refresh-peers": ("root_pub", "trust_root_sha256", "work_dir"),
+    "authorize-reentry": ("etcd_endpoints", "operator_key", "root_pub", "trust_root_sha256", "work_dir"),
     "relay-validator": (
         "admission_http_bind", "admission_http_port", "allow_legacy_unmarked_run_object",
         "binding_file", "etcd_endpoints", "listen", "max_window_ms", "min_capacity_slots",
@@ -923,7 +1221,7 @@ _OTHER_LC_PROOF_ONLY_FLAGS: dict[str, str] = {
 
 # production_launch.py CLI subcommand flags
 _PRODUCTION_LAUNCH_SUBCOMMAND_FLAGS: dict[str, tuple[str, ...]] = {
-    "authorize-blackout-resume": ("etcd_endpoints", "root_seed", "skip_peer_refresh", "ttl_s", "work_dir"),
+    "authorize-blackout-resume": ("etcd_endpoints", "root_pub", "root_seed", "skip_peer_refresh", "ttl_s", "work_dir"),
     "backup-keys": ("key_backup_dir", "lr_schedule_json", "nas_mount_point", "rehearsal_allow_same_device_backup", "rehearsal_allow_tmp_path", "work_dir"),
     "namespace-nas-path": ("base_dir", "run_id", "work_dir"),
     "preflight": (
@@ -981,10 +1279,19 @@ _TEMPLATE_DIRECTIVE_KEYS = (
     "template.production_eligible",
     "template.optimized_recipe",
     "template.ordered_reductions",
+    "template.join_transport",
     "template.corpus",
     "template.relay_count",
     "template.shape",
+    "template.guard_calibration_record_sha256",
     "template.learner_peer_key",
+)
+
+
+_ATTESTATION_REASON = (
+    "attestation of learners (classes measured-tpm, enclave-key, software, none; per-class ceilings in the "
+    "merges; renewal; revocation) is proof-only until its approval: the request and its evidence are in "
+    "unpublished engineering notes; which classes a public run admits is the owner's decision"
 )
 
 
@@ -1012,6 +1319,9 @@ def _build_policy_table() -> dict[str, PolicyRow]:
         PolicyRow("run.ownership_epochs", PolicyClass.REQUIRED, "B9: public fleet requires dynamic ownership epochs enabled and backed by validator_quorum so Deliver accepts evidence only for active block owners"),
         PolicyRow("run.scale_profile", PolicyClass.PROOF_ONLY, "scale profiles (scale_1k_v1, scale_1k_v2) have unpassed ladders and stay proof-only"),
         PolicyRow("run.native_kernels", PolicyClass.PROOF_ONLY, "native_kernels had an unexplained oracle divergence and stays proof-only"),
+        PolicyRow("run.attestation", PolicyClass.PROOF_ONLY, _ATTESTATION_REASON, owner_decision=True),
+        PolicyRow("run.learner_protection", PolicyClass.PROOF_ONLY, "sealed learner protection mode, the protection classes whose proofs count and the attestation classes that may receive the per-release library secret; proof-only until a virtualized build of the protection library ships on every learner platform, the per-release secret comes from the release key ceremony, and the production learner (join and training in two processes) is admitted by the process that holds the library session"),
+        PolicyRow("run.release_pins", PolicyClass.PROOF_ONLY, "sealed release public-key pins (k-of-n) and accepted release-manifest digests for consumer artifact verification; proof-only until real release keys exist on n holder machines and attestation binds the manifest digest (RELEASE_LAYOUT.md 3.5)"),
         PolicyRow("run.learner_tier", PolicyClass.REQUIRED, _LEARNER_TIER_REQUIRED_REASON, owner_decision=True),
         PolicyRow("run.cpu_execution", PolicyClass.PROOF_ONLY, "CPU execution profile is non-production only"),
         PolicyRow("run.cpu_ownership", PolicyClass.PROOF_ONLY, "CPU ownership profile is non-production only"),
@@ -1079,18 +1389,26 @@ def _build_policy_table() -> dict[str, PolicyRow]:
         PolicyRow("legacy_trunk_home.router_delta", PolicyClass.PROOF_ONLY, "unproven router delta bandwidth lever; proof-only until hardware proven"),
         PolicyRow("legacy_trunk_home.publication_direct", PolicyClass.PROOF_ONLY, "unproven direct publication bandwidth lever; proof-only until hardware proven"),
         PolicyRow("legacy_trunk_home.publication_grid", PolicyClass.PROOF_ONLY, "design ruling: coarse publication grid (changes every published state); proof-only, no real-hardware run"),
-        PolicyRow("legacy_trunk_home.publication_direct_fallback", PolicyClass.PROOF_ONLY, "lane-bw2: under publication_direct the smaller of the exact delta and the standard blob is published (the published state of a fallback version is the standard one); proof-only, no real-hardware run"),
-        PolicyRow("legacy_trunk_home.router_gate_bf16", PolicyClass.PROOF_ONLY, "lane-bw2: published router gate weights of an fp32 router family are bf16 values (changes every published router state); proof-only, no real-hardware run"),
-        PolicyRow("legacy_trunk_home.relay_mirror_evict", PolicyClass.PROOF_ONLY, "lane-real9: a relay that mirrors a fragment releases the blobs older than its head - keep_blobs (a mirror kept every published blob for ever: a hardware run); proof-only, no real-hardware run (design ruling: PROOF-ONLY until the hardware soak shows it)"),
-        PolicyRow("legacy_trunk_home.offer_send_min_kbps", PolicyClass.ALLOWED, "design ruling: ALLOWED. lane-bw2: the learner's offer send deadline grows with the offer's size (bytes * 8 / this rate, never under the fixed deadline); learner side only, changes no published state"),
-        PolicyRow("legacy_trunk_home.publication_additive", PolicyClass.PROOF_ONLY, "lane-bw2: sparse low-bit additive publication (changes every published state and the blob kind learners install); proof-only, no real-hardware run; design ruling: stays proof-only, and in production it requires the four aggregate bound keys (a proof run is not asked for them)",
+        PolicyRow("legacy_trunk_home.publication_direct_fallback", PolicyClass.PROOF_ONLY, "an internal lane: under publication_direct the smaller of the exact delta and the standard blob is published (the published state of a fallback version is the standard one); proof-only, no real-hardware run"),
+        PolicyRow("legacy_trunk_home.router_gate_bf16", PolicyClass.PROOF_ONLY, "an internal lane: published router gate weights of an fp32 router family are bf16 values (changes every published router state); proof-only, no real-hardware run"),
+        PolicyRow("legacy_trunk_home.relay_mirror_evict", PolicyClass.ALLOWED, "design ruling on an internal lane: ALLOWED. A relay that mirrors a fragment releases the blobs older than its head - keep_blobs and never above the newest absolute it holds (a mirror kept every published blob for ever: a hardware run, a hardware run); relay side only, changes no published state"),
+        PolicyRow("legacy_trunk_home.offers_stay_compact", PolicyClass.PROOF_ONLY, "an internal lane: relays store, copy to other relays and hand to the home an offer frame in the compact coding it was uploaded in (every relay still expands it in memory and makes every check it makes today); the home expands it when it reads it; changes relay storage and relay-to-relay bytes, no published state; proof-only, no real-hardware run"),
+        PolicyRow("legacy_trunk_home.relay_offer_hold_s", PolicyClass.ALLOWED, "an internal lane: a relay keeps an accepted offer that a replicated checkpoint has covered for this many seconds more, out of the home's and the learners' sight, for the independent trunk checker's copy (on a hardware run an offer accepted in the round before a fragment checkpoint was deleted within that round and the check stopped at versions 14 to 16); relay side only, changes no published state; design ruling on an internal lane: ALLOWED"),
+        PolicyRow("legacy_trunk_home.relay_offer_hold_max_mib", PolicyClass.ALLOWED, "an internal lane: the bytes one relay keeps under relay_offer_hold_s at most (the oldest held offers go first when it is passed, with a counter and a log line); sub-key of relay_offer_hold_s; design ruling on an internal lane: ALLOWED",
+                  requires_keys=("legacy_trunk_home.relay_offer_hold_s",)),
+        PolicyRow("legacy_trunk_home.max_retained_records", PolicyClass.ALLOWED, "an internal lane: the version records, checkpoint descriptions and alarm lines a trunk home keeps in memory for each fragment, at most (the home's loop had the cap; only a variable of its environment could set it and unset it is unlimited: a home kept every record of its process's life); at least 64; design ruling on an internal lane: ALLOWED"),
+        PolicyRow("legacy_trunk_home.max_seen_offers", PolicyClass.ALLOWED, "an internal lane: the offer ids a trunk home remembers for deduplication, at most, oldest first out (unset the ledger is unlimited unless fold_at_intake is sealed); at least 4096; design ruling on an internal lane: ALLOWED"),
+        PolicyRow("legacy_trunk_home.guard_windows_live_only", PolicyClass.ALLOWED, "design ruling on an internal lane (design ruling 2): ALLOWED and sealed true by the production template. an internal lane: a fragment's checkpoint carries, of the redundant-assignment validator's pending and disputed windows, only that fragment's own, of the pending ones only those its version has not passed (a window key names its fragment and version: a passed one can never be compared), each sketch as float32 bytes; the home forgets the passed windows (without the key every fragment checkpoint carries the home's whole list as decimal text: 2.0 MB a fragment on a hardware run, 7.4 MB at its cap); changes the checkpoint description a successor home reads, no published state"),
+        PolicyRow("legacy_trunk_home.offer_send_min_kbps", PolicyClass.ALLOWED, "design ruling: ALLOWED. an internal lane: the learner's offer send deadline grows with the offer's size (bytes * 8 / this rate, never under the fixed deadline); learner side only, changes no published state"),
+        PolicyRow("legacy_trunk_home.publication_additive", PolicyClass.PROOF_ONLY, "an internal lane: sparse low-bit additive publication (changes every published state and the blob kind learners install); proof-only, no real-hardware run; design ruling: stays proof-only, and in production it requires the four aggregate bound keys (a proof run is not asked for them)",
                   requires_keys=tuple(f"legacy_trunk_home.{_k}" for _k in PUBLICATION_ADDITIVE_REQUIRED_BOUND_KEYS)),
-        PolicyRow("legacy_trunk_home.max_aggregate_rms_ppb", PolicyClass.ALLOWED, "lane-sec5: the home's bound on the root mean square of what one published version displaces, sealed (parts per billion); sealed with the other three aggregate bound keys or not at all; the home then takes it from the verified run object, never from a bounds file or a runtime change, and a checker derives the remainder release of an additive version from it" + _AGGREGATE_BOUND_REQUIRED_WITH_ADDITIVE),
-        PolicyRow("legacy_trunk_home.max_aggregate_abs_ppb", PolicyClass.ALLOWED, "lane-sec5: the home's bound on the largest change of one value in a published version, sealed (parts per billion); see max_aggregate_rms_ppb" + _AGGREGATE_BOUND_REQUIRED_WITH_ADDITIVE),
-        PolicyRow("legacy_trunk_home.max_cumulative_rms_ppb", PolicyClass.ALLOWED, "lane-sec5: the home's bound on the sum of the root mean squares of the last cumulative_window versions, sealed (parts per billion); see max_aggregate_rms_ppb" + _AGGREGATE_BOUND_REQUIRED_WITH_ADDITIVE),
-        PolicyRow("legacy_trunk_home.cumulative_window", PolicyClass.ALLOWED, "lane-sec5: the number of versions the cumulative bound sums over, sealed; see max_aggregate_rms_ppb" + _AGGREGATE_BOUND_REQUIRED_WITH_ADDITIVE),
+        PolicyRow("legacy_trunk_home.max_aggregate_rms_ppb", PolicyClass.ALLOWED, "an internal lane: the home's bound on the root mean square of what one published version displaces, sealed (parts per billion); sealed with the other three aggregate bound keys or not at all; the home then takes it from the verified run object, never from a bounds file or a runtime change, and a checker derives the remainder release of an additive version from it" + _AGGREGATE_BOUND_REQUIRED_WITH_ADDITIVE),
+        PolicyRow("legacy_trunk_home.max_aggregate_abs_ppb", PolicyClass.ALLOWED, "an internal lane: the home's bound on the largest change of one value in a published version, sealed (parts per billion); see max_aggregate_rms_ppb" + _AGGREGATE_BOUND_REQUIRED_WITH_ADDITIVE),
+        PolicyRow("legacy_trunk_home.max_cumulative_rms_ppb", PolicyClass.ALLOWED, "an internal lane: the home's bound on the sum of the root mean squares of the last cumulative_window versions, sealed (parts per billion); see max_aggregate_rms_ppb" + _AGGREGATE_BOUND_REQUIRED_WITH_ADDITIVE),
+        PolicyRow("legacy_trunk_home.cumulative_window", PolicyClass.ALLOWED, "an internal lane: the number of versions the cumulative bound sums over, sealed; see max_aggregate_rms_ppb" + _AGGREGATE_BOUND_REQUIRED_WITH_ADDITIVE),
         PolicyRow("legacy_trunk_home.halt_resume_pubkey", PolicyClass.REQUIRED, "design ruling 6 (a halted fragment is resumed by a person with a dedicated operator key, never automatically): REQUIRED on a production run; the operator's Ed25519 public key; with it sealed the halt that trips a home's circuit breaker is written into the fragment's record, every home that restarts or takes the fragment over holds it stopped, and only a resume record carrying this key's signature for exactly that halt reopens it (both independent checkers refuse a chain that publishes after such a halt without one); never a home key (refused here) nor the root key (refused by finalize and by a home that was handed the root key); absent (a proof run only): a halted fragment is reopened by a restart or a takeover, as before", owner_decision=True),
-        PolicyRow("legacy_trunk_home.router_additive", PolicyClass.PROOF_ONLY, "lane-bw3: the router fragment's gate weights as a sparse low-bit additive update with a home remainder (changes every published router state and the blob kind learners install); proof-only, no real-hardware run; design ruling: stays proof-only"),
+        PolicyRow("legacy_trunk_home.operator_pause", PolicyClass.ALLOWED, "operations lane (the audit's 2.13: nobody could pause a running fleet): true lets the holder of the operator key (halt_resume_pubkey, which must be sealed with it; no new key role) pause the trunk of the whole run by a signed statement in one control-store row and resume it; every home writes the pause into each fragment's chain as a stop record carrying the operator's signature and opens no round until the operator's signed resume of that record; a learner that installs a verified pause record holds its training step; both independent checkers accept the gap and refuse an unsigned, foreign or replayed pause; ALLOWED: it changes nothing until the operator signs a statement, and it is not REQUIRED because the matrix run does not seal it yet; absent: no pause exists, as before"),
+        PolicyRow("legacy_trunk_home.router_additive", PolicyClass.PROOF_ONLY, "an internal lane: the router fragment's gate weights as a sparse low-bit additive update with a home remainder (changes every published router state and the blob kind learners install); proof-only, no real-hardware run; design ruling: stays proof-only"),
         PolicyRow("legacy_trunk_home.sync_compact", PolicyClass.PROOF_ONLY, "unproven chain compaction bandwidth lever; proof-only until hardware proven"),
         PolicyRow("legacy_trunk_home.dynamic_homes", PolicyClass.PROOF_ONLY, "dynamic home failover/rebalance unreviewed for production", owner_decision=True),
         PolicyRow("legacy_trunk_home.skip_stale_pull", PolicyClass.PROOF_ONLY, "unreviewed for production; bypasses offer_auth_guard on empty payload envelopes"),
@@ -1180,9 +1498,26 @@ def _build_policy_table() -> dict[str, PolicyRow]:
     rows.extend(
         _rows(
             "expert_lane_env",
+            _EXPERT_LANE_ENV_OWNER_STATE_KEYS,
+            PolicyClass.ALLOWED,
+            _EXPERT_LANE_ENV_OWNER_STATE_REASON,
+        )
+    )
+    rows.extend(
+        _rows(
+            "expert_lane_env",
             _EXPERT_LANE_ENV_PROOF_ONLY_KEYS,
             PolicyClass.PROOF_ONLY,
             "design ruling / push-only rule: learner aggregators, learner peers, seed-only expert sharing (pending 2x exact 256 check), mirrors, token-clocked windows, and delta EF stay proof-only",
+        )
+    )
+    rows.extend(
+        _rows(
+            "expert_lane_env",
+            _EXPERT_LANE_ENV_CENSUS_PROOF_ONLY_KEYS,
+            PolicyClass.PROOF_ONLY,
+            "the evidence cohort drawn from the validators' signed learner census (expert_census): proof-only "
+            "until it has run at 1,024 learners with a relay death and on the hardware",
         )
     )
 
@@ -1190,17 +1525,25 @@ def _build_policy_table() -> dict[str, PolicyRow]:
     rows.extend(
         _rows(
             "update_guards",
-            tuple(k for k in _UG_PROFILE_PINNED_KEYS if k not in ("aggregation_mode", "recorded_ledger")),
+            tuple(k for k in _UG_PROFILE_PINNED_KEYS
+                  if k not in ("aggregation_mode", "recorded_ledger") + UG_PRODUCTION_REQUIRED_RULE_KEYS),
             PolicyClass.REQUIRED,
             "public production pins update_guards key to the reviewed public_v2_policy() value",
         )
     )
     rows.append(PolicyRow("update_guards.recorded_ledger", PolicyClass.REQUIRED, _UG_RECORDED_LEDGER_REASON))
+    rows.append(PolicyRow("update_guards.ledger_clock_bound_ms", PolicyClass.PROOF_ONLY, _UG_LEDGER_CLOCK_BOUND_REASON))
+    rows.append(PolicyRow("update_guards.reference_verdicts", PolicyClass.PROOF_ONLY, _UG_REFERENCE_VERDICTS_REASON))
+    rows.extend(_rows("update_guards", _UG_SPOT_PROOF_ONLY_KEYS, PolicyClass.PROOF_ONLY, _UG_SPOT_PROOF_ONLY_REASON))
+    rows.extend(_rows("update_guards", _UG_DEBT_CAP_PROOF_ONLY_KEYS, PolicyClass.PROOF_ONLY, _UG_DEBT_CAP_PROOF_ONLY_REASON))
+    rows.extend(_rows("update_guards", _UG_SMALL_COHORT_REF_PROOF_ONLY_KEYS, PolicyClass.PROOF_ONLY, _UG_SMALL_COHORT_REF_PROOF_ONLY_REASON))
+    rows.extend(_rows("update_guards", UG_PRODUCTION_REQUIRED_RULE_KEYS, PolicyClass.REQUIRED, _UG_REQUIRED_RULE_KEY_REASON))
+    rows.append(PolicyRow(f"update_guards.{UG_CALIBRATION_RECORD_KEY}", PolicyClass.REQUIRED, _UG_CALIBRATION_RECORD_REASON))
     rows.append(PolicyRow("update_guards.aggregation_mode", PolicyClass.REQUIRED, _UG_AGGREGATION_MODE_REASON))
     rows.extend(
         _rows(
             "update_guards",
-            UG_PRODUCTION_CALIBRATION_RANGES.keys(),
+            tuple(k for k in UG_PRODUCTION_CALIBRATION_RANGES if k != "physical_window_steps"),
             PolicyClass.REQUIRED,
             "public production requires per-model update_guards calibration key within reviewed bounds",
         )
@@ -1213,6 +1556,7 @@ def _build_policy_table() -> dict[str, PolicyRow]:
             boolean_off_only=True,
         )
     )
+    rows.append(PolicyRow("update_guards.physical_window_steps", PolicyClass.REQUIRED, _UG_PHYSICAL_WINDOW_REASON))
     rows.extend(
         _rows(
             "update_guards",
@@ -1226,9 +1570,36 @@ def _build_policy_table() -> dict[str, PolicyRow]:
     rows.extend(
         _rows(
             "transport_security",
-            _TRANSPORT_SECURITY_REQUIRED_KEYS,
+            tuple(k for k in _TRANSPORT_SECURITY_REQUIRED_KEYS if k != "mtls_control"),
             PolicyClass.REQUIRED,
             "public production requires v=1, tls_required=True, 32-byte run_ca_sha256, and mtls_control=True",
+        )
+    )
+    rows.extend(
+        _rows("transport_security", ("mtls_control",), PolicyClass.REQUIRED, _TRANSPORT_SECURITY_MTLS_CONTROL_REASON)
+    )
+    rows.extend(
+        _rows(
+            "transport_security",
+            _TRANSPORT_SECURITY_CONTROL_PORT_KEYS,
+            PolicyClass.PROOF_ONLY,
+            _TRANSPORT_SECURITY_CONTROL_PORT_REASON,
+        )
+    )
+    rows.extend(
+        _rows(
+            "transport_security",
+            _TRANSPORT_SECURITY_PROOF_ONLY_KEYS,
+            PolicyClass.PROOF_ONLY,
+            _TRANSPORT_SECURITY_PQ_KEX_REASON,
+        )
+    )
+    rows.extend(
+        _rows(
+            "transport_security",
+            _TRANSPORT_SECURITY_CONTENT_KEYS,
+            PolicyClass.PROOF_ONLY,
+            _TRANSPORT_SECURITY_CONTENT_KEYS_REASON,
         )
     )
 
@@ -1265,6 +1636,14 @@ def _build_policy_table() -> dict[str, PolicyRow]:
             _RELAY_TIER_POLICY_PROOF_ONLY_KEYS,
             PolicyClass.PROOF_ONLY,
             "design ruling: relay worker processes and sectioned head delivery stay proof-only",
+        )
+    )
+    rows.extend(
+        _rows(
+            "relay_tier_policy",
+            ("sidecar_admission_gate",),
+            PolicyClass.PROOF_ONLY,
+            _RELAY_TIER_POLICY_SIDECAR_ADMISSION_GATE_REASON,
         )
     )
     rows.extend(
@@ -1309,10 +1688,43 @@ def _build_policy_table() -> dict[str, PolicyRow]:
     )
     rows.extend(
         _rows(
+            "relay_capacity",
+            _RELAY_CAPACITY_PROOF_ONLY_KEYS,
+            PolicyClass.PROOF_ONLY,
+            "relay capacity lane: sub-keys that take interpreter work out of a relay process stay proof-only until reviewed",
+        )
+    )
+    rows.append(PolicyRow("relay_tier_policy.wide_area", PolicyClass.ALLOWED, _WIDE_AREA_ALLOWED_REASON))
+    rows.extend(_rows("wide_area", _WIDE_AREA_ALLOWED_KEYS, PolicyClass.ALLOWED, _WIDE_AREA_ALLOWED_REASON))
+    rows.extend(_rows("wide_area", _WIDE_AREA_PROOF_ONLY_KEYS, PolicyClass.PROOF_ONLY, _WIDE_AREA_PROOF_ONLY_REASON))
+    rows.append(PolicyRow("relay_tier_policy.store_recovery", PolicyClass.ALLOWED, _STORE_RECOVERY_ALLOWED_REASON))
+    rows.extend(_rows("store_recovery", _STORE_RECOVERY_ALLOWED_KEYS, PolicyClass.ALLOWED, _STORE_RECOVERY_ALLOWED_REASON))
+    rows.extend(
+        _rows(
             "signed_bootstrap",
             _SIGNED_BOOTSTRAP_ALLOWED_KEYS,
             PolicyClass.ALLOWED,
             "host-mobility validator-signed bootstrap record policy (harmless before the sec lane merges)",
+        )
+    )
+    rows.append(
+        PolicyRow(
+            "relay_tier_policy.blackout_reentry",
+            PolicyClass.ALLOWED,
+            "re-entry after a control store stall without the root key: the operator key for the manual one, "
+            "the validators' quorum for a plain outage (ALLOWED now; promote to REQUIRED once a production run "
+            "on hardware has re-entered by the validators: without it any store stall longer than T_stale "
+            "stops the fleet until a person uses the root key)",
+            owner_decision=True,
+        )
+    )
+    rows.extend(
+        _rows(
+            "blackout_reentry",
+            _BLACKOUT_REENTRY_ALLOWED_KEYS,
+            PolicyClass.ALLOWED,
+            "sub-key of relay_tier_policy.blackout_reentry: v; max_outage_s = the longest outage the validators "
+            "authorize by themselves (beyond it the operator decides); max_per_day = re-entries one validator signs in 24 h",
         )
     )
 
@@ -1352,6 +1764,9 @@ def _build_policy_table() -> dict[str, PolicyRow]:
         )
     )
 
+    # ---- nested attestation keys (mesh.control.attestation: classes, ceilings, renewal, release keys) ----
+    from mesh.control import attestation as _ATT
+    rows.extend(_rows("attestation", _ATT.POLICY_KEYS, PolicyClass.PROOF_ONLY, _ATTESTATION_REASON))
     # ---- nested learner_tier keys ----
     rows.extend(
         _rows(
@@ -1407,9 +1822,15 @@ def _build_policy_table() -> dict[str, PolicyRow]:
         PolicyRow("template.production_eligible", PolicyClass.ALLOWED, "template production eligibility declaration"),
         PolicyRow("template.optimized_recipe", PolicyClass.ALLOWED, "template optimized recipe selector"),
         PolicyRow("template.ordered_reductions", PolicyClass.ALLOWED, "template ordered reductions selector"),
+        PolicyRow("template.join_transport", PolicyClass.PROOF_ONLY, "join export transport (sealed as model.join_transport: derived tensors not stored, bank chunks in the mixed coding) is exact and checked against the unchanged manifest, but stays proof-only until one launch-shape cold join per capacity class has passed unpublished engineering notes", owner_decision=True),
         PolicyRow("template.corpus", PolicyClass.ALLOWED, "template corpus layout block"),
         PolicyRow("template.relay_count", PolicyClass.ALLOWED, "template default relay count directive"),
         PolicyRow("template.shape", PolicyClass.ALLOWED, "template model shape identifier"),
+        PolicyRow("template.guard_calibration_record_sha256", PolicyClass.ALLOWED,
+                  "sha256 of the guard calibration record of the template's shape, named by a run that seals a "
+                  "PROVISIONAL record (design ruling of 2026-12-19); checked equal to the record file at "
+                  "prepare and finalize; the template key itself is not carried into the run object: the same "
+                  "digest is sealed in the run object as update_guards.calibration_record_sha256 (REQUIRED)"),
         PolicyRow("template.learner_peer_key", PolicyClass.PROOF_ONLY, "owner push-only rule: MESH_EVL_SWARM* and MESH_EVL_AGG_* keys are proof-only"),
     ])
 
@@ -1443,13 +1864,21 @@ def _build_policy_table() -> dict[str, PolicyRow]:
         PolicyRow("flag.finalize.trunk_max_cohort_per_round", PolicyClass.ALLOWED, "design ruling: the cadence flags are ALLOWED; seals legacy_trunk_home.max_cohort_per_round"),
         PolicyRow("flag.finalize.trunk_fixed_round_clock_s", PolicyClass.ALLOWED, "design ruling: the cadence flags are ALLOWED; seals legacy_trunk_home.fixed_round_clock_s together with the cohort cap (the publication cadence)"),
         PolicyRow("flag.finalize.trunk_home_flag", PolicyClass.ALLOWED, "the flag itself is ALLOWED: each key it names is judged by its own row (offer_send_min_kbps ALLOWED; publication_direct_fallback and router_gate_bf16 PROOF-ONLY, refused with --production)"),
-        PolicyRow("flag.finalize.trunk_publication_additive", PolicyClass.PROOF_ONLY, "lane-bw2: seals legacy_trunk_home.publication_additive, a proof-only key; refused with --production; design ruling: stays proof-only"),
-        PolicyRow("flag.finalize.trunk_router_additive", PolicyClass.PROOF_ONLY, "lane-bw3: seals legacy_trunk_home.router_additive, a proof-only key; refused with --production; design ruling: stays proof-only"),
+        PolicyRow("flag.finalize.trunk_publication_additive", PolicyClass.PROOF_ONLY, "an internal lane: seals legacy_trunk_home.publication_additive, a proof-only key; refused with --production; design ruling: stays proof-only"),
+        PolicyRow("flag.finalize.trunk_router_additive", PolicyClass.PROOF_ONLY, "an internal lane: seals legacy_trunk_home.router_additive, a proof-only key; refused with --production; design ruling: stays proof-only"),
+        PolicyRow("flag.finalize.pq_kex", PolicyClass.PROOF_ONLY, "an internal lane: seals transport_security.pq_kex, a proof-only key; refused with --production"),
+        PolicyRow("flag.finalize.content_keys", PolicyClass.PROOF_ONLY, "an internal lane: seals transport_security.content_keys (relays serve learners sealed envelopes), a proof-only key; refused with --production"),
+        PolicyRow("flag.finalize.content_key_threshold", PolicyClass.PROOF_ONLY, "an internal lane: seals transport_security.content_key_threshold (k of the k-of-n key release), a proof-only key; refused with --production"),
+        PolicyRow("flag.finalize.content_key_dealer", PolicyClass.PROOF_ONLY, "an internal lane: seals transport_security.content_key_dealers, a proof-only key; refused with --production"),
+        PolicyRow("flag.finalize.content_key_auditor", PolicyClass.PROOF_ONLY, "an internal lane: seals transport_security.content_key_auditors, a proof-only key; refused with --production"),
+        PolicyRow("flag.finalize.content_key_gateway", PolicyClass.PROOF_ONLY, "an internal lane: seals transport_security.content_key_gateways, a proof-only key; refused with --production"),
+        PolicyRow("flag.finalize.control_port_offset", PolicyClass.PROOF_ONLY, "an internal lane: seals transport_security.control_port_offset, a proof-only key; refused with --production"),
         PolicyRow("flag.finalize.profile", PolicyClass.PROOF_ONLY, "scale profile ladders have not passed; proof-only"),
         PolicyRow("flag.finalize.proof_run", PolicyClass.PROOF_ONLY, "proof-run flag cannot be combined with --production"),
         PolicyRow("flag.finalize.expected_learners", PolicyClass.PROOF_ONLY, "scale profile sizing flag; proof-only"),
         PolicyRow("flag.finalize.placement", PolicyClass.PROOF_ONLY, "scale profile placement flag (non-default); proof-only"),
         PolicyRow("flag.finalize.native_kernels", PolicyClass.PROOF_ONLY, "native_kernels is proof-only"),
+        PolicyRow("flag.finalize.validator_rotation", PolicyClass.PROOF_ONLY, "seals validator_quorum.rotation, a proof-only key (design ruling / design ruling); refused with --production"),
         PolicyRow("flag.finalize.single_node", PolicyClass.PROOF_ONLY, "single-node template is non-production only"),
         PolicyRow("flag.finalize.clock_judge_offset", PolicyClass.PROOF_ONLY, "clock_judge_offset uses external unauthenticated SNTP; proof-only"),
         PolicyRow("flag.finalize.qual_dir", PolicyClass.PROOF_ONLY, "pre-sealed participant qualification evidence is proof-only on an open fleet"),
@@ -1579,7 +2008,7 @@ def expert_profile_env_keys() -> set[str]:
     for kw in (
         {},
         dict(open_fleet_sparse_fold=True, poll_auth=True, owner_host_slots=4, migrate_evidence_on_takeover=True,
-             ternary_hysteresis=0.1),
+             ternary_hysteresis=0.1, owner_host_fold_lean=True),
     ):
         out |= set(_LEP.scale_1k_expert_lane_config(**kw)["env"])
     return out
@@ -1616,7 +2045,8 @@ def expected_registry_keys(
         keys.add(f"update_guards.{k}")
     for m in UG.UNREPLAYABLE_TRUNK_AGGREGATION_MODES:
         keys.add(f"update_guards.aggregation_mode.{m}")
-    for k in _TRANSPORT_SECURITY_REQUIRED_KEYS:
+    for k in (_TRANSPORT_SECURITY_REQUIRED_KEYS + _TRANSPORT_SECURITY_PROOF_ONLY_KEYS + _TRANSPORT_SECURITY_CONTENT_KEYS
+              + _TRANSPORT_SECURITY_CONTROL_PORT_KEYS):
         keys.add(f"transport_security.{k}")
     for k in schema_relay_tier_policy_keys():
         keys.add(f"relay_tier_policy.{k}")
@@ -1638,8 +2068,16 @@ def expected_registry_keys(
         keys.add(f"head_publication.{k}")
     for k in _REQUEST_LINE_PROOF_ONLY_KEYS:
         keys.add(f"request_line.{k}")
+    for k in _RELAY_CAPACITY_PROOF_ONLY_KEYS:
+        keys.add(f"relay_capacity.{k}")
+    for k in (*_WIDE_AREA_ALLOWED_KEYS, *_WIDE_AREA_PROOF_ONLY_KEYS):
+        keys.add(f"wide_area.{k}")
+    for k in _STORE_RECOVERY_ALLOWED_KEYS:
+        keys.add(f"store_recovery.{k}")
     for k in _SIGNED_BOOTSTRAP_ALLOWED_KEYS:
         keys.add(f"signed_bootstrap.{k}")
+    for k in _BLACKOUT_REENTRY_ALLOWED_KEYS:
+        keys.add(f"blackout_reentry.{k}")
     for k in TO.FIELDS:
         keys.add(f"outage.{k}")
     for k in _DIST_MIRRORS_PROOF_ONLY_KEYS:
@@ -1647,7 +2085,8 @@ def expected_registry_keys(
     for k in _SYNC_COMPACT_PROOF_ONLY_KEYS:
         keys.add(f"sync_compact.{k}")
     for k in (*_EXPERT_LANE_ENV_REQUIRED_KEYS, _EXPERT_LANE_ENV_OWNER_HOST_GENESIS_KEY, *_EXPERT_LANE_ENV_ALLOWED_KEYS,
-              *_EXPERT_LANE_ENV_PROOF_ONLY_KEYS):
+              *_EXPERT_LANE_ENV_OWNER_STATE_KEYS,
+              *_EXPERT_LANE_ENV_PROOF_ONLY_KEYS, *_EXPERT_LANE_ENV_CENSUS_PROOF_ONLY_KEYS):
         keys.add(f"expert_lane_env.{k}")
     for k in expert_profile_env_keys():
         keys.add(f"expert_lane_env.{k}")
@@ -1660,6 +2099,9 @@ def expected_registry_keys(
         keys.add(f"ownership_epochs.{k}")
     for k in (*_OPEN_ADMISSION_REQUIRED_KEYS, *_OPEN_ADMISSION_ALLOWED_KEYS):
         keys.add(f"open_admission.{k}")
+    from mesh.control import attestation as _ATT
+    for k in _ATT.POLICY_KEYS:
+        keys.add(f"attestation.{k}")
     for k in _LEARNER_TIER_REQUIRED_KEYS:
         keys.add(f"learner_tier.{k}")
     for k in (*_VALIDATOR_QUORUM_REQUIRED_KEYS, *_VALIDATOR_QUORUM_ALLOWED_KEYS):
@@ -1719,6 +2161,7 @@ _SEALED_NAMESPACE_PATHS: dict[str, tuple[str, ...]] = {
     "canon_corpus": ("canon_corpus",),
     "transport_security": ("transport_security",),
     "relay_tier_policy": ("relay_tier_policy",),
+    "blackout_reentry": ("relay_tier_policy", "blackout_reentry"),
     "ownership_epochs": ("ownership_epochs",),
     "open_admission": ("open_admission",),
     "learner_tier": ("learner_tier",),
@@ -1792,6 +2235,19 @@ def _emit_refusal(code: str, msg: str, *, as_system_exit: bool) -> None:
     if as_system_exit:
         raise SystemExit(f"{code}: {msg}")
     raise ProductionPolicyError(code, msg)
+
+
+def _refuse_join_transport_in_production(value: Any, *, where: str, as_system_exit: bool) -> None:
+    """template.join_transport / model.join_transport on a production run (the row is PROOF-ONLY)."""
+    if value is None or value == "":
+        return
+    row = classify_key("template.join_transport")
+    if row.policy_class in (PolicyClass.PROOF_ONLY, PolicyClass.FORBIDDEN):
+        _emit_refusal(
+            "REFUSED_PROOF_ONLY_KEY" if row.policy_class == PolicyClass.PROOF_ONLY else "REFUSED_FORBIDDEN_KEY",
+            f"{where}: join_transport is refused with --production ({row.reason})",
+            as_system_exit=as_system_exit,
+        )
 
 
 def _flag_is_set(args: Any, dest: str, *, default_placement: str = "spec_hosts") -> bool:
@@ -1997,6 +2453,51 @@ def _check_limits_production(raw: Any, *, where: str, as_system_exit: bool) -> N
                           as_system_exit=as_system_exit)
 
 
+def _check_owner_state_replica_env(env_map: Mapping[Any, Any], *, where: str, as_system_exit: bool) -> None:
+    """The production rule of the three owner state replication keys (design ruling, item G).
+
+    A key that is PRESENT is judged, whatever its value: the owner host reads ``0`` or an empty string of the
+    main key as "not 1 or 2" or as a dependent key without it, and refuses to start.
+    """
+    main, ack, cadence = (_EXPERT_LANE_ENV_OWNER_STATE_KEY, _EXPERT_LANE_ENV_OWNER_STATE_ACK_KEY,
+                          _EXPERT_LANE_ENV_OWNER_STATE_CADENCE_KEY)
+    sealed = {str(k): str(v if v is not None else "") for k, v in env_map.items() if str(k) in (main, ack, cadence)}
+    if not sealed:
+        return
+    if main not in sealed:
+        dep = sorted(sealed)[0]
+        _emit_refusal(
+            "REFUSED_POLICY",
+            f"{where}: {dep} needs {main} (owner state replication is sealed as {main}=1 with {cadence}=0, or not at all)",
+            as_system_exit=as_system_exit,
+        )
+    if sealed[main] != "1":
+        _emit_refusal(
+            "REFUSED_POLICY",
+            f"{where}: {main} must be 1 in production (got {sealed[main]!r}): one standby a slot is the design of "
+            "record (design ruling 1); leave the three keys out for no replication",
+            as_system_exit=as_system_exit,
+        )
+    if sealed.get(cadence) != "0":
+        got = repr(sealed[cadence]) if cadence in sealed else "not sealed, which the owner host reads as 1"
+        _emit_refusal(
+            "REFUSED_POLICY",
+            f"{where}: {cadence} must be sealed as 0 in production with {main} (got {got}): journal records only "
+            "on the wire; a checkpoint file with every fold is 229 MB a fold to a standby at the launch shape",
+            as_system_exit=as_system_exit,
+        )
+    if ack in sealed:
+        raw = sealed[ack]
+        ok = re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,3})?", raw) is not None and 0.2 <= float(raw) <= 120.0
+        if not ok:
+            _emit_refusal(
+                "REFUSED_POLICY",
+                f"{where}: {ack} must be a plain number of seconds from 0.2 to 120 in production (got {raw!r}): "
+                "how long a publication waits for a standby before the standby leaves the in-sync set",
+                as_system_exit=as_system_exit,
+            )
+
+
 def _check_expert_lane_env(
     env_map: Any,
     *,
@@ -2006,6 +2507,7 @@ def _check_expert_lane_env(
 ) -> None:
     if not production or not isinstance(env_map, Mapping):
         return
+    _check_owner_state_replica_env(env_map, where=where, as_system_exit=as_system_exit)
     for raw_key in sorted(env_map):
         key = str(raw_key)
         val = env_map.get(raw_key)
@@ -2464,6 +2966,270 @@ def _refuse_forbidden_aggregation_mode(ug: Any, *, where: str, as_system_exit: b
         )
 
 
+def schedule_top_lr_ppm(holder: Any) -> int | None:
+    """The highest learning rate of the schedule a template or run object seals, in parts per million
+    (rung_lrs and group_peak_lrs of native_lr_schedule / production_lr_schedule); None when none is sealed
+    or it cannot be read (its own validation says why)."""
+    if not isinstance(holder, Mapping):
+        return None
+    raw = holder.get("native_lr_schedule")
+    if raw is None:
+        raw = holder.get("production_lr_schedule")
+    if not isinstance(raw, Mapping):
+        return None
+    vals: list[float] = []
+    try:
+        for x in raw.get("rung_lrs") or ():
+            vals.append(float(x))
+        peaks = raw.get("group_peak_lrs")
+        if isinstance(peaks, Mapping):
+            for x in peaks.values():
+                vals.append(float(x))
+    except (TypeError, ValueError):
+        return None
+    vals = [v for v in vals if v > 0.0]
+    return int(round(max(vals) * 1_000_000)) if vals else None
+
+
+def _enforce_guard_physical_lr_covers_schedule(holder: Any, *, where: str, as_system_exit: bool) -> None:
+    """A cross-key rule of production (an internal lane; design ruling of 2026-12-19), for EVERY
+    production template and run object that seals a schedule: the learning rate the physical norm bound is
+    sealed with (update_guards.physical_inner_lr_ppm) is never below the highest learning rate of the sealed
+    schedule. The first production run on hardware sealed 300 ppm beside a schedule whose first rung is
+    600 ppm: a bound that refuses honest updates once the warm-up passes half of its top. The rule does not
+    depend on any calibration key being sealed."""
+    if not isinstance(holder, Mapping):
+        return
+    ug = holder.get("update_guards")
+    top = schedule_top_lr_ppm(holder)
+    if not isinstance(ug, Mapping) or top is None:
+        return
+    phys = ug.get("physical_inner_lr_ppm")
+    if type(phys) is int and phys < top:
+        _emit_refusal(
+            "REFUSED_HOLLOW_UPDATE_GUARDS",
+            f"{where}: update_guards.physical_inner_lr_ppm={phys} is below the highest learning rate of the "
+            f"sealed schedule ({top} ppm): the physical norm bound would refuse honest updates at the "
+            f"schedule's top; seal physical_inner_lr_ppm >= {top}",
+            as_system_exit=as_system_exit,
+        )
+
+
+def guard_calibration_record_path(shape: str) -> Path:
+    return GUARD_CALIBRATION_DIR / f"{shape}.json"
+
+
+def _is_count(x: Any) -> bool:
+    return type(x) is int and x >= 1
+
+
+def _text(x: Any) -> bool:
+    return isinstance(x, str) and bool(x.strip())
+
+
+def load_guard_calibration_record(shape: Any, *, where: str = "launch", as_system_exit: bool = True) -> dict[str, Any]:
+    """The calibration record of ``shape`` (ops/launch/fine3/guard_calibration/<shape>.json), validated.
+
+    Refused by the shape's name when there is no record. Refused when the record lacks what makes it one:
+    its shape (the file's own), the four update_guards keys inside the reviewed production ranges, the
+    source run, the number of recorded offers it was derived from, and who derived and who reviewed it.
+    """
+    if not _text(shape) or "/" in str(shape) or str(shape).startswith("."):
+        _emit_refusal(
+            "REFUSED_NO_GUARD_CALIBRATION_RECORD",
+            f"{where}: the template names no shape (shape={shape!r}): a production launch is held to the guard "
+            f"calibration record of its shape ({GUARD_CALIBRATION_DIR}/<shape>.json)",
+            as_system_exit=as_system_exit,
+        )
+    path = guard_calibration_record_path(str(shape))
+    if not path.is_file():
+        _emit_refusal(
+            "REFUSED_NO_GUARD_CALIBRATION_RECORD",
+            f"{where}: shape {shape!r} has no guard calibration record ({path} does not exist): a production "
+            f"launch seals update_guards.{', update_guards.'.join(GUARD_CALIBRATION_RECORD_KEYS)} from the record "
+            f"of its shape, and a record is made only from the recorded offers of honest learners of a real "
+            f"run at that shape (RUN_PRODUCTION_SHAPE.md, 'How a calibration record is made'); the numbers of "
+            f"another shape are not this shape's",
+            as_system_exit=as_system_exit,
+        )
+
+    def bad(field: str, why: str) -> None:
+        _emit_refusal(
+            "REFUSED_INVALID_GUARD_CALIBRATION_RECORD",
+            f"{where}: the guard calibration record of shape {shape!r} ({path}) is refused: {field} {why}",
+            as_system_exit=as_system_exit,
+        )
+
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        bad("file", f"cannot be read as JSON ({exc})")
+    if not isinstance(rec, dict):
+        bad("file", "is not a JSON object")
+    if rec.get("shape") != str(shape):
+        bad("shape", f"is {rec.get('shape')!r}, not the shape the file is named for")
+    keys = rec.get("update_guards")
+    if not isinstance(keys, dict):
+        bad("update_guards", "is missing")
+    for key in GUARD_CALIBRATION_RECORD_KEYS:
+        lo, hi = UG_PRODUCTION_CALIBRATION_RANGES[key]
+        val = keys.get(key)
+        if type(val) is not int or not (lo <= val <= hi):
+            bad(f"update_guards.{key}", f"is {val!r}, not an integer within [{lo}, {hi}]")
+    extra = sorted(set(keys) - set(GUARD_CALIBRATION_RECORD_KEYS))
+    if extra:
+        bad("update_guards", f"names keys a record does not calibrate: {extra}")
+    source = rec.get("source")
+    if not isinstance(source, dict):
+        bad("source", "is missing (the run the offers were recorded on)")
+    if not _text(source.get("run")):
+        bad("source.run", "is missing (the run the offers were recorded on)")
+    if not _is_count(source.get("offers_recorded")):
+        bad("source.offers_recorded", f"is {source.get('offers_recorded')!r}, not a positive number of recorded offers")
+    if rec.get("scope") not in GUARD_CALIBRATION_SCOPES:
+        bad("scope", f"is {rec.get('scope')!r}, not one of {GUARD_CALIBRATION_SCOPES}")
+    sign = rec.get("sign_off")
+    if not isinstance(sign, dict):
+        bad("sign_off", "is missing (who derived the record and who reviewed it)")
+    for who in ("derived_by", "reviewed_by"):
+        if not _text(sign.get(who)):
+            bad(f"sign_off.{who}", "is missing")
+    return rec
+
+
+def guard_calibration_record_sha256(shape: str) -> str:
+    """The digest a run names to seal a provisional record: sha256 of the record file's bytes."""
+    return hashlib.sha256(guard_calibration_record_path(str(shape)).read_bytes()).hexdigest()
+
+
+def production_update_guards_for_shape(shape: str, **overrides: Any) -> dict[str, Any]:
+    """The update_guards block a production launch of ``shape`` seals: the production profile
+    (UG.public_v2_production_policy()) plus the per-shape keys of the shape's calibration record. Refuses,
+    by the shape's name, a shape without a record."""
+    rec = load_guard_calibration_record(shape, where="update_guards", as_system_exit=True)
+    return UG.public_v2_production_policy(**{**rec["update_guards"],
+                                             UG_CALIBRATION_RECORD_KEY: guard_calibration_record_sha256(str(shape)),
+                                             **overrides})
+
+
+def _enforce_guard_calibration_scope(template: Mapping[str, Any], rec: Mapping[str, Any], open_admission: Any, *,
+                                     where: str, as_system_exit: bool, run_object_only: bool = False) -> None:
+    """A provisional record (coordinator's ruling of 2026-12-19, 11:50Z): the template names its digest and
+    open_admission.max_nodes is within the internal stage's size. A reviewed record: nothing more is asked.
+    No attestation condition: attestation is live in no launch path."""
+    scope = rec.get("scope")
+    if scope == "reviewed":
+        return
+    shape = template.get("shape")
+
+    def refuse(missing: str) -> None:
+        _emit_refusal(
+            "REFUSED_PROVISIONAL_GUARD_CALIBRATION",
+            f"{where}: the guard calibration record of shape {shape!r} has scope {scope!r} "
+            f"(reviewed_by: {rec['sign_off']['reviewed_by']}): it may be sealed only by the run that extends it; "
+            f"missing: {missing}",
+            as_system_exit=as_system_exit,
+        )
+
+    if not run_object_only:
+        want = guard_calibration_record_sha256(str(shape))
+        named = template.get(GUARD_CALIBRATION_DIGEST_KEY)
+        if named != want:
+            refuse(f"the template key {GUARD_CALIBRATION_DIGEST_KEY} must name the record's digest {want} (it names {named!r})")
+    oa = open_admission if isinstance(open_admission, Mapping) else {}
+    nodes = oa.get("max_nodes")
+    if type(nodes) is not int or not (1 <= nodes <= GUARD_PROVISIONAL_MAX_NODES):
+        refuse(f"open_admission.max_nodes must be sealed within 1..{GUARD_PROVISIONAL_MAX_NODES} (it is {nodes!r}): "
+               f"{GUARD_PROVISIONAL_MAX_NODES} is the size of the internal stage, the same bound above which signed "
+               "terms are REQUIRED (design ruling); a run that admits more needs a record of scope 'reviewed'")
+
+
+def _enforce_guard_calibration_of_shape(template: Any, *, where: str, as_system_exit: bool,
+                                        open_admission: Any = None) -> None:
+    """Production prepare and finalize (where the template's shape is known): the template's update_guards
+    block seals what the calibration record of its shape gives. A run object alone carries no template; it
+    is held to the required keys and to the schedule rule by ``enforce_run_object_policy``."""
+    if not isinstance(template, Mapping):
+        return
+    ug = template.get("update_guards")
+    if not isinstance(ug, Mapping):
+        return
+    shape = template.get("shape")
+    rec = load_guard_calibration_record(shape, where=where, as_system_exit=as_system_exit)
+    _enforce_guard_block_holds_record_values(ug, rec, where=where, as_system_exit=as_system_exit)
+    # the sealed field of the run object names this record (the template command writes it)
+    want_digest = guard_calibration_record_sha256(str(shape))
+    have_digest = ug.get(UG_CALIBRATION_RECORD_KEY)
+    if have_digest != want_digest:
+        _emit_refusal(
+            "REFUSED_GUARD_CALIBRATION_MISMATCH",
+            f"{where}: update_guards.{UG_CALIBRATION_RECORD_KEY}={have_digest!r} differs from {want_digest}, the "
+            f"sha256 of the guard calibration record of shape {shape!r} "
+            f"({guard_calibration_record_path(str(shape))}): the run object names the record it is sealed from; "
+            "the template command (prodshape_ctl.py template) writes it",
+            as_system_exit=as_system_exit,
+        )
+    _enforce_guard_calibration_scope(template, rec, open_admission, where=where, as_system_exit=as_system_exit)
+
+
+def _enforce_guard_block_holds_record_values(ug: Mapping[str, Any], rec: Mapping[str, Any], *, where: str,
+                                             as_system_exit: bool) -> None:
+    shape = rec.get("shape")
+    for key, rule in GUARD_CALIBRATION_RECORD_KEYS.items():
+        want = rec["update_guards"][key]
+        have = ug.get(key)
+        ok = type(have) is int and (have >= want if rule == "at_least" else have == want)
+        if not ok:
+            _emit_refusal(
+                "REFUSED_GUARD_CALIBRATION_MISMATCH",
+                f"{where}: update_guards.{key}={have!r} {'is below' if rule == 'at_least' else 'differs from'} "
+                f"{want} of the guard calibration record of shape {shape!r} "
+                f"({guard_calibration_record_path(str(shape))}; source: {rec['source']['run']}): seal the record's "
+                f"value{' or more' if rule == 'at_least' else ''}",
+                as_system_exit=as_system_exit,
+            )
+
+
+def guard_calibration_record_of_digest(digest: Any) -> dict[str, Any] | None:
+    """The validated record of this tree whose file has the sha256 ``digest``, or None when no record has it."""
+    if not isinstance(digest, str):
+        return None
+    for path in sorted(GUARD_CALIBRATION_DIR.glob("*.json")):
+        try:
+            if hashlib.sha256(path.read_bytes()).hexdigest() == digest:
+                return load_guard_calibration_record(path.stem, where="run object", as_system_exit=False)
+        except OSError:
+            continue
+    return None
+
+
+def _enforce_guard_calibration_of_run_object(run_object: Mapping[str, Any], *, where: str, as_system_exit: bool) -> None:
+    """A sealed production run object, alone (no template, no shape name): the record is the one its SEALED
+    field update_guards.calibration_record_sha256 names. The block holds that record's values, and the run
+    is inside the record's scope (a provisional record: open_admission.max_nodes at most 16). A digest that
+    no record of this tree has is refused: such a run was sealed from no record this code can read."""
+    ug = run_object.get("update_guards")
+    if not isinstance(ug, Mapping):
+        return
+    digest = ug.get(UG_CALIBRATION_RECORD_KEY)
+    rec = guard_calibration_record_of_digest(digest)
+    if rec is None:
+        _emit_refusal(
+            "REFUSED_NO_GUARD_CALIBRATION_RECORD",
+            f"{where}: update_guards.{UG_CALIBRATION_RECORD_KEY}={digest} is the sha256 of no guard calibration "
+            f"record under {GUARD_CALIBRATION_DIR}: a production run is held to the record its run object names "
+            "(a record that was changed after the run was sealed has another digest: the run is judged by the "
+            "code of its own commit)",
+            as_system_exit=as_system_exit,
+        )
+    _enforce_guard_block_holds_record_values(ug, rec, where=where, as_system_exit=as_system_exit)
+    # the cap the coordinator and the validators enforce (open_admission.max_nodes bounded by run.max_nodes; a
+    # run that states none can admit up to the code's ceiling): the one the signed-terms rule reads
+    from mesh.control import open_admission as _OA
+    _enforce_guard_calibration_scope({"shape": rec["shape"]}, rec, {"max_nodes": int(_OA.effective_max_nodes(run_object))},
+                                     where=where, as_system_exit=as_system_exit, run_object_only=True)
+
+
 def _enforce_update_guards_production(
     ug: Any,
     *,
@@ -2487,7 +3253,37 @@ def _enforce_update_guards_production(
             as_system_exit=as_system_exit,
         )
     for key in sorted(norm):
-        classify_key(f"update_guards.{key}")
+        row = classify_key(f"update_guards.{key}")
+        if row.policy_class == PolicyClass.PROOF_ONLY:
+            _emit_refusal(
+                "REFUSED_PROOF_ONLY_KEY",
+                f"{where}: update_guards.{key} is PROOF-ONLY and cannot be sealed in production ({row.reason})",
+                as_system_exit=as_system_exit,
+            )
+
+    # Spot validation keys are PROOF-ONLY: refused by name, before the comparison with the reviewed profile.
+    for key in sorted(k for k in norm if k in _UG_SPOT_PROOF_ONLY_KEYS):
+        _emit_refusal(
+            "REFUSED_PROOF_ONLY_KEY",
+            f"{where}: update_guards.{key} is PROOF-ONLY and is refused in production ({_UG_SPOT_PROOF_ONLY_REASON})",
+            as_system_exit=as_system_exit,
+        )
+
+    # The debt-lane cap is PROOF-ONLY: refused by name, at any value.
+    for key in sorted(k for k in norm if k in _UG_DEBT_CAP_PROOF_ONLY_KEYS):
+        _emit_refusal(
+            "REFUSED_PROOF_ONLY_KEY",
+            f"{where}: update_guards.{key} is PROOF-ONLY and is refused in production ({_UG_DEBT_CAP_PROOF_ONLY_REASON})",
+            as_system_exit=as_system_exit,
+        )
+
+    # Small-cohort synchronous reference screening is PROOF-ONLY until real hardware reference backends exist.
+    for key in sorted(k for k in norm if k in _UG_SMALL_COHORT_REF_PROOF_ONLY_KEYS):
+        _emit_refusal(
+            "REFUSED_PROOF_ONLY_KEY",
+            f"{where}: update_guards.{key} is PROOF-ONLY and is refused in production ({_UG_SMALL_COHORT_REF_PROOF_ONLY_REASON})",
+            as_system_exit=as_system_exit,
+        )
 
     # The key of the design ruling, refused with its own name: left out or sealed off.
     if norm.get("recorded_ledger") is not True:
@@ -2495,6 +3291,25 @@ def _enforce_update_guards_production(
             "REFUSED_MISSING_REQUIRED_KEY",
             f"{where}: update_guards.recorded_ledger is REQUIRED and must be True in production "
             f"({_UG_RECORDED_LEDGER_REASON}; the production profile is update_guards.public_v2_production_policy())",
+            as_system_exit=as_system_exit,
+        )
+
+    # The keys of the design ruling of 2026-12-19 (an internal lane), each refused with its own name.
+    for key in UG_PRODUCTION_REQUIRED_RULE_KEYS:
+        if norm.get(key) is not True:
+            _emit_refusal(
+                "REFUSED_MISSING_REQUIRED_KEY",
+                f"{where}: update_guards.{key} is REQUIRED and must be True in production "
+                f"({_UG_REQUIRED_RULE_KEY_REASON}; the production profile is update_guards.public_v2_production_policy())",
+                as_system_exit=as_system_exit,
+            )
+
+    # The name of the calibration record (rulings 1 and 3 with design ruling): refused by its own name.
+    if UG_CALIBRATION_RECORD_KEY not in norm:
+        _emit_refusal(
+            "REFUSED_MISSING_REQUIRED_KEY",
+            f"{where}: update_guards.{UG_CALIBRATION_RECORD_KEY} is REQUIRED in production "
+            f"({_UG_CALIBRATION_RECORD_REASON})",
             as_system_exit=as_system_exit,
         )
 
@@ -2524,7 +3339,7 @@ def _enforce_update_guards_production(
                 as_system_exit=as_system_exit,
             )
 
-    skip = set(UG_PRODUCTION_CALIBRATION_RANGES) | set(_UG_FORBIDDEN_KEYS) | set(_UG_PROFILE_META_KEYS)
+    skip = set(UG_PRODUCTION_CALIBRATION_RANGES) | set(_UG_FORBIDDEN_KEYS) | set(_UG_PROFILE_META_KEYS) | {UG_CALIBRATION_RECORD_KEY}
     for key in sorted(set(_UG_REVIEWED_PROFILE) | set(norm)):
         if key in skip:
             continue
@@ -2553,7 +3368,13 @@ def _enforce_transport_security_production(
             as_system_exit=as_system_exit,
         )
     for key in sorted(ts):
-        classify_key(f"transport_security.{key}")
+        ts_row = classify_key(f"transport_security.{key}")
+        if ts_row.policy_class == PolicyClass.PROOF_ONLY and ts.get(key) not in (None, "off", [], ()):
+            _emit_refusal(
+                "REFUSED_PROOF_ONLY_KEY",
+                f"{where}: transport_security.{key}={ts.get(key)!r} is PROOF-ONLY: {ts_row.reason}",
+                as_system_exit=as_system_exit,
+            )
     if ts.get("v") != 1:
         _emit_refusal(
             "REFUSED_POLICY",
@@ -2611,6 +3432,41 @@ def _enforce_relay_tier_policy_production(
             _emit_refusal(
                 "REFUSED_PROOF_ONLY_KEY",
                 f"{where}: relay_tier_policy.{key} is proof-only and refused with --production ({row.reason})",
+                as_system_exit=as_system_exit,
+            )
+    if rtp.get("store_recovery") is not None:
+        # ALLOWED: the production gate asks the block's own validator, and a standby member (without one the
+        # block seals the operator's statement for a store that has no copy to be restored from)
+        from mesh.control import store_recovery as _store_recovery
+        _sr_block = rtp.get("store_recovery")
+        try:
+            _store_recovery.validate(_sr_block)
+            _sr_why = "" if _sr_block.get("standby_peer_urls") else "it names no standby member (standby_peer_urls)"
+        except Exception as exc:  # noqa: BLE001
+            _sr_why = f"it is refused by its validator ({exc})"
+        if _sr_why:
+            _emit_refusal(
+                "REFUSED_POLICY",
+                f"{where}: relay_tier_policy.store_recovery: {_sr_why}",
+                as_system_exit=as_system_exit,
+            )
+    if isinstance(rtp.get(_WA.KEY), Mapping):
+        for field in _WIDE_AREA_PROOF_ONLY_KEYS:
+            if rtp[_WA.KEY].get(field) is not None:
+                _emit_refusal(
+                    "REFUSED_PROOF_ONLY_KEY",
+                    f"{where}: relay_tier_policy.wide_area.{field} is proof-only and refused with --production "
+                    f"({_WIDE_AREA_PROOF_ONLY_REASON})",
+                    as_system_exit=as_system_exit,
+                )
+    if rtp.get(_WA.KEY) is not None:
+        # ALLOWED: the production gate no longer refuses the block as a whole, so it asks the block's own validator
+        try:
+            _WA.validate(rtp.get(_WA.KEY))
+        except Exception as exc:  # noqa: BLE001
+            _emit_refusal(
+                "REFUSED_POLICY",
+                f"{where}: relay_tier_policy.wide_area is refused by its validator ({exc})",
                 as_system_exit=as_system_exit,
             )
     if rtp.get("v") != 1:
@@ -3059,6 +3915,7 @@ def enforce_prepare_policy(
             )
 
     if isinstance(template, Mapping):
+        _refuse_join_transport_in_production(template.get("join_transport"), where="prepare", as_system_exit=as_system_exit)
         _check_template_learner_peers(template, production=True, as_system_exit=as_system_exit)
         if template.get("update_guards") is not None:
             _enforce_update_guards_production(
@@ -3066,6 +3923,15 @@ def enforce_prepare_policy(
                 where="prepare",
                 as_system_exit=as_system_exit,
             )
+            _enforce_guard_physical_lr_covers_schedule(template, where="prepare", as_system_exit=as_system_exit)
+            # what prepare will seal as open_admission, from its flags (launch_common._cmd_prepare)
+            _oa_nodes = int(getattr(args, "open_admission_max_nodes", 0) or 0)
+            _enforce_guard_calibration_of_shape(
+                template, where="prepare", as_system_exit=as_system_exit,
+                open_admission={
+                    "require_attestation": bool(getattr(args, "open_admission_require_attestation", False)),
+                    "max_nodes": _oa_nodes if _oa_nodes > 0 else template.get("max_nodes"),
+                })
 
 
 def enforce_finalize_policy(
@@ -3096,6 +3962,9 @@ def enforce_finalize_policy(
 
     if not production:
         return
+
+    for _jt_source in (tmpl, prep):
+        _refuse_join_transport_in_production(_jt_source.get("join_transport"), where="finalize", as_system_exit=as_system_exit)
 
     # The additive publication, sealed by the template or by --trunk-publication-additive, requires the four
     # aggregate bound keys (which finalize seals from the template alone). Judged here, before the flag and
@@ -3202,6 +4071,9 @@ def enforce_finalize_policy(
         where="finalize",
         as_system_exit=as_system_exit,
     )
+    _enforce_guard_physical_lr_covers_schedule(tmpl, where="finalize", as_system_exit=as_system_exit)
+    _enforce_guard_calibration_of_shape(tmpl, where="finalize", as_system_exit=as_system_exit,
+                                        open_admission=prep.get("open_admission"))
 
     _enforce_relay_tier_policy_production(
         tmpl.get("relay_tier_policy"),
@@ -3299,6 +4171,10 @@ def enforce_finalize_policy(
         finalize_seals_owner_host_genesis=_flag_is_set(args, "owner_host_genesis_bank"),
         finalize_seals_halt_resume=_flag_is_set(args, "trunk_halt_resume_pubkey"),
     )
+    # design ruling 1: before the model export, from what prepare sealed and the template names
+    _require_signed_terms_above_the_cap(
+        {"open_admission": prep.get("open_admission"), "max_nodes": tmpl.get("max_nodes")}, lth,
+        where="finalize", as_system_exit=as_system_exit)
 
 
 def enforce_no_proof_only_keys(
@@ -3310,6 +4186,9 @@ def enforce_no_proof_only_keys(
     """Refuse any PROOF_ONLY or FORBIDDEN key on a decoded RunObject (used by adopt/rehearsal checks)."""
     if not isinstance(run_object, Mapping):
         return
+    _unmarked_model = run_object.get("model")
+    if isinstance(_unmarked_model, Mapping):
+        _refuse_join_transport_in_production(_unmarked_model.get("join_transport"), where=where, as_system_exit=as_system_exit)
     if run_object.get("scale_profile") is not None:
         row = classify_key("run.scale_profile")
         _emit_refusal(
@@ -3425,6 +4304,10 @@ def enforce_run_object_policy(
     if not production:
         return
 
+    _run_model = run_object.get("model")
+    if isinstance(_run_model, Mapping):
+        _refuse_join_transport_in_production(_run_model.get("join_transport"), where=where, as_system_exit=as_system_exit)
+
     # 1. Every present top-level key must be classified in POLICY_TABLE and not PROOF_ONLY / FORBIDDEN
     if run_object.get("scale_profile") is not None:
         row = classify_key("run.scale_profile")
@@ -3495,6 +4378,8 @@ def enforce_run_object_policy(
         where=where,
         as_system_exit=as_system_exit,
     )
+    _enforce_guard_physical_lr_covers_schedule(run_object, where=where, as_system_exit=as_system_exit)
+    _enforce_guard_calibration_of_run_object(run_object, where=where, as_system_exit=as_system_exit)
     _enforce_relay_tier_policy_production(
         run_object.get("relay_tier_policy"),
         where=where,
@@ -3573,6 +4458,8 @@ def enforce_run_object_policy(
         require_complete=True,
         as_system_exit=as_system_exit,
     )
+    # design ruling 1: signed terms before outsiders
+    _require_signed_terms_above_the_cap(run_object, lth, where=where, as_system_exit=as_system_exit)
 
 
 def mark_proof_run(run_object: dict[str, Any]) -> dict[str, Any]:
@@ -3594,6 +4481,10 @@ def mark_proof_run(run_object: dict[str, Any]) -> dict[str, Any]:
 
 def _active_proof_only_keys(run_object: Mapping[str, Any]) -> list[str]:
     found: list[str] = []
+    _model = run_object.get("model")
+    if (isinstance(_model, Mapping) and _model.get("join_transport") is not None and _model.get("join_transport") != ""
+            and POLICY_TABLE["template.join_transport"].policy_class == PolicyClass.PROOF_ONLY):
+        found.append("model.join_transport")
     for key in sorted(run_object):
         row = POLICY_TABLE.get(f"run.{key}")
         if row is not None and row.policy_class == PolicyClass.PROOF_ONLY and run_object.get(key) is not None:
@@ -3605,6 +4496,8 @@ def _active_proof_only_keys(run_object: Mapping[str, Any]) -> list[str]:
             val = rtp.get(key)
             if row is not None and row.policy_class == PolicyClass.PROOF_ONLY and (bool(val) if isinstance(val, bool) else val is not None):
                 found.append(f"relay_tier_policy.{key}")
+        if isinstance(rtp.get(_WA.KEY), Mapping):
+            found.extend(f"wide_area.{f}" for f in _WIDE_AREA_PROOF_ONLY_KEYS if rtp[_WA.KEY].get(f) is not None)
     vq = run_object.get("validator_quorum")
     if isinstance(vq, Mapping):
         for key in sorted(vq):
@@ -4356,6 +5249,10 @@ def verify_and_enforce_run_object_file(
         where=where,
         as_system_exit=as_system_exit,
     )
+    # Every process that loads the run object through this function speaks TLS under its sealed
+    # key exchange mode from here on (absent or off: nothing changes).
+    from mesh.runtime.backbone import tls as _tls_mode
+    _tls_mode.adopt_sealed_pq_kex(ro)
     return ro
 
 

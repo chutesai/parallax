@@ -504,8 +504,50 @@ def call_with_admission_retry(
         step = min(float(max_wait_s), step * 2.0)
 
 
+def admission_tls_context(url: str, run_object: Mapping[str, Any] | None, *, ca_file: Path | str | None):
+    """The TLS context a caller of the admission coordinator must use, or None when the run does
+    not seal ``transport_security.tls_required`` (plain HTTP, as before).
+
+    Sealed: an ``http://`` URL is refused by name, and only the run CA whose digest the run
+    object seals is trusted (the CA file is checked against that pin before use)."""
+    import ssl
+    from mesh.runtime.backbone import pq_kex, tls as btls
+
+    if not btls.is_sealed_tls_required(run_object):
+        return None
+    if not str(url).strip().lower().startswith("https://"):
+        raise RuntimeError(f"REFUSED_ADMISSION_TLS: the sealed RunObject requires TLS; plaintext admission URL {url!r} is refused")
+    if not ca_file or not Path(ca_file).is_file():
+        raise RuntimeError(f"REFUSED_ADMISSION_TLS: the run CA file is required to reach {url!r} (got {str(ca_file)!r})")
+    ca_pem = Path(ca_file).read_bytes()
+    pin = btls.get_sealed_run_ca_sha256(run_object)
+    if pin is None:
+        raise RuntimeError("REFUSED_ADMISSION_TLS: the sealed RunObject carries no run_ca_sha256 to pin the admission server to")
+    try:
+        btls.verify_ca_pin(ca_pem, pin)
+    except RuntimeError as exc:
+        raise RuntimeError(f"REFUSED_ADMISSION_TLS: {exc}") from None
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.check_hostname = True
+    ctx.load_verify_locations(cadata=ca_pem.decode("utf-8"))
+    return pq_kex.apply_to_context(ctx, what="admission client")
+
+
+def refuse_unpinned_admission_server(err: BaseException, url: str) -> None:
+    """Name the refusal when the admission server's certificate chain is not the pinned run CA."""
+    import ssl
+
+    reason = getattr(err, "reason", err)
+    if isinstance(reason, ssl.SSLError) or isinstance(err, ssl.SSLError):
+        raise RuntimeError(
+            f"REFUSED_ADMISSION_TLS: admission server {url!r} did not prove the pinned run CA: {reason}"
+        ) from None
+
+
 def _post_json_once(url: str, path: str, payload: Mapping[str, Any], *, timeout_s: float = 30.0,
-                    ) -> tuple[int, dict[str, Any], float | None]:
+                    ssl_context: Any = None) -> tuple[int, dict[str, Any], float | None]:
     req = urllib.request.Request(
         f"{str(url).rstrip('/')}{path}",
         data=json.dumps(payload).encode("utf-8"),
@@ -513,7 +555,7 @@ def _post_json_once(url: str, path: str, payload: Mapping[str, Any], *, timeout_
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
+        with urllib.request.urlopen(req, timeout=float(timeout_s), context=ssl_context) as resp:
             return int(resp.status), json.loads(resp.read().decode("utf-8")), None
     except urllib.error.HTTPError as err:
         raw = err.read().decode("utf-8", errors="replace")
@@ -525,10 +567,55 @@ def _post_json_once(url: str, path: str, payload: Mapping[str, Any], *, timeout_
             body = {"error": raw}
         body.setdefault("_raw", raw)
         return int(err.code), body, retry_after_seconds(err.headers, body)
+    except urllib.error.URLError as err:
+        if ssl_context is not None:
+            refuse_unpinned_admission_server(err, url)
+        raise
+
+
+def _run_ca_file(args: Any) -> Path | None:
+    """Where the caller's copy of the run CA is: --tls-ca, the trust bundle, or the kit."""
+    cands = [getattr(args, "tls_ca", None)]
+    for base, rel in ((getattr(args, "trust_dir", None), "tls_ca.crt"),
+                      (getattr(args, "work_dir", None), "trust/tls_ca.crt"),
+                      (getattr(args, "work_dir", None), "pki/tls_ca.crt")):
+        if base is not None:
+            cands.append(Path(base) / rel)
+    for c in cands:
+        if c is not None and Path(c).is_file():
+            return Path(c)
+    return None
+
+
+def post_admit_through_connection_errors(url: str, payload: Mapping[str, Any], *, fresh_payload, timeout_s: float,
+                                         retry_budget_s: float, connect_retry_s: float = 0.0, sleep=time.sleep,
+                                         clock=time.monotonic, ssl_context: Any = None) -> dict[str, Any]:
+    """``POST /admit``. With ``connect_retry_s`` > 0 (sealed relay_tier_policy.wide_area.admit_connect_retry_s) a
+    request that got NO answer (the connection failed, was cut, or timed out) is followed, after a pause that
+    doubles from 1 s, by a NEW request from ``fresh_payload()`` for at most that long in all. An answer of the
+    service, whatever it says, is never asked again here (429 and 503 have their own rule in ``_post_json``).
+    A new request and not the same one: the service refuses a request it has seen as a replay, and whether
+    the lost one was processed cannot be known. With 0: one request, as before."""
+    deadline = clock() + max(0.0, float(connect_retry_s))
+    pause = 1.0
+    while True:
+        try:
+            # (ssl_context: the run's pinned admission context of the join command; every request of the loop,
+            #  the first and each new one after no answer, goes out on it)
+            return _post_json(url, "/admit", payload, timeout_s=timeout_s, retry_budget_s=retry_budget_s,
+                              ssl_context=ssl_context)
+        except (urllib.error.URLError, OSError) as exc:
+            if isinstance(exc, urllib.error.HTTPError) or clock() + pause > deadline:
+                raise
+            print(json.dumps({"stage": "admission_connection_retry", "error": type(exc).__name__, "wait_s": pause},
+                             sort_keys=True), file=sys.stderr, flush=True)
+            sleep(pause)
+            pause = min(30.0, pause * 2.0)
+            payload = fresh_payload()
 
 
 def _post_json(url: str, path: str, payload: Mapping[str, Any], *, timeout_s: float = 30.0,
-               retry_budget_s: float = 0.0) -> dict[str, Any]:
+               retry_budget_s: float = 0.0, ssl_context: Any = None) -> dict[str, Any]:
     """One POST; with ``retry_budget_s`` > 0 a 429 or 503 answer is waited out (see
     ``call_with_admission_retry``).  Any other HTTP error, and a 429 or 503 that outlasts the budget,
     raises as before."""
@@ -537,7 +624,7 @@ def _post_json(url: str, path: str, payload: Mapping[str, Any], *, timeout_s: fl
                          sort_keys=True), file=sys.stderr, flush=True)
 
     code, body, calls = call_with_admission_retry(
-        lambda: _post_json_once(url, path, payload, timeout_s=timeout_s),
+        lambda: _post_json_once(url, path, payload, timeout_s=timeout_s, ssl_context=ssl_context),
         budget_s=float(retry_budget_s), on_retry=_note,
     )
     if code >= 400:
@@ -564,6 +651,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_join.add_argument("--run-object", type=Path, default=None, help="Signed run-object.cbor (no etcd access needed)")
     p_join.add_argument("--trust-dir", type=Path, default=None, help="Trust bundle directory containing run-object.cbor")
     p_join.add_argument("--coordinator-url", default="", help="Admission coordinator HTTP URL (preferred; zero direct etcd access)")
+    p_join.add_argument("--tls-ca", type=Path, default=None, help="Run CA file (default: the trust bundle or the kit); needed when the run seals TLS")
     p_join.add_argument("--name", required=True)
     p_join.add_argument("--volume-dir", type=Path, default=None)
     p_join.add_argument("--capacity-class", default="spark-gb10-128")
@@ -583,6 +671,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_rev.add_argument("--work-dir", type=Path, default=None)
     p_rev.add_argument("--run-object", type=Path, default=None)
     p_rev.add_argument("--coordinator-url", default="", help="Admission coordinator HTTP URL (required; zero direct etcd access)")
+    p_rev.add_argument("--tls-ca", type=Path, default=None, help="Run CA file (default: the kit); needed when the run seals TLS")
     p_rev.add_argument("--operator-seed-file", type=Path, default=None, help="Sealed revocation operator 32-byte Ed25519 seed")
     p_rev.add_argument("--participant-id", required=True)
     p_rev.add_argument("--reason", default="operator-revoke")
@@ -623,13 +712,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"stage": "prepared", **prep}, sort_keys=True), flush=True)
         if args.submit_only:
             return 0
+        def _fresh_request() -> dict[str, Any]:
+            # a NEW signed request (new nonce) with the same node key: the service refuses a repeated one as a replay
+            again = prepare_join_fleet(run_object=ro, volume_dir=vol, capacity_class=args.capacity_class,
+                                       attestation_digest=digest, store=None, request_out=req_path)
+            print(json.dumps({"stage": "prepared_again", **again}, sort_keys=True), flush=True)
+            return {"admission_request_b64": base64.b64encode(Path(req_path).read_bytes()).decode("ascii")}
+
+        from mesh.control import wide_area as _wide_area
         req_raw = Path(req_path).read_bytes()
-        resp = _post_json(
+        resp = post_admit_through_connection_errors(
             args.coordinator_url,
-            "/admit",
             {"admission_request_b64": base64.b64encode(req_raw).decode("ascii")},
+            fresh_payload=_fresh_request,
             timeout_s=args.wait_timeout_s,
             retry_budget_s=args.admit_retry_budget_s,
+            ssl_context=admission_tls_context(args.coordinator_url, ro, ca_file=_run_ca_file(args)),
+            connect_retry_s=float(_wide_area.value(ro, "admit_connect_retry_s") or 0),
         )
         if not resp.get("ok") or not resp.get("record_b64"):
             raise SystemExit(f"coordinator refused admission: {resp}")
@@ -701,6 +800,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.coordinator_url,
             "/revoke",
             {"revoke_request_b64": base64.b64encode(rev_req).decode("ascii")},
+            ssl_context=admission_tls_context(args.coordinator_url, ro, ca_file=_run_ca_file(args)),
         )
         print(json.dumps(resp, indent=2, sort_keys=True), flush=True)
         return 0 if resp.get("ok") else 1

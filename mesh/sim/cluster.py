@@ -240,6 +240,11 @@ class SimCluster:
         router_family: bool = True,
         learner_tier: dict[str, Any] | None = None,
         update_guards: dict[str, Any] | None = None,
+        attestation: dict[str, Any] | None = None,
+        attestation_release_dir: Any = None,
+        attestation_owner_config: dict[str, Any] | None = None,
+        release_pins: dict[str, Any] | None = None,
+        learner_protection: dict[str, Any] | None = None,
         ownership_epochs: dict[str, Any] | None = None,
         blocks_per_member: int = 8,
         owner_step_s: float = 0.25,
@@ -256,6 +261,7 @@ class SimCluster:
         trunk_relay_ids: bool = False,
         trunk_signed_terms: bool = False,
         legacy_trunk_home_extra: dict[str, Any] | None = None,
+        wan: dict[str, Any] | None = None,
         seed: int = 1337,
         etcd_bin: Path | None = None,
         pxp2p_bin: Path | None = None,
@@ -322,6 +328,15 @@ class SimCluster:
         self.router_family = bool(router_family)
         self.learner_tier = None if learner_tier is None else dict(learner_tier)
         self.update_guards = None if update_guards is None else dict(update_guards)
+        # sealed attestation of learners (the run object's ``attestation`` block), None = not sealed, as before;
+        # the directory of signed releases the kit's validator signers verify against
+        self.attestation = None if attestation is None else dict(attestation)
+        self.attestation_release_dir = attestation_release_dir
+        # the attestation config the kit's own owner processes attest with (the operator's machines)
+        self.attestation_owner_config = None if attestation_owner_config is None else dict(attestation_owner_config)
+        # sealed release pins and learner protection (trust integration), None = not sealed, as before
+        self.release_pins = None if release_pins is None else dict(release_pins)
+        self.learner_protection = None if learner_protection is None else dict(learner_protection)
         # sealed ownership epochs (the run object's ``ownership_epochs`` block), None = not sealed, as before
         self.ownership_epochs = None if ownership_epochs is None else dict(ownership_epochs)
         self.native_kernels = tuple(native_kernels or ())
@@ -329,6 +344,8 @@ class SimCluster:
         # raft heartbeat and election timeout in ms, and the Go memory limit of each voter.
         # Absent keys keep what the simulator always used (50 ms, 500 ms, 1024MiB).
         self.control_store_fixture = dict(control_store_fixture or {})
+        from mesh.control import scale_profile as _SP_sr
+        self._store_recovery_variant = bool(scale_profile and str(scale_profile.get("name")) in _SP_sr.STORE_RECOVERY_PROFILES)
         self.blocks_per_member = max(8, int(blocks_per_member))
         self.evl_open_admission_identity_fallback = bool(evl_open_admission_identity_fallback)
         self.grant_profile = bool(grant_profile)
@@ -375,6 +392,16 @@ class SimCluster:
         self.grpc_tls_ca_path: Path | None = None
         self.grpc_tls_ca_sha256: str = ""
         self._grpc_relay_certs: dict[int, dict[str, str]] = {}
+        # Test fixture only (not a sealed run parameter): regions with a delay on every link between sites
+        # (ops/launch/fine3/wan_shim). Absent (the default): no object, no proxy, every path as before.
+        self.wan = None
+        if wan:
+            from ops.launch.fine3.wan_shim import plan as _wan_plan
+            self.wan = _wan_plan.WanPlan(
+                str(wan.get("regions", "")), self.work_dir, seed=self.seed, python_bin=self.python_bin,
+                proxy_cores=_wan_plan.parse_cores(str(wan.get("proxy_cores", ""))),
+                host_cores=[_wan_plan.parse_cores(x) for x in str(wan.get("host_cores", "")).split(";") if x.strip()],
+                role_pins=bool(wan.get("role_pins")), n_relays=self.n_relays)
 
     def _host(self, role: str, idx: int = 0) -> str:
         hosts = self.host_plan.get(role) or ()
@@ -449,6 +476,17 @@ class SimCluster:
         full_env["PYTHONPATH"] = str(REPO_ROOT) + (":" + full_env["PYTHONPATH"] if full_env.get("PYTHONPATH") else "")
         full_env["PYTHONDONTWRITEBYTECODE"] = "1"
         full_env["MESH_HOST_MEMORY_RECLAIM"] = "0"
+        if label in str(self.control_store_fixture.get("stack_dump_labels") or "").split(",") and argv and argv[0] == self.python_bin:
+            # Diagnosis fixture (--stack-dump-labels): the interpreter writes every thread's stack to the
+            # process's log when it is ended with SIGABRT (the driver does that once, at a chosen second).
+            argv = [argv[0], "-X", "faulthandler", *argv[1:]]
+        if label in str(self.control_store_fixture.get("stack_sample_labels") or "").split(",") and argv and argv[0] == self.python_bin:
+            # Diagnosis fixture (--stack-sample-labels): the program runs under mesh.sim.stack_sampler, which writes
+            # the stacks of ALL its threads 40 times, a quarter second apart, once the driver makes the trigger file.
+            argv = [argv[0], "-u", "-m", "mesh.sim.stack_sampler", str(self.work_dir / "logs" / f"stack_samples_{label}.txt"),
+                    "40", "0.25", "--", *argv[1:]]
+        if self.wan is not None:
+            argv, env = self.wan.adapt(self, label, role, argv, env, self.etcd_endpoints)
         if env:
             full_env.update(env)
         # A trusted process of a run with a version 3 genesis takes the root key from OUTSIDE the work tree (the
@@ -460,6 +498,8 @@ class SimCluster:
         if self.scale_profile is not None:
             self._audit_process_env(label, role, full_env, env or {}, argv)
         cpus = self.cpu_sets.get("load" if role == "learner_worker" else "services")
+        if self.wan is not None:
+            cpus = self.wan.cpus_for(label, role) or cpus
         preexec = (lambda _c=tuple(cpus): os.sched_setaffinity(0, _c)) if cpus and hasattr(os, "sched_setaffinity") else None
         proc = subprocess.Popen(
             list(argv),
@@ -585,6 +625,10 @@ class SimCluster:
         block_urls = ([f"https://{self._host('canon', 1 + i)}:{p}" for i, p in enumerate(replica_ports)]
                       + [f"https://{self._host('canon', 0)}:{origin_port}"])
         self.canon_urls = list(block_urls)
+        self._wan_register({f"relay-{i}": p for i, p in enumerate(backbone_ports)}, "relay")
+        self._wan_register({f"relaydisc-{i}": p for i, p in enumerate(discovery_ports)}, "relay")
+        self._wan_register({"canon-origin": origin_port}, "corpus")
+        self._wan_register({f"canon-replica-{i}": p for i, p in enumerate(replica_ports)}, "corpus_replica")
 
         # Relay keys & volumes (exact match with launch_common.py)
         relays_spec = []
@@ -677,7 +721,11 @@ class SimCluster:
             )
 
         # Sharded trunk home map across T homes (co-located on relays 0..T-1)
-        home_eps = self.relay_backbone_eps[: self.n_homes]
+        # sealed dedicated control relay placement: relays 0..2 are the voters and seat no home
+        from mesh.control import scale_profile as _sp_cv
+        self.control_relays = (_sp_cv.CONTROL_RELAYS_DEDICATED if self.scale_profile is not None and str(
+            self.scale_profile.get("placement")) == _sp_cv.PLACEMENT_SPEC_HOSTS_CONTROL_RELAYS else 0)
+        home_eps = self.relay_backbone_eps[self.control_relays: self.control_relays + self.n_homes]
         home_map_dict = {p: home_eps[p % self.n_homes] for p in range(self.n_fragments)}
         home_map_str = ",".join(f"{p}={home_map_dict[p]}" for p in range(self.n_fragments))
         relays_env_str = ",".join(f"r{i}={self.relay_backbone_eps[i]}" for i in range(self.n_relays))
@@ -876,6 +924,16 @@ class SimCluster:
             })
         if self.legacy_trunk_home_extra:
             lth_policy.update(self.legacy_trunk_home_extra)
+        if self._store_recovery_variant and "halt_resume_pubkey" not in lth_policy:
+            # The run's ONE operator key (as finalize's --trunk-halt-resume-pubkey generate): its public half is
+            # sealed; the seed is a file only the driver's operator step reads (no trusted process is given it).
+            from nacl.signing import SigningKey as _OpKey
+            _op = _OpKey.generate()
+            _op_path = self.work_dir / "operator" / "operator.seed"
+            _op_path.parent.mkdir(parents=True, exist_ok=True)
+            _op_path.write_bytes(bytes(_op))
+            os.chmod(_op_path, 0o600)
+            lth_policy["halt_resume_pubkey"] = bytes(_op.verify_key).hex()
 
         geom = shape_geometry(self.shape_id)
         all_seeds = dict(seeds)
@@ -923,10 +981,18 @@ class SimCluster:
                 "capacity": max(64, self.max_nodes),
                 "service_time_ms": 20,
             },
-            "timing": dict(STAGE1_TIMING),
+            # --sealed-t-hb-max-ms (absent: the stage-1 layout's value): the oldest head a heartbeat may be
+            # checked against, sealed in this run's timing.
+            "timing": {**dict(STAGE1_TIMING),
+                       **({"T_hb_max": int(self.control_store_fixture["sealed_t_hb_max_ms"])}
+                          if self.control_store_fixture.get("sealed_t_hb_max_ms") else {})},
             "limits": {
                 **dict(STAGE1_LIMITS),
                 "rpc_query_deadline_ms": 15000,
+                # --sealed-rpc-submit-deadline-ms (absent: the stage-1 layout's 5000): what a relay gives a grant
+                # request it forwards to the shard's leader (dyn_handlers/g.py), sealed in this run's limits
+                **({"rpc_submit_deadline_ms": int(self.control_store_fixture["sealed_rpc_submit_deadline_ms"])}
+                   if self.control_store_fixture.get("sealed_rpc_submit_deadline_ms") else {}),
                 "grant_target_s": 60,
             },
             "class_policies": {
@@ -991,12 +1057,23 @@ class SimCluster:
                 spec["m_min"] = 0
         if self.update_guards is not None:
             spec["update_guards"] = dict(self.update_guards)
+        if self.release_pins is not None:
+            spec["release_pins"] = dict(self.release_pins)
+        if self.learner_protection is not None:
+            spec["learner_protection"] = dict(self.learner_protection)
+        if self.attestation is not None:
+            from mesh.control import attestation as _ATT
+            spec["attestation"] = _ATT.policy_to_template(self.attestation)     # the spec is written as JSON
         if self.ownership_epochs is not None:
             spec["ownership_epochs"] = dict(self.ownership_epochs)
         if self.scale_profile is not None:
             from mesh.control import scale_profile as _SP
             _SP.apply_to_spec(spec, str(self.scale_profile["name"]), int(self.scale_profile["expected_learners"]),
                               str(self.scale_profile["placement"]))
+            if self._store_recovery_variant and self.control_store_fixture.get("store_standby_peer_url"):
+                # the standby's peer address is the run's own (a host fixture here), sealed beside the profile's values
+                spec["relay_tier_policy"]["store_recovery"]["standby_peer_urls"] = [
+                    str(self.control_store_fixture["store_standby_peer_url"])]
 
         if self.native_kernels:
             # Sealed native kernels: the hash of the tree's one library goes into the run object.
@@ -1049,12 +1126,12 @@ class SimCluster:
             {
                 "home_index": i,
                 "holder_id": 100 + i,
-                "self_relay": self.relay_backbone_eps[i],
-                "dial": self.relay_backbone_eps[i],
+                "self_relay": self.relay_backbone_eps[self.control_relays + i],
+                "dial": self.relay_backbone_eps[self.control_relays + i],
                 "key_file": str(home_keys_dir / f"home-{i}.key"),
                 "state_dir": str(self.work_dir / "trunk_home_state" / f"home-{i}"),
                 "status_port": status_ports[i],
-                "fragments": [p for p in range(self.n_fragments) if home_map_dict[p] == self.relay_backbone_eps[i]],
+                "fragments": [p for p in range(self.n_fragments) if home_map_dict[p] == self.relay_backbone_eps[self.control_relays + i]],
             }
             for i in range(self.n_homes)
         ]
@@ -1078,7 +1155,7 @@ class SimCluster:
         launch_common = str(REPO_ROOT / "ops" / "launch" / "fine3" / "launch_common.py")
 
         # 1. Start 3-voter real etcd
-        etcd_tp = self._spawn(
+        etcd_tp = self._start_wan_control_store() if self.wan is not None else self._spawn(
             "etcd",
             "etcd",
             [
@@ -1193,6 +1270,8 @@ class SimCluster:
             })
             if self.relay_max_bytes is not None and self.relay_max_bytes > 0:
                 renv["MESH_BACKBONE_STORE_MAX_BYTES"] = str(self.relay_max_bytes)
+            if self.attestation is not None and self.attestation_release_dir:
+                renv["MESH_DYN_ATTEST_RELEASE_DIR"] = str(self.attestation_release_dir)
             if self.scale_profile is not None:
                 from mesh.control import scale_profile as _SP
                 renv.update(_SP.role_env(self.run_object, "relay"))
@@ -1372,6 +1451,37 @@ class SimCluster:
 
         # Release dynamic owners now that all homes are healthy and loaded with their roster
         roster_ready_file.write_text("ready\n", encoding="utf-8")
+        if self.wan is not None:
+            self.wan.start_host_load(self)
+
+    def _start_wan_control_store(self) -> TrackedProcess:
+        """Regions fixture: the voters the plan names (3 or 5), each in the region the plan gives it."""
+        n = len(self.wan.voter_sites)
+        ports = alloc_ports(3 * n)
+        vplan = self.wan.voter_plan(ports[:n], ports[n:2 * n], ports[2 * n:])
+        for v in vplan["voters"]:
+            self.wan.register(self, int(v["client"].rsplit(":", 1)[1]), v["site"], f"store-client-{v['index']}")
+            self.wan.register(self, int(v["peer"].rsplit(":", 1)[1]), v["site"], f"store-peer-{v['index']}",
+                              same_port=True, only_from=sorted(set(self.wan.voter_sites)))
+        self.wan.commit(self)
+        vplan_path = self.work_dir / "wan" / "voter_plan.json"
+        vplan_path.write_text(json.dumps(vplan, indent=1), encoding="utf-8")
+        return self._spawn(
+            "etcd", "etcd",
+            [self.python_bin, "-u", str(REPO_ROOT / "ops" / "launch" / "fine3" / "wan_shim" / "etcd_voters.py"),
+             "--work-dir", str(self.work_dir), "--etcd", str(self.etcd_bin), "--voter-plan", str(vplan_path),
+             "--heartbeat-interval", str(int(self.control_store_fixture.get("heartbeat_ms") or 50)),
+             "--election-timeout", str(int(self.control_store_fixture.get("election_timeout_ms") or 500))],
+            env={"GOMEMLIMIT": str(self.control_store_fixture.get("gomemlimit") or "1024MiB"), "GOGC": "50"},
+        )
+
+    def _wan_register(self, ports_by_name: dict[str, int], role: str) -> None:
+        """Regions fixture: endpoints that are about to exist, each on the host of the process that will serve it."""
+        if self.wan is None:
+            return
+        for name, port in ports_by_name.items():
+            self.wan.register(self, int(port), self.wan.site_of(name, role), name)
+        self.wan.commit(self)
 
     def _start_validator_processes(self) -> None:
         from mesh.data.canon_server import generate_self_signed_tls
@@ -1388,6 +1498,8 @@ class SimCluster:
         ports = alloc_ports(len(val_ids) + 1)
         val_ports = ports[: len(val_ids)]
         gw_port = ports[-1]
+        self._wan_register({vid: val_ports[i] for i, vid in enumerate(val_ids)}, "validator_signer")
+        self._wan_register({"admission-gateway": gw_port}, "admission_gateway")
 
         self.validator_urls = []
         for idx, vid in enumerate(val_ids):
@@ -1412,6 +1524,12 @@ class SimCluster:
                     "--source-reissue-run-dir", str(self.run_dir),
                     # what this validator signed of the validator set chain (used only under sealed rotation)
                     "--link-state-file", str(keys_dir / f"{vid}.validator-set-signed.json"),
+                    # store recovery variant only: the validator's own witness of the control store
+                    *(["--etcd-endpoints", ",".join(self.etcd_endpoints),
+                       "--witness-state-dir", str(self.work_dir / "validator_witness" / vid)]
+                      if self._store_recovery_variant else []),
+                    *(["--attestation-release-dir", str(self.attestation_release_dir)]
+                      if self.attestation is not None and self.attestation_release_dir else []),
                 ],
                 status_url=f"{vurl}/healthz",
             )
@@ -1493,6 +1611,9 @@ class SimCluster:
                 "steps_per_round": 24,
                 "tokens_per_step": 4096,
             }
+            if self.attestation is not None and self.attestation_owner_config is not None:
+                spec["attestation"] = {"run_object": str(self.run_dir / "run-object.cbor"),
+                                       "config": dict(self.attestation_owner_config)}
             spec_file.write_text(json.dumps(spec, indent=2), encoding="utf-8")
             tp = self._spawn(
                 f"owner-{oi}",
@@ -1515,7 +1636,8 @@ class SimCluster:
             ready_files.append(r_file)
 
         # Wait for all dynamic owners to obtain admission and join dynamically
-        deadline = time.monotonic() + 90.0
+        # (with emulated regions a member's first heartbeats take up to minutes: a run ended at start on 90 s)
+        deadline = time.monotonic() + (90.0 if self.wan is None else 420.0)
         owner_docs: list[dict[str, Any]] = []
         for oi, (tp, rf) in enumerate(zip(self.owner_procs, ready_files)):
             while not rf.is_file():
@@ -1554,7 +1676,10 @@ class SimCluster:
                     tp.proc.terminate()
                 except Exception:
                     pass
-        deadline = time.monotonic() + 12.0
+        # With emulated regions an owner's offer in flight takes 6 to 20 s (its relay is far from the store): an
+        # owner ended after 12 s had not written its submission log, and the independent checker then called
+        # every offer of that owner "unknown" (an unpublished measurement, run n32_sr_move2: 15 divergences, one owner).
+        deadline = time.monotonic() + (12.0 if self.wan is None else 120.0)
         for tp in self.owner_procs:
             if tp.proc.poll() is None:
                 rem = max(0.1, deadline - time.monotonic())
@@ -1619,6 +1744,8 @@ class SimCluster:
             "--etcd-cluster-id", self.etcd_cluster_id,
             "--allow-pubkey-file", str(keys_dir / "canon-replica.pub"),
             "--io-workers", "8",
+            *(["--auth-workers", str(int(self.control_store_fixture["corpus_auth_workers"]))]
+              if self.control_store_fixture.get("corpus_auth_workers") else []),
         ]
         tp = self._spawn("canon-origin", "corpus", origin_argv, env=env, status_url=f"{origin_url}/healthz")
         wait_https_pinned_ok(f"{origin_url}/healthz", cert_sha, 30.0, tp.proc, "canon-origin")
@@ -1644,6 +1771,8 @@ class SimCluster:
                 "--etcd-cluster-id", self.etcd_cluster_id,
                 "--allow-pubkey-file", str(keys_dir / "canon-replica.pub"),
                 "--io-workers", "8",
+                *(["--auth-workers", str(int(self.control_store_fixture["corpus_auth_workers"]))]
+                  if self.control_store_fixture.get("corpus_auth_workers") else []),
             ]
             rtp = self._spawn(f"canon-replica-{r_idx}", "corpus_replica", rep_argv, env=env, status_url=f"{rep_url}/healthz")
             wait_https_pinned_ok(f"{rep_url}/healthz", cert_sha, 30.0, rtp.proc, f"canon-replica-{r_idx}")
@@ -1688,19 +1817,30 @@ class SimCluster:
         # relays' own sidecars do not serve one yet it exits with RETRY_UNAVAILABLE (code 89,
         # "WITHHELD"). A node supervisor starts it again; so does this launcher, at most six times
         # ten seconds apart, recording every restart like the trunk home restarts above.
-        for boot_attempt in range(7):
+        # Regions fixture only: with delays on its links the sidecar opens its control port BEFORE its first fetch is
+        # answered, and exits with the same code 89 afterwards (smoke of an unpublished measurement: `fetch_rejected closure
+        # schema`, exit 89, and the owners then wait 45 s for trust anchors in vain). So there the launcher also
+        # watches the sidecar for 12 s after the port opened, and allows twelve restarts. Without the fixture: as before.
+        _last = 12 if self.wan is not None else 6
+        for boot_attempt in range(_last + 1):
             tp = self._spawn("learner-pxp2p", "sidecar", argv, env=senv)
             try:
                 wait_tcp("127.0.0.1", ctl_port, 30.0, tp.proc, "learner-pxp2p")
+                if self.wan is not None:
+                    _stable = time.monotonic() + 12.0
+                    while time.monotonic() < _stable:
+                        if tp.proc.poll() is not None:
+                            raise RuntimeError(f"learner-pxp2p exited with code {tp.proc.returncode} after its port opened")
+                        time.sleep(0.25)
                 break
             except RuntimeError:
-                if boot_attempt == 6 or tp.proc.returncode != 89:
+                if boot_attempt == _last or tp.proc.returncode != 89:
                     raise
                 self.boot_restarts.append({"label": "learner-pxp2p", "attempt": boot_attempt + 1,
                                            "exit_code": tp.proc.returncode, "last_log_line": "RETRY_UNAVAILABLE (89)"})
                 (self.work_dir / "boot_restarts.json").write_text(
                     json.dumps(self.boot_restarts, indent=2) + "\n", encoding="utf-8")
-                print(f"[sim] learner-pxp2p boot refused (retryable), starting it again ({boot_attempt + 1}/6)", flush=True)
+                print(f"[sim] learner-pxp2p boot refused (retryable), starting it again ({boot_attempt + 1}/{_last})", flush=True)
                 self.processes = [p for p in self.processes if p is not tp]
                 time.sleep(10.0)
         self.sidecar_ctl = f"127.0.0.1:{ctl_port}"

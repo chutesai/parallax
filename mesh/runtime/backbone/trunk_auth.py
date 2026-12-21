@@ -178,6 +178,10 @@ def _submit_scalars_digest(env_dict: Mapping[str, Any], *, version: int = 1) -> 
     raw_gids = env_dict.get("grant_ids")
     if raw_gids:
         doc["grant_ids"] = [str(g) for g in raw_gids]
+    if env_dict.get("state_root"):      # sealed spot_state_commitment: the commitment is inside what the learner signs
+        doc["state_root"] = str(env_dict["state_root"])
+    if env_dict.get("data_span"):       # sealed spot_data_span: the batches the window trained on are inside what the learner signs
+        doc["data_span"] = str(env_dict["data_span"])
     if int(version) >= 2:
         doc["control"] = {
             "run_epoch": int(env_dict.get("run_epoch", 0) or 0),
@@ -736,6 +740,14 @@ class LearnerTrunkAuth:
             from mesh.control import open_admission as _OA
             raw_tok = tok_p.read_bytes()
             tok_bytes = None if _OA.is_open_admit_token(raw_tok) else raw_tok
+        if isinstance(run_object, Mapping):
+            # Sealed validator rotation only: the validator set links kept beside this learner's admission
+            # record (each is verified from the sealed set; nothing happens in any other run). Without
+            # them this process would hold the sealed set and refuse its own admission when the quorum
+            # that signed it contains a validator put in later.
+            from mesh.control import validator_set as _validator_set
+            if _validator_set.enabled(run_object):
+                _validator_set.feed_links_file(run_object, tok_p.parent / _validator_set.LINKS_FILE)
         raw_hp = policy.get("home_pubkeys") or {}
         hp = {str(k): bytes.fromhex(str(v)) for k, v in raw_hp.items()}
         reader = open_admission_reader
@@ -1245,9 +1257,21 @@ class RelayTrunkAuthVerifier:
                 int(hid): bytes.fromhex(str(hpub))
                 for hid, hpub in (data.get("home_pubkeys") or {}).items()
             }
+            ctrl_key = bytes.fromhex(ctrl_hex) if ctrl_hex else None
+            # The sealed run object's registered home keys, and the control key the relay's verified
+            # runtime holds, win over the file's (design ruling: no file named by an environment
+            # variable replaces a sealed value; the home reads them in this order already,
+            # ops/a1/run_syncer_home.py registered_home_pubkeys). The file still gives what no run
+            # object seals: the admitted nodes of the existing tier.
+            _sealed_lth = _sealed_ro.get("legacy_trunk_home") if isinstance(_sealed_ro, Mapping) else None
+            if isinstance(_sealed_lth, Mapping) and _sealed_lth.get("home_pubkeys"):
+                homes = {int(hid): bytes.fromhex(str(hpub)) for hid, hpub in _sealed_lth["home_pubkeys"].items()}
+            _sealed_ctrl = getattr(dyn_runtime, "control_pubkey", None) if dyn_runtime is not None else None
+            if _sealed_ctrl:
+                ctrl_key = bytes(_sealed_ctrl)
             return cls(
                 require_auth=bool(data.get("require_auth", True)) or require_env or sealed_requires,
-                control_service_pubkey=bytes.fromhex(ctrl_hex) if ctrl_hex else None,
+                control_service_pubkey=ctrl_key,
                 admitted_nodes=admitted,
                 home_pubkeys=homes,
                 max_skew_s=max_skew_s,
@@ -1856,6 +1880,16 @@ class RelayTrunkAuthVerifier:
             # term it is signed at was granted to the signing home by the validators (the grant rides in
             # the proof and is verified here, by this relay, against the sealed validator keys).
             require_granted_term(book, int(rec["fragment_id"]), term, expected_pub, proof)
+            if TERM_GRANT_FIELD not in proof:
+                # The term is granted (this relay holds the grant) but the proof came without it: a home
+                # between two leases signs without its grant at hand, and a peer's page says a grant once.
+                # What this relay stores and hands on carries the grant, so that a reader that has never
+                # seen it (a learner that joins later, the independent checker) can verify the record's
+                # term from this relay alone.
+                import base64 as _b64
+                _held = book.grant_bytes(int(rec["fragment_id"]), int(term))
+                if _held:
+                    proof = dict(proof, **{TERM_GRANT_FIELD: _b64.b64encode(_held).decode("ascii")})
         return proof
 
     def _term_grant_book(self):
@@ -1908,6 +1942,21 @@ class RelayTrunkAuthVerifier:
             for key in list(out):
                 proof = out[key]
                 b64 = proof.get(TERM_GRANT_FIELD) if isinstance(proof, Mapping) else None
+                if b64 is None and isinstance(proof, Mapping):
+                    # a proof stored without its grant (before this relay kept it with every proof): the
+                    # grant this relay verified for that fragment and term, when it holds it
+                    try:
+                        import base64 as _b64
+                        _f, _t = int(str(key).split(":", 1)[0]), int(proof.get("term", 0))
+                        _held = book.grant_bytes(_f, _t)
+                        if _held is None and f"{_f}:{_t}" not in grants and _t >= book.term(_f):
+                            # (only for a term at or above the newest this relay holds: the store's row is
+                            #  the newest grant; an earlier term's grant is not read from there)
+                            self._refresh_term_grant(book, _f)
+                            _held = book.grant_bytes(_f, _t)
+                        b64 = _b64.b64encode(_held).decode("ascii") if _held else None
+                    except Exception:  # noqa: BLE001 - no grant to say; the proof goes out as stored
+                        b64 = None
                 if b64 is None:
                     continue
                 out[key] = {k: v for k, v in proof.items() if k != TERM_GRANT_FIELD}

@@ -441,6 +441,12 @@ class ServiceComposition:
             # a distinct preferred shard (whichever relay wins heads defers via _heads_leader_state),
             # spreading shards 1-per-relay without leaving an idle non-heads relay.
             sorted_peers = sorted(r.relays.keys()) if isinstance(getattr(r, "relays", None), dict) else []
+            # Sealed dedicated control relay placement (scale_profile.control_relays_dedicated): a voter relay
+            # leads no grant shard and has no place in the preferred order. Otherwise nothing changes.
+            from mesh.control import scale_profile as _scale_profile
+            _control_only = bool(multi_shard and _scale_profile.control_relays_dedicated(r.ro))
+            if _control_only:
+                sorted_peers = [p for p in sorted_peers if p not in getattr(r, "voters", {})]
             my_idx = sorted_peers.index(r.node.peer_id) if r.node.peer_id in sorted_peers else -1
             if multi_shard and my_idx >= 0:
                 preferred_shard = my_idx % shard_count
@@ -468,7 +474,10 @@ class ServiceComposition:
                 from .shard_balance_wiring import relay_shard_balance
                 shard_balance = relay_shard_balance(r, self.data_services, _balance_block,
                     shard_count=shard_count, preferred_shard=preferred_shard)
+            from mesh.control import relay_capacity as _relay_capacity
             for s_idx in range(shard_count):
+                if _control_only and r.node.peer_id in getattr(r, "voters", {}):
+                    break                     # a dedicated control relay: no grant shard, no retention
                 svc_name = grant_shard_service_name(s_idx)
                 ret_name = grant_shard_retention_service_name(s_idx)
                 election = r.service_election(
@@ -513,6 +522,7 @@ class ServiceComposition:
                     other_shard_defer_s=min(30.0, max(6.0, float(shard_count) * 3.5)) if multi_shard else 6.0,
                     shard_balance=shard_balance,
                     shard_id=s_idx,
+                    capacity_poll=_relay_capacity.shard_poll(r.ro) if multi_shard else None,   # sealed relay_capacity; absent: None
                 )
                 self.data_services[s_idx] = ds
                 if s_idx == 0:
@@ -1112,6 +1122,31 @@ class ServiceComposition:
             self.opening_service = None
             self._publish_contexts()
 
+    def _store_restore_covers_clock(self, current, sample) -> bool:
+        """True when a verified store restore statement that names this store gave up the revision at which this
+        relay saw ``current`` (a clock above the store's) and the sample at hand was read after it."""
+        from mesh.control import store_recovery as _SR
+        r = self.runtime
+        if _SR.policy(r.ro) is None:
+            return False
+        try:
+            cid = getattr(r.store, "cluster_id", None)
+            found = _SR.read_statement(r.store, r.services_partition, r.ro,
+                                       etcd_cluster_id=None if cid is None else format(int(cid), "x"))
+        except Exception:
+            return False
+        if found is None:
+            return False
+        lost = int(found["payload"]["last_lost_revision"])
+        covered = int(current["revision"]) <= lost < int(sample["revision"])
+        if covered:
+            import logging
+            logging.getLogger(__name__).warning(
+                "STORE_RESTORE_CLOCK_ACCEPTED statement=%s held_clock_seq=%d held_served=%d held_revision=%d "
+                "store_clock_seq=%d store_served=%d store_revision=%d", found["id"][:16], current["clock_seq"],
+                current["served"], current["revision"], sample["clock_seq"], sample["served"], sample["revision"])
+        return covered
+
     def clock_sample(self):
         reader = self._clock_reader
         for attempt in range(2):
@@ -1141,6 +1176,14 @@ class ServiceComposition:
                     if attempt == 0:
                         continue
                     raise DynError(D.HEAD_STALE, "committed allocation clock revision overtaken")
+                if current is not None and (sample["clock_seq"] < current["clock_seq"] or sample["served"] < current["served"]) \
+                        and self._store_restore_covers_clock(current, sample):
+                    # Sealed relay_tier_policy.store_recovery: the operator's store restore statement gave up the
+                    # store revisions in which this relay saw the higher clock. The restored store's clock is
+                    # the committed one; this relay's memory of the lost one is dropped, once (the new sample's
+                    # revision is beyond what the statement covers).
+                    reader.current = None
+                    current = None
                 if current is not None and sample["clock_seq"] < current["clock_seq"]:
                     raise DynError(D.HEAD_STALE, "committed allocation clock sequence regressed")
                 return reader.offer(sample)

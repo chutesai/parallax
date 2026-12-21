@@ -560,7 +560,7 @@ fn sybil_inserts(now: u64, honest_addr: &Multiaddr) -> usize {
 }
 
 #[test]
-fn g22_signed_gossip_with_a_bad_application_record_does_not_forward() {
+fn signed_gossip_with_a_bad_application_record_does_not_forward() {
     let now = now_ms();
     let addr: Multiaddr = "/ip4/192.0.2.10/tcp/4001".parse().unwrap();
     let fleet = build_fleet(&[RelaySpec { seed: 1, addr }], now);

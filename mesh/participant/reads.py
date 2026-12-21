@@ -188,6 +188,9 @@ class ParticipantReads:
         self.network_bytes = 0
         self.blob_mirror = None
         self.blob_cache_write_dir = None
+        self.blob_cache_bound = None
+        self.export_read_report = False
+        self._sources_printed = 0.0
         self._export_scope = threading.local()
         self.mirror_fetches = 0
         self.mirror_bytes = 0
@@ -196,7 +199,8 @@ class ParticipantReads:
         self._clock = None
         self._lock = threading.Lock()
 
-    def use_local_sources(self, *, cache_dirs=(), mirror_urls=(), cache_write=False):
+    def use_local_sources(self, *, cache_dirs=(), mirror_urls=(), cache_write=False,
+                          cache_max_bytes=0, cache_min_free_bytes=0):
         """Learner-local blob sources tried before the relays; every blob is still checked against its CID.
 
         ``cache_dirs`` are read first, then ``mirror_urls`` (untrusted HTTP servers), then the relays.
@@ -217,6 +221,37 @@ class ParticipantReads:
             from mesh.participant.blob_mirror import MirrorClient
             self.blob_mirror = MirrorClient(tuple(mirror_urls))
         self.blob_cache_write_dir = dirs[0] if cache_write else None
+        if cache_write and (cache_max_bytes or cache_min_free_bytes):
+            # A bound on what the cache keeps (learner-local): least recently used blobs go first,
+            # and blobs of an export this learner no longer reads are removed.
+            from mesh.participant.blob_mirror import BoundedBlobCache
+            self.blob_cache_bound = BoundedBlobCache(dirs[0], max_bytes=cache_max_bytes,
+                                                     min_free_bytes=cache_min_free_bytes)
+
+    def note_export_root(self, root_cid) -> None:
+        if self.blob_cache_bound is not None:
+            self.blob_cache_bound.note_export_root(root_cid)
+
+    def export_source_stats(self) -> dict:
+        out = dict(cache_hits=self.local_cache_hits, cache_hit_bytes=self.local_cache_bytes,
+                   mirror_fetches=self.mirror_fetches, mirror_bytes=self.mirror_bytes,
+                   relay_fetches=self.network_fetches, relay_bytes=self.network_bytes,
+                   cache_writes=self.cache_writes, single_flight=bool(getattr(self.cache, 'single_flight', False)),
+                   single_flight_waits=int(getattr(self.cache, 'single_flight_waits', 0)))
+        if self.blob_cache_bound is not None:
+            out['cache'] = self.blob_cache_bound.stats()
+        return out
+
+    def _print_sources(self, *, final=False) -> None:
+        # One line a minute while the export is read, only for a learner that asked for the report.
+        if not self.export_read_report:
+            return
+        now = time.monotonic()
+        if not final and now - self._sources_printed < 60.0:
+            return
+        self._sources_printed = now
+        import json
+        print('EXPORT_READ_SOURCES ' + json.dumps(self.export_source_stats(), sort_keys=True), flush=True)
 
     @contextlib.contextmanager
     def export_read_scope(self):
@@ -237,6 +272,11 @@ class ParticipantReads:
 
     def _store_verified(self, cid: bytes, raw: bytes) -> None:
         if self.blob_cache_write_dir is None or not self._in_export_scope():
+            return
+        if self.blob_cache_bound is not None:
+            if self.blob_cache_bound.store(cid, raw):
+                self.cache_writes += 1
+            self._print_sources()
             return
         from mesh.participant.blob_mirror import store_blob
         if store_blob(self.blob_cache_write_dir, cid, raw):
@@ -261,6 +301,9 @@ class ParticipantReads:
             if verified is not None:
                 self.local_cache_hits += 1
                 self.local_cache_bytes += len(verified)
+                if self.blob_cache_bound is not None and root == self.blob_cache_write_dir:
+                    self.blob_cache_bound.used(cid)
+                    self._print_sources()
                 return verified
         return None
 
@@ -306,6 +349,8 @@ class ParticipantReads:
             self.network_fetches += 1
             self.network_bytes += len(verified)
             self._store_verified(cid, verified)
+            if self._in_export_scope():
+                self._print_sources()
             return verified
         fetch._cache_identity = (
             "participant_reads",

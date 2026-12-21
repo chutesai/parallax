@@ -1,4 +1,4 @@
-"""The independent checker verifies each accepted offer's LEARNER signature (label lane-check).
+"""The independent checker verifies each accepted offer's LEARNER signature (label an internal lane).
 
 A checker that folds an offer "as the relays hold it" trusted the relays for whose offer it is and for the
 numbers beside the packets (lane norms, token and step counts, grant ids). A learner signs its offer: the
@@ -27,7 +27,7 @@ SC = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(SC)
 
 BOTH = pytest.mark.parametrize("which", ["simulator", "kit"])
-RUN_ID = "fx-check-learner-signatures"
+RUN_ID = "check-learner-signatures"
 ROUNDS = 3
 
 

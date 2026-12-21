@@ -4,6 +4,9 @@ import json
 
 
 def main(argv=None):
+    # inside a release bundle the native kernels are the release's artefacts and nothing compiles
+    from mesh.participant.backends import kernel_artifacts
+    kernel_artifacts.install()
     try:
         from mesh.node_supervisor.stack_dump import register_stack_dump_signal
         register_stack_dump_signal()

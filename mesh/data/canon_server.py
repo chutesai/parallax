@@ -46,6 +46,7 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 
 from mesh.control import schema as S
+from mesh.runtime.backbone import pq_kex as _pq_kex
 from mesh.data.canon_index import (
     CidxDiskCache,
     DEFAULT_CIDX_MAX_BYTES,
@@ -92,6 +93,7 @@ __all__ = [
     "serve_canon_replica",
 ]
 
+from mesh.runtime import said_hooks as _said_hooks
 log = logging.getLogger(__name__)
 
 
@@ -196,6 +198,37 @@ def generate_self_signed_tls(
 # ---------------------------------------------------------------------------
 # Fleet-identity request authentication (P1-1)
 # ---------------------------------------------------------------------------
+
+class _RowsOfOneCheck:
+    """The control store, with the rows of ONE member check read in one request.
+
+    Sealed ``relay_tier_policy.wide_area.member_reads_together``. ``read_together(keys)`` reads the keys in one
+    read-only transaction (one revision) and keeps the rows for the calling thread; a later ``get`` of one
+    of those keys AT THAT REVISION, by the same thread, is answered from them; ``done()`` drops them.
+    Any other read, and every other call, goes to the store. Nothing is kept from one check to the next.
+    """
+
+    def __init__(self, store) -> None:
+        self._store = store
+        self._mine = threading.local()
+
+    def __getattr__(self, name):
+        return getattr(self._store, name)
+
+    def read_together(self, keys):
+        rows, rev = self._store.get_many(list(keys))
+        self._mine.rows, self._mine.rev = rows, rev
+        return rows, rev
+
+    def done(self) -> None:
+        self._mine.rows = None
+
+    def get(self, key, *, revision: int = 0):
+        rows = getattr(self._mine, "rows", None)
+        if rows is not None and revision and revision == self._mine.rev and key in rows:
+            return rows[key], revision
+        return self._store.get(key, revision=revision)
+
 
 class FleetMemberAuthenticator:
     """Authenticates canon HTTP reads against fleet membership (etcd ``members/0``, upstream origin, or explicit table).
@@ -340,8 +373,47 @@ class FleetMemberAuthenticator:
             return None
         from mesh.control import members as M
         p = self._members_part
+        together = self._rows_of_one_check()
+        if together is None:
+            return self._lookup_etcd_rows(pid, inc, None)
         try:
-            part_row, rev = self._etcd_store.get(p.key(S.rest("part", pid)))
+            return self._lookup_etcd_rows(pid, inc, together)
+        finally:
+            together.done()
+
+    def _rows_of_one_check(self):
+        """The store that reads one check's rows in one request, when that is sealed; else None."""
+        from mesh.control import wide_area as _WA
+        if self._run_object is None or not _WA.value(self._run_object, "member_reads_together"):
+            return None
+        store = self._etcd_store
+        if not isinstance(store, _RowsOfOneCheck):
+            store = self._etcd_store = _RowsOfOneCheck(store)
+            self._oa_reader = None          # the admission reader is rebuilt on this store
+        return store
+
+    def _lookup_etcd_rows(self, pid: str, inc: int, together) -> bytes | None:
+        from mesh.control import members as M
+        p = self._members_part
+        try:
+            if together is not None:
+                from mesh.control import learner_tier as _LT, open_admission as _OA
+                part_key = p.key(S.rest("part", pid))
+                rows, rev = together.read_together((
+                    part_key,
+                    p.key(S.rest(_LT.PREFIX_LEARNER_FENCE, pid, inc)),
+                    p.key(S.rest(_LT.PREFIX_LEARNER_SESSION, pid)),
+                    p.key(S.rest("fence", pid, inc)),
+                    p.key(S.rest("pterm", pid)),
+                    p.key(_OA.KEY_LOG_HEAD),
+                    p.key(S.rest(_OA.PREFIX_REVOKE, pid)),
+                    p.key(S.rest(_OA.PREFIX_ADMIT, pid)),
+                    # (store lane) the first admission log entry: a run without a log head asks for it on every check
+                    p.key(_OA.log_entry_suffix(1)),
+                ))
+                part_row = rows[part_key]
+            else:
+                part_row, rev = self._etcd_store.get(p.key(S.rest("part", pid)))
             if part_row is None:
                 if self._run_object is None:
                     return None
@@ -1169,7 +1241,7 @@ def make_upstream_auth_lookup(
                         if pin is not None:
                             ctx.check_hostname = False
                             ctx.verify_mode = ssl.CERT_NONE
-                    conn = http.client.HTTPSConnection(host, port, timeout=timeout_s, context=ctx)
+                    conn = http.client.HTTPSConnection(host, port, timeout=timeout_s, context=_pq_kex.apply_to_context(ctx))
                     if pin is not None and not using_run_ca:
                         conn.connect()
                         if conn.sock is not None:
@@ -1499,7 +1571,7 @@ class CanonReplicaStore:
                     if self._upstream_tls_sha256 is not None:
                         ctx.check_hostname = False
                         ctx.verify_mode = ssl.CERT_NONE
-                conn = http.client.HTTPSConnection(host, port, timeout=self._timeout_s, context=ctx)
+                conn = http.client.HTTPSConnection(host, port, timeout=self._timeout_s, context=_pq_kex.apply_to_context(ctx))
             else:
                 conn = http.client.HTTPConnection(host, port, timeout=self._timeout_s)
             conn._using_run_ca = using_run_ca
@@ -1542,6 +1614,7 @@ class CanonReplicaStore:
                     with self._lock:
                         self.upstream_fetches += 1
                     status = int(resp.status)
+                    _said_hooks.canon_note(self, "upstream", status < 500, f"HTTP {status}")
                     if status == 200 or status == 404:
                         return status, resp_headers, body
                     last_resp = (status, resp_headers, body)
@@ -1553,6 +1626,7 @@ class CanonReplicaStore:
                 except Exception as exc:
                     self._drop_up_conn(idx)
                     last_exc = exc
+                    _said_hooks.canon_note(self, "upstream", False, exc)
                     log.warning(
                         "CANON_REPLICA_UPSTREAM_ERROR url=%s path=%s attempt=%d err=%s",
                         self.upstream_urls[idx], path, attempt + 1, exc,
@@ -1719,7 +1793,7 @@ class CanonReplicaStore:
                 if self._upstream_tls_sha256 is not None:
                     ctx.check_hostname = False
                     ctx.verify_mode = ssl.CERT_NONE
-                conn = http.client.HTTPSConnection(host, port, timeout=self._timeout_s, context=ctx)
+                conn = http.client.HTTPSConnection(host, port, timeout=self._timeout_s, context=_pq_kex.apply_to_context(ctx))
                 if self._upstream_tls_sha256 is not None:
                     conn.connect()
                     if conn.sock is not None:
@@ -2290,6 +2364,7 @@ class CanonAsyncServer:
         head_only: bool = False,
         keep_alive: bool = True,
     ) -> None:
+        _said_hooks.canon_answered(self, writer, code, body)
         lines = [
             f"HTTP/1.1 {code} {reason}",
             f"Content-Type: {content_type}",
@@ -2307,6 +2382,7 @@ class CanonAsyncServer:
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         if self._active_conns >= self.max_connections:
+            _said_hooks.canon_dropped(self, writer, "max_connections")
             writer.close()
             return
         self._active_conns += 1
@@ -2367,6 +2443,12 @@ class CanonAsyncServer:
                         break
                     continue
 
+                if path == "/healthz/deep":  # what the server last saw of its member store and its origin; no signature, no probe
+                    await self._write_response(writer, *_said_hooks.canon_deep_health(self), "application/json", head_only=head_only, keep_alive=keep_alive)
+                    if not keep_alive:
+                        break
+                    continue
+
                 if self.max_inflight_requests > 0 and self._inflight_requests >= self.max_inflight_requests:
                     self.backpressure_rejects += 1
                     await self._write_response(
@@ -2392,7 +2474,9 @@ class CanonAsyncServer:
                             auth_identity = await loop.run_in_executor(
                                 self._auth_pool, self.authenticator.authenticate, method, target, headers
                             )
+                            _said_hooks.canon_note(self, "member_store", True)
                         except DynError as exc:
+                            _said_hooks.canon_note(self, "member_store", exc.status != D.RETRY_UNAVAILABLE, exc)
                             err_body = json.dumps({"error": str(exc), "dyn_status": exc.status.name}).encode("utf-8")
                             if exc.status == D.RETRY_UNAVAILABLE:
                                 await self._write_response(
@@ -2638,7 +2722,7 @@ def _build_ssl_context(cert_file: str | Path | None, key_file: str | Path | None
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
-    return ctx
+    return _pq_kex.apply_to_context(ctx, what="data server")
 
 
 def serve_canon(

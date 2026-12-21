@@ -186,6 +186,26 @@ class RobustNormTracker:
             reject_bound=reject_b,
         )
 
+    def _small_cohort_reference(self, key: Hashable, n_offers: int, round_id: int | None) -> tuple[float, float] | None:
+        """(median, mad) a round of fewer than three offers is screened against when the run sealed
+        norm_small_cohort_prior, the class has a sealed prior in force and the history's baseline is
+        BELOW that prior; None = the rule before the key (the history). The pair is the one a fresh
+        history gives (`snapshot` with no round observed). The key never tightens a screen: where the
+        history stands at or above the prior, the history is used as before."""
+        if not bool(getattr(self.policy, "norm_small_cohort_prior", False)) or n_offers >= 3:
+            return None
+        bounds = getattr(self.policy, "norm_stage_boundaries", ()) or ()
+        if bounds and round_id is not None and self.stage_for_round(round_id) > 0:
+            return None      # the sealed prior describes the first stage only
+        prior = self._prior_for_key(key)
+        if not prior > 0.0:
+            return None
+        med = max(prior, self.policy.norm_floor)
+        snap = self.snapshot(key, round_id=round_id)
+        if snap.warmed_up and snap.median >= med:
+            return None
+        return med, max(0.25 * med, self.policy.norm_floor)
+
     def _evaluate(self, norm: float, med: float, mad: float) -> GuardVerdict:
         if not (math.isfinite(norm) and norm >= 0.0):
             return GuardVerdict.reject("guard_nonfinite:norm")
@@ -257,6 +277,11 @@ class RobustNormTracker:
 
         finite_vals = [float(v) for v in norms.values() if math.isfinite(float(v)) and float(v) >= 0.0]
         snap = self.snapshot(key, round_id=round_id)
+        small = self._small_cohort_reference(key, len(finite_vals), round_id)
+        if small is not None:
+            # Sealed norm_small_cohort_prior: one or two offers are held to the sealed prior alone.
+            med, mad = small
+            return {k: self._evaluate(float(v), med, mad) for k, v in norms.items()}
         if snap.warmed_up:
             med, mad = snap.median, snap.mad
         elif len(finite_vals) >= 3:
@@ -340,6 +365,12 @@ class RobustNormTracker:
         # dozen rounds, slow enough that one cohort of near-zero updates changes little (the
         # baseline is the median of the round history).
         down_r = max(step_r, _MAX_DOWN_STEP_RATIO)
+        if (snap.warmed_up and snap.median > 0.0 and len(vals) < 3
+                and bool(getattr(self.policy, "norm_small_cohort_prior", False))):
+            # Sealed norm_small_cohort_prior: a round of one or two leaves the history as it is. Without
+            # the key it appends a copy of the current baseline, and in a fleet whose rounds are often
+            # that small those copies hold the baseline back while the learning rate rises.
+            return None
         if snap.warmed_up and snap.median > 0.0:
             if len(vals) < 3:
                 # Cohorts of 1..2 cannot move the baseline in either direction
@@ -348,7 +379,9 @@ class RobustNormTracker:
                 # The downward step is taken from the latest entry (the window median lags it).
                 hist_now = self._history.get(key)
                 last = float(hist_now[-1]) if hist_now else snap.median
-                round_med = min(max(raw_med, min(last, snap.median) / down_r), snap.median * step_r)
+                # Sealed norm_step_from_latest: the upward step too is taken from the latest entry.
+                up_from = max(last, snap.median) if bool(getattr(self.policy, "norm_step_from_latest", False)) else snap.median
+                round_med = min(max(raw_med, min(last, snap.median) / down_r), up_from * step_r)
         elif prior > 0.0:
             round_med = min(max(raw_med, prior / down_r), prior * step_r) if len(vals) >= 3 else prior
         else:

@@ -409,7 +409,12 @@ def retire(ro, store, rec: dict[str, Any], *, signer_seed: bytes, certificates: 
         issued_unix_ms=now_ms, expiry_unix_ms=now_ms + 300_000, action=action, leave_auth=auth, certificates=certificates,
         tolerate_unreachable=True)
     resp, attempts = commit_with_retry(lambda: submit_relay_leave_rpc(
-        [e for e in relays if e != _bulk(rec)], leave_record=q["leave_record"], peer_id=bytes(rec["peer_id"]), reason=action))
+        [e for e in relays if e != _bulk(rec)], leave_record=q["leave_record"], peer_id=bytes(rec["peer_id"]),
+        # the registry's last step takes "leave" or "death" (mesh/control/relays.py, Registry.gone): an operator's
+        # revocation is of a host that is gone. Passing the action's own name made that step raise after the first
+        # step had committed, and the record stayed "draining" for good (no validator signs for a record that is
+        # not active, so the retirement could not be made again)
+        reason=("death" if action == "revoke" else action)))
     return {"ok": bool(resp.get("ok")), "action": action, "commit_attempts": attempts, "seconds": round(time.time() - t0, 2),
             "response": {k: str(v)[:200] for k, v in resp.items()}}
 

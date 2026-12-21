@@ -162,7 +162,7 @@ $C summary --work-dir $WORK
 
 ## Notes
 
-- Relays on a production run. `relays --auto-resume` is classed PROOF-ONLY in [production_policy.py](../../../mesh/control/production_policy.py) and `start relays` in [prodshape_ctl.py](../../../ops/launch/fine3/prodshape_ctl.py) always passes it. A switch to leave it out is not implemented. The direct command is `$L relays --work-dir $WORK --root-pub $ROOT_PIN --supervise --duration-s 0`; `wait relays` expects the pid and log files that `start` writes.
+- Relays on a production run. `relays --auto-resume` is classed PROOF-ONLY in [production_policy.py](../../../mesh/control/production_policy.py) and `start relays` in [prodshape_ctl.py](../../../ops/launch/fine3/prodshape_ctl.py) always passes it. A switch to leave it out is not implemented. Re-entry on a production run uses `authorize-reentry`; see [day-two.md](day-two.md). The direct command is `$L relays --work-dir $WORK --root-pub $ROOT_PIN --supervise --duration-s 0`; `wait relays` expects the pid and log files that `start` writes.
 - One-machine profile. Set all four addresses to `127.0.0.1`, use `SHAPE=fine3_p2_e8_k2_d128_cpu` and `--physical-inner-lr-ppm 50000`, and build the inputs first with `$C cpu-inputs --out /srv/parallax/inputs --shape $SHAPE --blocks-per-member 144`.
 - `$C doc-commands` prints the exact command line `start` runs for each role.
 - All flags are defined in `_build_arg_parser` of [launch_common.py](../../../ops/launch/fine3/launch_common.py) and `main` of prodshape_ctl.py.

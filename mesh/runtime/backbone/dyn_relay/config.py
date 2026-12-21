@@ -33,6 +33,10 @@ class RelayConfig:
     control_key: Path | None = field(default=None, repr=False)
     backend_network_ids: tuple[str, ...] = ()
     allow_legacy_unmarked: bool = False
+    # Where this relay finds signed releases (and, beside each, the release's protection-library secret)
+    # for sealed attestation and learner_protection. A location only: what is done with it is selected by
+    # the sealed run keys. None: releases come from the control store alone.
+    attestation_release_dir: Path | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls, env=None, *, allow_legacy_unmarked: bool = False):
@@ -83,6 +87,7 @@ class RelayConfig:
             else None,
             networks,
             bool(allow_legacy_unmarked),
+            Path(env["MESH_DYN_ATTEST_RELEASE_DIR"]).resolve() if env.get("MESH_DYN_ATTEST_RELEASE_DIR") else None,
         )
 
     def plan(self, now_ms):
@@ -181,12 +186,12 @@ MAX_SCALED_ADMISSION_SLOTS = 1024
 
 
 def scale_relay_slots_enabled(run_object=None) -> bool:
-    raw = os.environ.get("MESH_SCALE_RELAY_SLOTS", "").strip().lower()
-    if raw in {"0", "false", "no", "off"}:
-        return False
-    if raw in {"1", "true", "yes", "on"}:
+    """Whether this relay scales its admission slots. A run that seals open admission scales: no
+    environment variable turns that off (design ruling). Without it the variable decides, as before."""
+    if isinstance(run_object, dict) and bool(run_object.get("open_admission")):
         return True
-    return isinstance(run_object, dict) and bool(run_object.get("open_admission"))
+    raw = os.environ.get("MESH_SCALE_RELAY_SLOTS", "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
 
 
 def admission_slots(run_object, *, env=None):
@@ -194,7 +199,9 @@ def admission_slots(run_object, *, env=None):
     slots = run_object.get("admission_slots", S1_ADMISSION_SLOTS) if isinstance(run_object, dict) else S1_ADMISSION_SLOTS
     if type(slots) is not int or slots < 1:
         raise ValueError("admission_slots must be a positive integer")
-    if scale_relay_slots_enabled(run_object):
+    sealed_slots = isinstance(run_object, dict) and "admission_slots" in run_object
+    # a run that seals admission_slots has that many: the variable raises only the unsealed default
+    if scale_relay_slots_enabled(run_object) and not sealed_slots:
         env_raw = os.environ.get("MESH_DYN_MAX_CONCURRENCY", "").strip()
         if env_raw:
             try:

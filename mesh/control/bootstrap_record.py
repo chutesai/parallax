@@ -485,6 +485,10 @@ def fetch_from_url(url: str, *, timeout_s: float = 5.0) -> bytes:
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
+        # Sealed transport_security.pq_kex of this process, when it holds a run object. Before
+        # that (a first contact) nothing but this GET is sent, and the answer is a public record.
+        from mesh.runtime.backbone import pq_kex
+        pq_kex.apply_to_context(ctx, what="bootstrap location")
     # A location is asked where it is: a redirect (to another host, to loopback, to a cloud
     # metadata address on the learner's own machine) is an error, never followed.
     handlers: list = [_NoRedirect()]
@@ -884,6 +888,9 @@ def main(argv: list[str] | None = None) -> int:
     rs.add_argument("--bundle", default="")
     args = ap.parse_args(argv)
     ro = _load_run_object(Path(args.run_dir))
+    # this command's own TLS clients (control store, locations, relays) are under the sealed pq_kex
+    from mesh.runtime.backbone import tls as _btls
+    _btls.adopt_sealed_pq_kex(ro)
     if not gate(ro):
         print("REFUSED: this run does not seal relay_tier_policy.signed_bootstrap", file=sys.stderr)
         return 2

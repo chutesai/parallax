@@ -573,8 +573,9 @@
       "upstream_sha256": "3089261363ab59677a7adf1f0b24d6e4ab554caa4a0fd68d20d6f97a30054db4"
     },
     {
-      "packaged_sha256": "8c17c21e3e9d1d824f61f10401370a2f5950fe924592e78cf12059f7a83ade43",
+      "packaged_sha256": "fa8e190a43c274daeeb714b6a3762205242c171d83940908a02a6406a691a6e7",
       "path": "batches.py",
+      "small_vocabulary_adaptation": "ids folded into a vocabulary smaller than the corpus's, as the Spark backend folds them; upstream hash retained",
       "upstream_sha256": "8c17c21e3e9d1d824f61f10401370a2f5950fe924592e78cf12059f7a83ade43"
     },
     {

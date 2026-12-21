@@ -244,6 +244,8 @@ class AcceptedSpark:
                 local_directory=getattr(self.checkpoint, 'directory', None),
                 fast_restore_env=_os.environ.get('MESH_CKPT_FAST_RESTORE', '0'),
                 construct_from_checkpoint=_local_options.get('construct_from_checkpoint'),
+                export_transport=(getattr(self.checkpoint, 'transport', None) is not None
+                                  and self._is_non_owner_subject()),
             )
             def _layout_placeholders(node):
                 if type(node) is dict:
@@ -418,17 +420,20 @@ class AcceptedSpark:
         return dict(extras,owner_ledger=NativeOwnerLedger(self.artifacts.run))
 
 
-def construct_from_placeholders(*, local_directory, fast_restore_env, construct_from_checkpoint):
+def construct_from_placeholders(*, local_directory, fast_restore_env, construct_from_checkpoint,
+                                export_transport=False):
     """Whether construct() may build empty tensors instead of fetching the genesis initializer.
 
     The checkpoint restore that follows construction overwrites every one of those tensors and
     then compares the whole resident state with the authenticated manifest, so the initializer
     bytes are not needed when a restore is certain to follow.  That is the case
     - for a local checkpoint when the kit's fast-restore switch is on (base behaviour), and
-    - for any checkpoint, local or fetched, when the learner chose ``construct_from_checkpoint``.
+    - for any checkpoint, local or fetched, when the learner chose ``construct_from_checkpoint``, and
+    - for a non-owner learner of a run that sealed ``model.join_transport`` (``export_transport``): the
+      initializer holds every expert bank once more, and a join that fetched it would undo the transport.
     """
     env_on = str(fast_restore_env).strip().lower() not in ('0', 'false', 'no', 'off', '')
-    if construct_from_checkpoint is True:
+    if construct_from_checkpoint is True or export_transport is True:
         return True
     return local_directory is not None and env_on
 
@@ -496,6 +501,7 @@ def spark_export(artifacts, run, execution_recipe_id):
     desc = artifacts.value['descriptor']
     require(type(desc) is dict and set(desc) == {'kind','initializer','recipe','checkpoint',
         'documents','rates','bookkeeping'} | ({'owner_state'} if desc.get('kind') == 'spark-main-v2' else set())
+        | ({'transport'} if S.join_transport_of(run) else set())
         and desc['kind'] in ('spark-main-v1','spark-main-v2'),D.REFUSED_BINDING)
     recipe,init = artifacts.read_value(desc['recipe']),artifacts.read_value(desc['initializer'])
     from mesh.runtime.fleet_native_recipe import check
@@ -550,9 +556,29 @@ def spark_export(artifacts, run, execution_recipe_id):
         require(S.binding_of(asdict(identity)) == S.binding_of(run) and (identity.layer,identity.expert) == key,
                 D.WRONG_RUN)
         expectations[key] = ExpertExpectation(identity,value['checksum'],TensorSpec(**value['factor_spec']))
+    transport = None
+    if 'transport' in desc:
+        # Sealed model.join_transport: the export omits derived tensors and stores bank chunks encoded.
+        from mesh.backends.spark_gb10 import export_transport
+        from mesh.backends.spark_gb10.checkpoint import _validate_structure
+        try:
+            _validate_structure(row['state'])
+            transport = export_transport.parse(artifacts.read_value(desc['transport']), row['state'])
+        except (TypeError, ValueError, KeyError, AttributeError) as exc:
+            # A manifest or transport that is not of the expected form is a refusal, not another exception.
+            require(False, D.REFUSED_BINDING, f'export transport or manifest is malformed: {type(exc).__name__}')
+        require(transport.features == S.join_transport_of(run), D.REFUSED_BINDING,
+                'export transport differs from the sealed model.join_transport')
+        # The payload table is a dict for a small export and a read-only mapping for a large one.
+        payloads = artifacts.value['payloads']
+        export_transport.require_coverage(transport, row['state'],
+            lambda digest: ids.CID_PREFIX+bytes.fromhex(digest) in payloads)
+    def payload(digest):
+        return artifacts.read(ids.CID_PREFIX+bytes.fromhex(digest))
+    read_encoded = export_transport.chunk_reader(transport, payload) if transport is not None else None
     def chunk(digest):
         require(type(digest) is str and len(digest) == 64,D.REFUSED_BINDING)
-        return artifacts.read(ids.CID_PREFIX+bytes.fromhex(digest))
+        return payload(digest) if read_encoded is None else read_encoded(digest)
     def small_chunks(digests):
         from mesh.runtime.fleet_native_artifacts import SLICE_BYTES, payload_size
         from mesh.runtime.fleet_native_source_groups import MAX_VALUE_BYTES
@@ -560,6 +586,8 @@ def spark_export(artifacts, run, execution_recipe_id):
         total = 0
         for digest in digests:
             require(type(digest) is str and ids.is_hex64(digest), D.REFUSED_BINDING)
+            if transport is not None and (digest in transport.omitted or digest in transport.encoded):
+                continue
             cid = ids.CID_PREFIX + bytes.fromhex(digest)
             require(cid in artifacts.value['payloads'], D.REFUSED_BINDING)
             size = payload_size(artifacts.value, cid)
@@ -570,5 +598,6 @@ def spark_export(artifacts, run, execution_recipe_id):
         require(raw_parts.keys() == selected.keys(), D.REFUSED_RECEIPT)
         return {selected[cid]: part for cid, part in raw_parts.items()}
     bundle = CheckpointBundle(None, raw, chunk,
-        small_chunks if callable(getattr(artifacts, 'read_many', None)) else None)
+        small_chunks if callable(getattr(artifacts, 'read_many', None)) else None,
+        *((transport,) if transport is not None else ()))
     return AcceptedSpark(artifacts,recipe,init,bundle,CheckpointAuthority(bundle.digest,context,specs),expectations)

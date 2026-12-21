@@ -661,7 +661,9 @@ def test_two_phase_handoff_closes_boundary_and_replicates_before_map_flip(tmp_pa
     ha._adopt_failures = {}
     ha._home_map_epoch = 0
     ha.control_token = "tok-handoff-123"
-    ha.status = lambda: {"fragments": list(ha.fragments)}
+    # (the schema field: what every real trunk home's /status carries; the launcher posts its control token
+    # only to a peer that answers as a home, tests/ops/test_relay_port_taken.py)
+    ha.status = lambda: {"schema": "syncer-home-status-v1", "fragments": list(ha.fragments)}
     ha.healthy = lambda: True
 
     state_dir = tmp_path / "home0_state"

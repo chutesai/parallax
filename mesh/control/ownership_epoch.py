@@ -100,6 +100,55 @@ def extract_validator_quorum(run_object: Mapping[str, Any]) -> tuple[int, dict[s
     raise DynError(D.REFUSED_POLICY, "RunObject has no sealed validator_quorum")
 
 
+def current_validator_quorum(run_object: Mapping[str, Any]) -> tuple[int, dict[str, bytes]]:
+    """``(threshold, {validator_id: pubkey})`` of the validators that sign ownership records NOW.
+
+    Without sealed ``validator_quorum.rotation`` that is the sealed set (``extract_validator_quorum``),
+    as before. With it, the newest set of the signed validator chain this process holds: a validator
+    that was rotated in signs epochs and fences, one that was rotated out no longer does.
+    """
+    threshold, validators = extract_validator_quorum(run_object)
+    if OA._rotation_sealed(dict(run_object)):
+        from mesh.control import validator_set as _vs
+
+        cur_map, cur_threshold = _vs.current_map(run_object)
+        return int(cur_threshold), dict(cur_map)
+    return threshold, validators
+
+
+def _judge_validator_quorum(run_object: Mapping[str, Any], check, *, history: bool = False) -> tuple[str, ...]:
+    """Who signed an ownership record (an epoch, a block writer fence), and whether that is a quorum.
+
+    ``check(threshold, validators, known)`` returns the signers that are members of ``validators``
+    when at least ``threshold`` of them signed and raises ``DynError`` otherwise; a signature by a
+    key of ``known`` that is not a member is verified and not counted, any other signer refuses
+    the record.
+
+    Without sealed ``validator_quorum.rotation``: asked once about the sealed set (``known`` is that
+    set), exactly as before.
+
+    With it: ONLY THE NEWEST SET of the signed validator chain counts, for a record of any age. The
+    records of this module carry no time a validator vouches for (an epoch's ``created_unix_ms`` is
+    a counter, not a clock), so "an older set may answer for an older record" cannot be judged here:
+    it would let a key that was rotated out complete a quorum for ever. Records made before a
+    rotation keep counting because every validator adds its signature to every published epoch and
+    fence it has not signed (``OwnershipValidatorNode._top_up_signatures``), so a record carries the
+    signatures of all validators that were alive, and a validator that is rotated in adds its own.
+
+    ``history=True`` is that validator's question when it adds its signature: did a quorum of ANY
+    one set of the chain sign this record, at least one of the signers still a current validator.
+    """
+    if not OA._rotation_sealed(dict(run_object)):
+        threshold, validators = extract_validator_quorum(run_object)
+        return tuple(check(threshold, validators, validators))
+    from mesh.control import validator_set as _vs
+
+    if history:
+        return _vs.judge_quorum(run_object, 0,
+                                lambda vset: check(vset.threshold, vset.vmap, _vs.known_keys(run_object)))
+    return _vs.judge_current(run_object, lambda cur, known: check(cur.threshold, cur.vmap, known))
+
+
 def ownership_epochs_policy(run_object: Mapping[str, Any] | None) -> dict[str, Any] | None:
     """Return validated ``RunObject['ownership_epochs']`` mapping if present and enabled, else None.
 
@@ -353,10 +402,14 @@ def verify_ownership_epoch(
     *,
     previous: VerifiedOwnershipEpoch | None = None,
     current_head_seq: int | None = None,
+    history: bool = False,
 ) -> VerifiedOwnershipEpoch:
-    """Verify validator quorum signatures, schema, lineage, and chain continuity fail-closed."""
+    """Verify validator quorum signatures, schema, lineage, and chain continuity fail-closed.
+
+    ``history`` (sealed validator rotation only, see ``_judge_validator_quorum``): a validator's own
+    question before it adds its signature to a published epoch; never a reader's."""
     _require(isinstance(signed_bytes, (bytes, bytearray)) and len(signed_bytes) <= EPOCH_MAX_BYTES, D.REFUSED_LIMIT, "signed ownership-epoch size invalid")
-    threshold, validators = extract_validator_quorum(run_object)
+    extract_validator_quorum(run_object)                 # a sealed quorum must exist (fail closed)
     try:
         outer = cbor.decode(bytes(signed_bytes), max_size=EPOCH_MAX_BYTES)
     except cbor.CanonicalError as exc:
@@ -377,34 +430,38 @@ def verify_ownership_epoch(
     _validate_epoch_body(body, run_object)
 
     msg = envelope.preimage(EPOCH_RECORD_NAME, body_bytes)
-    valid_signers: list[str] = []
-    seen_signers: set[str] = set()
-    for srow in outer["signatures"]:
+    def _signers(threshold: int, validators: Mapping[str, bytes], known: Mapping[str, bytes]) -> list[str]:
+        valid_signers: list[str] = []
+        seen_signers: set[str] = set()
+        for srow in outer["signatures"]:
+            _require(
+                type(srow) is dict and set(srow) == {"validator_id", "signer_key_id", "sig"},
+                D.REFUSED_AUTH,
+                "malformed validator signature entry",
+            )
+            vid = srow["validator_id"]
+            skid = srow["signer_key_id"]
+            sig = srow["sig"]
+            _require(type(vid) is str and vid in known, D.REFUSED_AUTH, f"unknown validator {vid!r}")
+            _require(vid not in seen_signers, D.REFUSED_AUTH, f"duplicate validator signature from {vid!r}")
+            pub = known[vid]
+            _require(type(skid) is bytes and skid == ids.kid(pub), D.REFUSED_AUTH, f"signer_key_id mismatch for {vid!r}")
+            _require(type(sig) is bytes and len(sig) == 64, D.REFUSED_AUTH, f"invalid sig length for {vid!r}")
+            try:
+                ed25519.verify(pub, msg, sig)
+            except BadSignatureError:
+                raise DynError(D.REFUSED_AUTH, f"bad Ed25519 signature from validator {vid!r}") from None
+            seen_signers.add(vid)
+            if validators.get(vid) == pub:       # (sealed rotation: a validator of another set of the chain is not counted)
+                valid_signers.append(vid)
         _require(
-            type(srow) is dict and set(srow) == {"validator_id", "signer_key_id", "sig"},
+            len(valid_signers) >= threshold,
             D.REFUSED_AUTH,
-            "malformed validator signature entry",
+            f"ownership-epoch needs >= {threshold} distinct validator signatures, got {len(valid_signers)}",
         )
-        vid = srow["validator_id"]
-        skid = srow["signer_key_id"]
-        sig = srow["sig"]
-        _require(type(vid) is str and vid in validators, D.REFUSED_AUTH, f"unknown validator {vid!r}")
-        _require(vid not in seen_signers, D.REFUSED_AUTH, f"duplicate validator signature from {vid!r}")
-        pub = validators[vid]
-        _require(type(skid) is bytes and skid == ids.kid(pub), D.REFUSED_AUTH, f"signer_key_id mismatch for {vid!r}")
-        _require(type(sig) is bytes and len(sig) == 64, D.REFUSED_AUTH, f"invalid sig length for {vid!r}")
-        try:
-            ed25519.verify(pub, msg, sig)
-        except BadSignatureError:
-            raise DynError(D.REFUSED_AUTH, f"bad Ed25519 signature from validator {vid!r}") from None
-        seen_signers.add(vid)
-        valid_signers.append(vid)
+        return valid_signers
 
-    _require(
-        len(valid_signers) >= threshold,
-        D.REFUSED_AUTH,
-        f"ownership-epoch needs >= {threshold} distinct validator signatures, got {len(valid_signers)}",
-    )
+    valid_signers = list(_judge_validator_quorum(run_object, _signers, history=history))
 
     body_digest = hashlib.sha256(body_bytes).digest()
     verified = VerifiedOwnershipEpoch(
@@ -998,9 +1055,11 @@ def verify_block_writer_fence(
     *,
     expected_block: int | None = None,
     expected_term: int | None = None,
+    history: bool = False,
 ) -> VerifiedBlockFence:
-    """Verify a validator-quorum-signed block writer fence record fail-closed."""
-    threshold, validators = extract_validator_quorum(run_object)
+    """Verify a validator-quorum-signed block writer fence record fail-closed (``history``: as for
+    ``verify_ownership_epoch``)."""
+    extract_validator_quorum(run_object)                 # a sealed quorum must exist (fail closed)
     _require(isinstance(signed_bytes, (bytes, bytearray)) and 0 < len(signed_bytes) <= EPOCH_MAX_BYTES, D.REFUSED_AUTH, "invalid fence size")
     try:
         outer = cbor.decode(bytes(signed_bytes), max_size=EPOCH_MAX_BYTES)
@@ -1017,21 +1076,26 @@ def verify_block_writer_fence(
     )
     body_bytes = outer["body"]
     msg = DOMAIN_BLOCK_FENCE + body_bytes
-    valid_signers: list[str] = []
-    seen: set[str] = set()
-    for srow in outer["signatures"]:
-        _require(type(srow) is dict and set(srow) == {"validator_id", "signer_key_id", "sig"}, D.REFUSED_AUTH, "malformed fence sig")
-        vid, skid, sig = srow["validator_id"], srow["signer_key_id"], srow["sig"]
-        _require(type(vid) is str and vid in validators and vid not in seen, D.REFUSED_AUTH, f"invalid fence signer {vid!r}")
-        pub = validators[vid]
-        _require(type(skid) is bytes and skid == ids.kid(pub) and type(sig) is bytes and len(sig) == 64, D.REFUSED_AUTH, "fence sig mismatch")
-        try:
-            ed25519.verify(pub, msg, sig)
-        except BadSignatureError:
-            raise DynError(D.REFUSED_AUTH, f"bad fence signature from {vid!r}") from None
-        seen.add(vid)
-        valid_signers.append(vid)
-    _require(len(valid_signers) >= threshold, D.REFUSED_AUTH, "block fence quorum not met")
+    def _signers(threshold: int, validators: Mapping[str, bytes], known: Mapping[str, bytes]) -> list[str]:
+        valid_signers: list[str] = []
+        seen: set[str] = set()
+        for srow in outer["signatures"]:
+            _require(type(srow) is dict and set(srow) == {"validator_id", "signer_key_id", "sig"}, D.REFUSED_AUTH, "malformed fence sig")
+            vid, skid, sig = srow["validator_id"], srow["signer_key_id"], srow["sig"]
+            _require(type(vid) is str and vid in known and vid not in seen, D.REFUSED_AUTH, f"invalid fence signer {vid!r}")
+            pub = known[vid]
+            _require(type(skid) is bytes and skid == ids.kid(pub) and type(sig) is bytes and len(sig) == 64, D.REFUSED_AUTH, "fence sig mismatch")
+            try:
+                ed25519.verify(pub, msg, sig)
+            except BadSignatureError:
+                raise DynError(D.REFUSED_AUTH, f"bad fence signature from {vid!r}") from None
+            seen.add(vid)
+            if validators.get(vid) == pub:       # (sealed rotation: a validator of another set of the chain is not counted)
+                valid_signers.append(vid)
+        _require(len(valid_signers) >= threshold, D.REFUSED_AUTH, "block fence quorum not met")
+        return valid_signers
+
+    valid_signers = list(_judge_validator_quorum(run_object, _signers, history=history))
     try:
         body = cbor.decode(body_bytes, max_size=EPOCH_MAX_BYTES)
     except cbor.CanonicalError as exc:

@@ -2458,6 +2458,11 @@ class ExpertVersionLog:
                 if eff_max_stale_s > 0.0
                 else float(self._sealed_max_staleness_seconds)
             )
+        if eff_max_stale_v > 0 and bool(getattr(self._expert_policy, "census", False)):
+            # a sealed learner census: a standing version is held back for one sealed wait at most
+            from mesh.runtime.expert_census import staleness_bound_s as _census_staleness_bound_s
+
+            eff_max_stale_s = _census_staleness_bound_s(self._expert_policy, eff_max_stale_s)
         # A lagging consumer must catch up faster than publications arrive.
         # Reconstructing each old base can spend the whole page CPU budget on
         # a few keys. Absolutes are shared across consumers and hole-tolerant.

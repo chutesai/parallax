@@ -103,6 +103,36 @@ def test_only_the_named_variants_select_relay_workers_or_head_sections():
     outermost = getattr(SP, "RELAY_DEATH_SUFFIX", "\0")
     for full_name in SP.PROFILE_NAMES:
         policy = SP.selected_blocks(SP.derive(full_name, 256, SP.PLACEMENT_SPEC_HOSTS)).get("relay_tier_policy") or {}
+        # The suffix after that one (time limits for wide area links, the latency lane) is outside every other
+        # and adds one key of its own: the name without it decides everything else.
+        wide = getattr(SP, "WIDE_AREA_SUFFIX", "\0")
+        near = getattr(SP, "NEAR_RELAY_SUFFIX", "\0")      # outside the wide area suffix: relays by measured round trip
+        sealed_name = full_name
+        # The store lane's suffix (recovery of the control store) is outside every other and adds three keys of
+        # its own to the relay tier policy: the name without it decides everything else.
+        recovery = getattr(SP, "STORE_RECOVERY_SUFFIX", "\0")
+        with_recovery, full_name = full_name, (full_name[:-len(recovery)] if full_name.endswith(recovery) else full_name)
+        assert ("store_recovery" in policy) == ("blackout_reentry" in policy) == ("relay_session_recovery" in policy) \
+            == (with_recovery != full_name), sealed_name
+        regions = getattr(SP, "VOTER_REGIONS_SUFFIX", "\0")     # after a wide area name only: two more wide area fields
+        with_regions, full_name = full_name, (full_name[:-len(regions)] if full_name.endswith(regions) else full_name)
+        assert ("grant_queue_ms" in (policy.get("wide_area") or {})) == ("anchor_reads_together" in (policy.get("wide_area") or {})) \
+            == (with_regions != full_name), sealed_name
+        is_near = full_name.endswith(near)
+        full_name = full_name[:-len(near)] if is_near else full_name
+        assert ("relay_band_ms" in (policy.get("wide_area") or {})) == is_near, sealed_name
+        with_wide, full_name = full_name, (full_name[:-len(wide)] if full_name.endswith(wide) else full_name)
+        assert ("wide_area" in policy) == (with_wide != full_name), sealed_name
+        # A relay capacity suffix (relay capacity lane) stands outside the relay death suffix and adds one
+        # key of its own to the relay tier policy: the name without it decides everything else.
+        capacity = getattr(SP, "RELAY_CAPACITY_PROFILES", {}).get(full_name)
+        assert ("relay_capacity" in policy) == (capacity is not None), sealed_name
+        policy.pop("relay_capacity", None)
+        # two later measurement names (the offers' path, keys of the trunk home only) take every relay tier
+        # value from the relay death name they extend
+        offer_path = full_name in getattr(SP, "OFFER_PATH_PROFILES", ())
+        full_name = getattr(SP, "OFFER_PATH_BASE", "") if offer_path else full_name
+        full_name = full_name[:-len(capacity)] if capacity else full_name
         name = full_name[:-len(outermost)] if full_name.endswith(outermost) else full_name
         assert ("grant_shard_balance" in policy) == ("head_publication" in policy) == (name != full_name), full_name
         assert ("request_line" in policy) == (name != full_name), full_name

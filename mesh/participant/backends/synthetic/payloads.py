@@ -277,6 +277,7 @@ def build_trunk_offer(
     content_key: str | None = None,
     objective_bias: float = 0.0,
     canonical: bool = False,
+    state_root: str = "",
 ) -> BuiltTrunkOffer:
     """Build one complete wire-ready trunk ``Envelope`` + packet blobs.
 
@@ -413,6 +414,7 @@ def build_trunk_offer(
         ),
         nominal_sequence=int(nominal_sequence),
         **({"grant_ids": tuple(str(g) for g in grant_ids)} if grant_ids else {}),
+        **({"state_root": str(state_root)} if state_root and not layout.is_router_fragment else {}),
     )
     meta = {
         "seed": int(seed),

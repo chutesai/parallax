@@ -53,6 +53,7 @@ from __future__ import annotations
 
 from mesh.runtime.trunk_syncer.density import DensityControl, DensityPolicy
 from mesh.runtime.trunk_syncer import halt_resume as _halt_resume
+from mesh.runtime.trunk_syncer import operator_pause as _operator_pause
 from mesh.runtime.trunk_syncer import persistence as _persistence
 
 import copy
@@ -125,6 +126,7 @@ try:  # S1b's knob dataclass (outer.py); absent while the tracks build in parall
 except Exception:  # pragma: no cover - import-time optionality
     SyncerConfig = None  # type: ignore[assignment]
 
+from mesh.runtime import said_hooks as _said_hooks
 logger = logging.getLogger(__name__)
 
 # S1b entry points. None until first use; tests monkeypatch these names.
@@ -398,6 +400,7 @@ _LOOP_ENV = {
     "compact_record_stats": "MESH_TRUNK_COMPACT_RECORD_STATS",
     "max_retained_records": "MESH_TRUNK_MAX_RETAINED_RECORDS",
     "max_seen_offers": "MESH_TRUNK_MAX_SEEN_OFFERS",
+    "guard_windows_live_only": "MESH_TRUNK_GUARD_WINDOWS_LIVE_ONLY",
     "paged_ingest": "MESH_TRUNK_PAGED_INGEST",
     "ingest_max_pages": "MESH_TRUNK_INGEST_MAX_PAGES",
     "ingest_max_envelopes": "MESH_TRUNK_INGEST_MAX_ENVELOPES",
@@ -500,6 +503,7 @@ class SyncerLoopConfig:
     compact_record_stats: bool = False  # omit O(N) per-node deadline/nominal dicts from VersionRecord.stats (closes 7.10)
     max_retained_records: int = 0       # 0 = unlimited; >0 caps in-memory records/checkpoints/alarms per fragment
     max_seen_offers: int = 0            # 0 = unlimited (or 262144 when fold_at_intake); >0 bounds SeenLedger.offers (closes 7.11)
+    guard_windows_live_only: bool = False   # a fragment checkpoint carries only its own, still comparable, guard windows
     paged_ingest: bool = False          # loop pages until drained or back-pressure cap (closes 7.3)
     ingest_max_pages: int = 32          # max pages per fragment per tick under paged_ingest
     ingest_max_envelopes: int = 4096    # max envelopes per tick under paged_ingest
@@ -681,6 +685,8 @@ class SyncerLoopConfig:
             result.pop("max_retained_records")
         if int(self.max_seen_offers) == 0:
             result.pop("max_seen_offers")
+        if not self.guard_windows_live_only:
+            result.pop("guard_windows_live_only")
         if not self.paged_ingest:
             for k in ("paged_ingest", "ingest_max_pages", "ingest_max_envelopes", "ingest_max_bytes", "ingest_time_budget_s", "intake_decode_workers"):
                 result.pop(k, None)
@@ -1659,6 +1665,10 @@ def apply_candidate(st: FragmentSyncState, record: VersionRecord, cand: _Candida
             # it (the home that wrote it, a restart, a takeover from any checkpoint) holds the fragment stopped
             st.stopped = True
             st.meta = dict(st.meta or {}, halt_stop_version=int(record.version))
+            _op_seq = _operator_pause.record_seq(record)
+            if _op_seq is not None:               # sealed operator_pause: the stop is the operator's pause
+                st.meta[_operator_pause.META_SEQ] = max(int(st.meta.get(_operator_pause.META_SEQ, 0)), int(_op_seq))
+                st.meta[_operator_pause.META_VERSION] = int(record.version)
     elif _halt_resume.is_resume_record(record):
         # the operator's resume of the halt just before it. The home that commits it has verified the
         # statement; a home that replays it verifies the record before it opens a round (settle_replayed_resumes)
@@ -1798,8 +1808,11 @@ class TrunkSyncer:
         roster_tracker: Any = None,
         allow_empty_fragments: bool = False,
         update_guards: Any = None,
+        ledger_run_fragments: Sequence[int] | None = None,
     ) -> None:
         self.update_guards = update_guards
+        # every fragment id of the run (sealed recorded guard ledger: `_predecessor_ledger_records`)
+        self.ledger_run_fragments = tuple(int(g) for g in (ledger_run_fragments or ()))
         # Roster members NOT expected from the start (spare join slots): never
         # seeded live, so they raise no silent / late alarms until they send.
         self._live_seed_exclude: frozenset[int] = frozenset(int(n) for n in live_seed_exclude)
@@ -1974,6 +1987,9 @@ class TrunkSyncer:
                     _led = _predecessor_ledger_records(self, p, self._states[p], getattr(self.transport, "poll_records", None))
                 for _g, _rec in _led or ():
                     self.update_guards.observe_ledger_record(_g, _rec)
+                if getattr(self._states[p], "_ledger_whole", False):
+                    self.update_guards.recorded.own_history_read = True
+                    self.update_guards.recorded.whole_read_cache = None
             logger.info(
                 "syncer %s update_guards=ENABLED aggregation_mode=%s state_digest=%s",
                 self.holder,
@@ -2067,6 +2083,11 @@ class TrunkSyncer:
         # Sealed legacy_trunk_home.halt_resume_pubkey (halt_resume.py): set by the home from its verified run
         # object before start(); None = the run does not seal it and nothing of it is used.
         self.halt_resume: _halt_resume.HaltResumeAuthority | None = None
+        # Sealed legacy_trunk_home.operator_pause (operator_pause.py): the authority, the verified pause
+        # statement in force (None = none) and the highest resume seq this process has seen.
+        self.operator_pause: _operator_pause.OperatorPauseAuthority | None = None
+        self._operator_pause_armed: _operator_pause.Statement | None = None
+        self._operator_pause_resumed_seq = 0
         self._hook_transport_lease_change()
         # Runtime configuration epochs (operator arm flips): the ACTIVE config
         # per fragment, switched atomically at the fragment's next boundary.
@@ -2214,6 +2235,112 @@ class TrunkSyncer:
         if (st.stopped and not st.sealed and self._started and self._rounds.get(int(p)) is None
                 and "halt_stop_version" in (st.meta or {})):
             self._rounds[int(p)] = _Round(version=int(st.version), fragment_id=int(p))
+
+    # -- the operator's pause of the whole run (operator_pause.py) --------------
+
+    def attach_operator_pause(self, authority: "_operator_pause.OperatorPauseAuthority | None") -> None:
+        """The home's verified run object seals operator_pause: from here on `arm_operator_pause` takes
+        the operator's statements."""
+        self.operator_pause = authority
+
+    def _refuse_operator_pause(self, reason: str, detail: str) -> "_operator_pause.OperatorPauseError":
+        self._count("trunk_operator_pause_refused")
+        self._count(f"trunk_operator_pause_refused:{reason}")
+        self._alarm(f"operator_pause_refused:{reason}")
+        logger.warning("operator pause statement REFUSED (%s): %s; nothing changes", reason, detail)
+        return _operator_pause.OperatorPauseError(reason, detail)
+
+    def arm_operator_pause(self, statement: Any) -> str:
+        """Take the operator's signed statement for the whole run. A PAUSE is armed: every fragment whose
+        chain has not recorded a pause of that seq (or a later one) opens no further round and gets its
+        pause record (`commit_operator_pause`). A RESUME of the armed seq (or a later one) disarms it;
+        the fragments already paused are reopened one by one by the operator's resume statements for
+        their pause records (`resume_halted`). Returns "armed", "disarmed" or "unchanged". A statement
+        that does not verify is refused (OperatorPauseError), counted
+        (trunk_operator_pause_refused:<reason>), logged, and changes nothing."""
+        if self.operator_pause is None:
+            raise self._refuse_operator_pause(_operator_pause.REFUSED_NOT_SEALED, "this run does not seal operator_pause")
+        try:
+            got = self.operator_pause.check_statement(statement)
+        except _operator_pause.OperatorPauseError as exc:
+            raise self._refuse_operator_pause(exc.reason, str(exc)) from None
+        armed = self._operator_pause_armed
+        if got.action == _operator_pause.ACTION_RESUME:
+            self._operator_pause_resumed_seq = max(int(self._operator_pause_resumed_seq), int(got.seq))
+            if armed is not None and int(armed.seq) <= int(got.seq):
+                self._operator_pause_armed = None
+                self._count("trunk_operator_pause_disarmed")
+                self._alarm(f"operator_pause_disarmed:seq{int(got.seq)}")
+                logger.warning("OPERATOR RESUME seq %d: no further fragment is paused; a paused fragment opens again "
+                               "with the operator's resume statement for its pause record", int(got.seq))
+                return "disarmed"
+            return "unchanged"
+        if int(got.seq) <= int(self._operator_pause_resumed_seq) or (armed is not None and int(got.seq) <= int(armed.seq)):
+            return "unchanged"
+        self._operator_pause_armed = got
+        self._count("trunk_operator_pause_armed")
+        self._alarm(f"operator_pause_armed:seq{int(got.seq)}")
+        logger.warning("OPERATOR PAUSE seq %d (issued_at_ms %d): each fragment is paused at its next round boundary "
+                       "and stays paused until the operator's resume", int(got.seq), int(got.issued_at_ms))
+        return "armed"
+
+    def operator_pause_due(self, fragment_id: int) -> bool:
+        """A pause is armed and this fragment's chain has not recorded it (nor a later one)."""
+        armed = self._operator_pause_armed
+        st = self._states.get(int(fragment_id))
+        return bool(armed is not None and st is not None
+                    and int(armed.seq) > int((st.meta or {}).get(_operator_pause.META_SEQ, 0)))
+
+    def paused_info(self, fragment_id: int) -> dict | None:
+        """`halted_info` plus the pause seq when the record that stopped this fragment is the operator's
+        pause, else None (open, sealed, or stopped by its circuit breaker)."""
+        info = self.halted_info(fragment_id)
+        st = self._states.get(int(fragment_id))
+        if info is None or st is None:
+            return None
+        meta = st.meta or {}
+        if int(meta.get(_operator_pause.META_VERSION, -1)) != int(st.version):
+            return None
+        return dict(info, seq=int(meta.get(_operator_pause.META_SEQ, 0)))
+
+    def commit_operator_pause(self, fragment_id: int, now: float | None = None) -> VersionRecord | None:
+        """Write the pause record of a fragment the armed pause is due for and that stands between two
+        rounds (the round in flight has closed and `_open_round` opened no next one). Returns the record;
+        None when there is nothing to do yet or the record is in flight (the identical record is retried
+        by tick())."""
+        p = int(fragment_id)
+        st = self._states.get(p)
+        armed = self._operator_pause_armed
+        if (st is None or armed is None or self.operator_pause is None or not self._started or self._stopped
+                or not self.operator_pause_due(p) or st.stopped or st.sealed or p in self._inflight
+                or self._rounds.get(p) is not None or self.lease is None or self.lease_lost
+                or p in self._pending_removals or p in getattr(self, "_handoff_cutover", ())
+                or (self._launch_gate is not None and not self._launch_gate.check())):
+            return None
+        now = self._now(now)
+        rnd = _Round(version=int(st.version), fragment_id=p)
+        stats = base_record_stats()
+        stats.update({
+            "n_rejected": 0.0, "halt_consecutive": float(st.halts + 1),
+            "step_s_p50": self.published_step_s_p50(p, now), "step_s_measured": self.step_s_p50(p, now),
+            "w_full": float(self.w_full), "config_epoch": float(self._frag_epoch[p]),
+        })
+        stats.update(self.operator_pause.record_stats(armed))
+        _ug_stamp = getattr(self.update_guards, "round_stamp_stats", None)
+        if callable(_ug_stamp):
+            stats.update(_ug_stamp(p, int(st.version) + 1))
+        if self.loop_cfg.density_policy:
+            stats.update(self._density[p].for_record(int(st.version) + 1).stats())
+        record = VersionRecord(
+            run_epoch=self.run_epoch, term=int(self.term), fragment_id=p, version=int(st.version) + 1,
+            kind=KIND_NOOP, reason=REASON_HALT, digest=st.digest, prev_digest=st.digest, blob_cid="",
+            contributors=self._rows(rnd, [], kind=KIND_NOOP, reason=REASON_HALT, cand=None),
+            stats=stats, reduction=REDUCTION, code_version=self.code_version, env_digest=self._frag_env_digest[p],
+        )
+        if not self._commit(st, record, None, None, _operator_pause.HALT_DETAIL, now=now):
+            return None
+        self._after_commit(p, st, record, _operator_pause.HALT_DETAIL, now)
+        return record
 
     def halted_info(self, fragment_id: int) -> dict | None:
         """What a resume statement must name for this fragment, or None when the fragment is not stopped
@@ -3282,6 +3409,8 @@ class TrunkSyncer:
             self._settle_replayed_resumes(p)
             if st.stopped:
                 return
+        if self._operator_pause_armed is not None and self.operator_pause_due(p):
+            return                                # sealed operator_pause: the pause record comes instead of a round
         self._round_w_full[p] = self._frag_w_full[p]
         self._timely_offers[p].clear()
         if getattr(self, "_quorum_held", None) and int(self._quorum_held.get(p, (int(st.version), 0.0))[0]) != int(st.version):
@@ -4088,6 +4217,7 @@ class TrunkSyncer:
                             self._count("trunk_refused")
                             self._count(f"trunk_refused:{REASON_STALE_VERSION}")
                             self._count("trunk_stale_payload_skipped")
+                            _said_hooks.home_offer_refused(self, env, REASON_STALE_VERSION, place="trunk_offer_withheld")
                             try:
                                 self._note_withheld_live(env, p, now)
                             except Exception:  # noqa: BLE001 - liveness bookkeeping must not stop the ingest
@@ -4898,9 +5028,19 @@ class TrunkSyncer:
         if self.update_guards is not None:
             _exp_d = self._frag_cfg[p].density_at_step(max(0, int(st.version) + 1) * int(self._frag_cfg[p].H)) if hasattr(self._frag_cfg[p], "density_at_step") else None
             _base_pub = self._router_pub_f32(p, st) if self._router_fragment(p) else None
+            _replaces_router = bool(
+                self._router_fragment(p)
+                and any(
+                    o.env.node_id == env.node_id
+                    and o.env.incarnation == env.incarnation
+                    and o.env.fragment_generation < env.fragment_generation
+                    for o in rnd.admitted.values()
+                )
+            )
             _gres = self.update_guards.check_intake(
                 env=env, lanes=lanes, views=view, head_version=st.version,
                 expected_density=_exp_d, weight=weight, now_s=now, base_pub=_base_pub,
+                replaces_admitted_router=_replaces_router,
             )
             if not _gres.ok:
                 logger.warning(
@@ -5064,6 +5204,7 @@ class TrunkSyncer:
     def _refuse(self, env: Envelope, reason: str, rnd: _Round | None, *, unauthenticated: bool = False) -> str:
         self._count("trunk_refused")
         self._count(f"trunk_refused:{reason}")
+        _said_hooks.home_offer_refused(self, env, reason, unauthenticated=unauthenticated)
         if self.update_guards is not None:
             self.update_guards.record_refusal(env, reason)
         if reason == REASON_STALE_VERSION:
@@ -5579,7 +5720,9 @@ class TrunkSyncer:
                         _drop = str(_r.get("dropped", "") or "")
                         if _drop.startswith("guard_"):
                             guard_dropped.setdefault(_oid, _drop.split(":", 1)[0])
-                        elif not _drop:
+                        elif not _drop or (_drop == "zero_packet" and _r.get("guard_zero_ruled")):
+                            # (the second: sealed update_guards.zero_fresh_guarded, an all-zero fresh
+                            # packet whose weight the guards' rule made; without the key no row is marked)
                             kept_by_cls[_c_name][_oid] = _r
                 rnd.guard_cohort_refused = {}
                 if guard_dropped:
@@ -5696,6 +5839,10 @@ class TrunkSyncer:
         _ug_stamp = getattr(self.update_guards, "round_stamp_stats", None)
         if callable(_ug_stamp):
             stats.update(_ug_stamp(p, int(version_new)))      # empty unless the recorded ledger is sealed
+        _ug_age = getattr(self.update_guards, "grant_age_stats", None)
+        if callable(_ug_age):
+            # empty unless this record refuses an offer for the age of a grant it cites
+            stats.update(_ug_age([why for _env, why in rnd.rejected.values()]))
         if blob is not None and getattr(self, "dist_pusher", None) is not None:
             try:
                 stats.update(self.dist_pusher.push(blob_cid, blob))      # bounded by the sealed push_wait_ms
@@ -5963,6 +6110,9 @@ class TrunkSyncer:
             # wrote this fragment's last record (read from the relays while adopting)
             for _g, _rec in getattr(state, "_ledger_records", ()) or ():
                 self.update_guards.observe_ledger_record(_g, _rec)
+            if getattr(state, "_ledger_whole", False) and getattr(self.update_guards, "recorded", None) is not None:
+                self.update_guards.recorded.own_history_read = True
+                self.update_guards.recorded.whole_read_cache = None
         if accept_prior_terms:
             self._failover_prior_term_version[p] = int(state.version)
         else:
@@ -6157,7 +6307,15 @@ class TrunkSyncer:
             # forced checkpoint at the last old-config version: the replay suffix
             # after it is entirely new-config (review finding 7)
             self._ensure_anchor_at(st)
-        if st.halts >= lc.max_consecutive_halts and (not st.stopped or _halt_resume.is_stop_record(record)):
+        if _operator_pause.is_pause_record(record):
+            # sealed operator_pause: stopped by the operator, not by the breaker; the parking round refuses
+            # later offers as a halted fragment's does
+            self._count("trunk_operator_paused")
+            self._alarm(f"operator_paused:f{p}@v{st.version}")
+            logger.warning("fragment %d: PAUSED by the operator (pause seq %s) at version %d; it opens again with the "
+                           "operator's resume statement for this record", p, _operator_pause.record_seq(record), st.version)
+            self._rounds[p] = _Round(version=int(st.version), fragment_id=p)
+        elif st.halts >= lc.max_consecutive_halts and (not st.stopped or _halt_resume.is_stop_record(record)):
             st.stopped = True                     # (a record that says it stops the fragment has set it already)
             self._count("trunk_stopped")
             self._alarm(f"circuit_breaker:f{p}@v{st.version}")
@@ -6501,11 +6659,15 @@ class TrunkSyncer:
                                                   'tokens': self.throughput[node].nominal_tokens_per_step}
                                      for node, seq in self._nominal_declarations.items()},
             **({'density_control': self._density[p].to_dict()} if self.loop_cfg.density_policy else {}),
-            **({'update_guards_state': self.update_guards.export_state(fragment_id=p)} if self.update_guards is not None else {}),
+            **({'update_guards_state': self.update_guards.export_state(
+                fragment_id=p, **({'live_windows_at': int(st.version)} if self.loop_cfg.guard_windows_live_only else {}))}
+               if self.update_guards is not None else {}),
             # GDN2 migration stamp + fence floor persist across home checkpoints
             **({k: (st.meta or {})[k] for k in ('migration_epoch', 'gdn2_migration', 'router_previous_digest', 'p1_hard_s', 'p1_hard_version') if k in (st.meta or {})}),
             # sealed halt_resume_pubkey: the version of the halt record that stopped the fragment (absent otherwise)
             **({'halt_stop_version': int((st.meta or {})['halt_stop_version'])} if 'halt_stop_version' in (st.meta or {}) else {}),
+            # sealed operator_pause: the highest pause seq the chain recorded and that record's version (absent otherwise)
+            **({k: int((st.meta or {})[k]) for k in (_operator_pause.META_SEQ, _operator_pause.META_VERSION) if k in (st.meta or {})}),
         }
 
 
@@ -6571,12 +6733,41 @@ def cohort_from_record(record: VersionRecord, packets: Mapping[tuple[str, str], 
         object.__setattr__(out_cohort, "robust", robust_rule)
     if class_weights:
         object.__setattr__(out_cohort, "class_weights", class_weights)
+    debt_ppm = debt_cap_of_record(record, pk)
+    if debt_ppm:
+        object.__setattr__(out_cohort, "debt_ppm", debt_ppm)
     guard_evidence = guard_evidence_of_record(record)
     if guard_evidence:
         object.__setattr__(out_cohort, "guard_evidence", guard_evidence)
     if router_pins:
         object.__setattr__(out_cohort, "router_pins", router_pins)
     return out_cohort
+
+
+def debt_cap_of_record(record: VersionRecord, packets: Mapping[tuple[str, str], tuple[bytes, bytes]]) -> dict[tuple[str, str], int]:
+    """The debt-lane factors a record names (sealed update_guards.debt_weight_unattested_ppm; statistics
+    `<cls>.merge.guard.debtw.<node>` = parts per million): (offer id, class) -> ppm, for the merge of a
+    replay. A statistic of this name that is malformed, or that names a node which is not an accepted
+    contributor with a debt lane in that class, is refused: a factor that applies to nothing is not what any
+    home merged. Empty for a record of a round without the cap."""
+    from mesh.control.update_guards import debt_cap_stamps_of_stats
+    try:
+        stamps = debt_cap_stamps_of_stats(record.stats)
+    except (ValueError, TypeError) as exc:
+        raise ReplayError(f"version {record.version}: {exc}") from None
+    if not stamps:
+        return {}
+    by_node = {int(row.node_id): row for row in record.accepted()}
+    out: dict[tuple[str, str], int] = {}
+    for (cls_name, node), ppm in sorted(stamps.items()):
+        row = by_node.get(int(node))
+        pair = packets.get((row.offer_id, cls_name)) if row is not None else None
+        if pair is None or not pair[1]:
+            raise ReplayError(
+                f"version {record.version}: debt-lane factor named for node {node} in class {cls_name!r}, which is "
+                "not an accepted contributor with a debt lane in that class")
+        out[(str(row.offer_id), str(cls_name))] = int(ppm)
+    return out
 
 
 def guard_evidence_of_record(record: VersionRecord) -> dict[str, tuple[int, float]]:
@@ -6714,6 +6905,11 @@ def reconstruct_safety_state(st: FragmentSyncState, records: Sequence) -> None:
             halts = int(r.stats.get("halt_consecutive", halts + 1))
             if _halt_resume.is_stop_record(r):
                 stop_version, marked = int(r.version), True
+                _op_seq = _operator_pause.record_seq(r)
+                if _op_seq is not None:
+                    st.meta = dict(st.meta or {})
+                    st.meta[_operator_pause.META_SEQ] = max(int(st.meta.get(_operator_pause.META_SEQ, 0)), int(_op_seq))
+                    st.meta[_operator_pause.META_VERSION] = int(r.version)
         elif _halt_resume.is_resume_record(r):
             halts, stop_version, marked = 0, None, True
         if bool(getattr(r, "final", False)):
@@ -7388,20 +7584,57 @@ def _predecessor_ledger_records(syncer: "TrunkSyncer", p: int, st: FragmentSyncS
     A fragment that cannot be read as far as the last record's frontier fails the adoption (`ReplayError`,
     as a missing record of `p` itself does): the home tries again."""
     ug = getattr(syncer, "update_guards", None)
+    if ug is None or getattr(ug, "recorded", None) is None or not callable(poll_recs):
+        return []
+    lock = getattr(ug.recorded, "whole_read_lock", None)
+    if lock is None:
+        return _ledger_records_from_the_relays(syncer, p, st, poll_recs)
+    with lock:              # one whole-run read at a time: the next caller finds it kept and reads nothing twice
+        return _ledger_records_from_the_relays(syncer, p, st, poll_recs)
+
+
+def _ledger_records_from_the_relays(syncer: "TrunkSyncer", p: int, st: FragmentSyncState, poll_recs: Any) -> list[tuple[int, Any]]:
+    ug = syncer.update_guards
     replayed = getattr(st, "_replayed_records", None) or ()
-    if ug is None or getattr(ug, "recorded", None) is None or not replayed or not callable(poll_recs):
+    # Once per process, before the ledger of this process is complete: EVERY fragment of the run is read
+    # to the relays' head, not only those the last record names. A home that starts again without its
+    # state (the same holder: nothing in a record shows the restart) may have committed records of a
+    # fragment it no longer serves after the last record of the fragments it serves now; the checker
+    # holds every home to its own earlier records (`guard_ledger_frontier_not_allowed`), so the home
+    # must hold them again before it stamps a round. Here nothing is best effort: a fragment that cannot
+    # be read fails the adoption and the home tries again. The read is made ONCE: it is kept on the
+    # ledger until its records are entered, and the fragments adopted meanwhile reuse it (a home that
+    # takes eight fragments at a start does not read the run eight times).
+    universe = () if getattr(ug.recorded, "own_history_read", False) else tuple(
+        int(g) for g in (getattr(syncer, "ledger_run_fragments", None) or ()))
+    if not replayed and not universe:
         return []
     from mesh.guards.recorded_ledger import record_stamp
 
-    _t, want = record_stamp(replayed[-1])
+    want = dict(record_stamp(replayed[-1])[1]) if replayed else {}
     have = dict(ug.ledger_frontier())
     ck = ((st.meta or {}).get("update_guards_state") or {}).get("recorded_ledger") if isinstance(st.meta, Mapping) else None
     if isinstance(ck, Mapping):
         for g, u in (ck.get("upto") or {}).items():
             have[int(g)] = max(int(u), int(have.get(int(g), 0)))
+    kept = getattr(ug.recorded, "whole_read_cache", None) if universe else None
+    whole: set[int] = set()
+    prefix: list[tuple[int, Any]] = []
+    if kept is not None:
+        # the whole-run read another fragment's adoption made a moment ago: its records, and from the
+        # relays only what this fragment's last record names beyond them
+        prefix = list(kept)
+        for g, rec in prefix:
+            have[int(g)] = max(int(rec.version), int(have.get(int(g), 0)))
+    elif universe:
+        whole = {int(g) for g in universe}          # this fragment too: the read serves the others as well
+        for g in whole:
+            want.setdefault(g, 0)
+    if universe:
+        st._ledger_whole = True
     out: list[tuple[int, Any]] = []
     for g in sorted(want):
-        if int(g) == int(p):
+        if int(g) == int(p) and int(g) not in whole:
             continue
         since, upto = int(have.get(int(g), 0)), int(want[g])
         for _page in range(4096):
@@ -7411,7 +7644,7 @@ def _predecessor_ledger_records(syncer: "TrunkSyncer", p: int, st: FragmentSyncS
                 except TypeError:
                     items = poll_recs(int(g), since)
             except Exception as exc:  # noqa: BLE001
-                if since >= upto:
+                if since >= upto and int(g) not in whole:
                     break                      # beyond what the last record read: best effort
                 raise ReplayError(
                     f"fragment {p}: the guard ledger of its last home held fragment {int(g)} up to v{upto}; "
@@ -7429,7 +7662,9 @@ def _predecessor_ledger_records(syncer: "TrunkSyncer", p: int, st: FragmentSyncS
             raise ReplayError(
                 f"fragment {p}: the guard ledger of its last home held fragment {int(g)} up to v{upto}; "
                 f"the relays gave its records only up to v{since}")
-    return out
+    if whole:
+        ug.recorded.whole_read_cache = list(out)
+    return prefix + out
 
 
 def adopted_coverage_plan(

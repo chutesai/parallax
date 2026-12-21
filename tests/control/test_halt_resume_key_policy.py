@@ -25,7 +25,7 @@ def _pub() -> str:
 
 def _run(**lth_extra) -> dict:
     home = _pub()
-    lth = TA.lambda_profile_policy(run_id="main12-policy", relays=["127.0.0.1:9500"], profile="eight-bee-successor-v4",
+    lth = TA.lambda_profile_policy(run_id="test-policy", relays=["127.0.0.1:9500"], profile="eight-bee-successor-v4",
                                    home_pubkeys={"100": home}, router_family=False, run_epoch=0)
     lth.update(lth_extra)
     return {"trunk_authority": "legacy_home", "legacy_trunk_home": lth}

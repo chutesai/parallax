@@ -28,6 +28,9 @@ from . import mlx_state
 from .mlx_native.batches import DocumentMetadata
 from .mlx_native.frozen import SHAPE
 
+# The one capacity class this backend serves (the class of its capability report below).
+MAC_CAPACITY_CLASS = 'm5max-128'
+
 
 _EXTERNAL_WARM = {'outer_momentum', 'fold_cadence', 'restart_book',
                   'evidence_watermarks', 'consumed_sequences', 'publication_lineage'}
@@ -222,6 +225,9 @@ class MLXParticipant:
         if self._cancel.is_set():
             raise _Cancelled()
         if self._native_limits is not None:
+            relieve = getattr(self._native_limits, 'relieve', None)
+            if relieve is not None:
+                relieve()
             self._native_limits.check()
         return permission(self.inputs) if self._bootstrap is None else self._bootstrap.permission()
 
@@ -262,13 +268,22 @@ class MLXParticipant:
                 from mesh.control import schema as S
                 from .mlx_limits import ADMISSION_BYTES, GIB, NativeMemoryGuard
                 shape_id = self.inputs.run_object['model']['shape_id']
+                sealed_class = None
                 if not S.is_production_launch_eligible(shape_id):
                     min_avail = 8 * GIB
                 elif self.optimized_recipe:
                     min_avail = 32 * GIB
+                    # Coordinator's ruling of 2026-12-18: the measured need of this class at the
+                    # production shape is about 98 GiB, so a run seals the floor per class
+                    # (open_admission.class_min_available_gib). Not sealed: 32 GiB, as before.
+                    from mesh.control.open_admission import class_min_available_gib
+                    sealed_gib = class_min_available_gib(self.inputs.run_object, MAC_CAPACITY_CLASS)
+                    if sealed_gib is not None:
+                        min_avail, sealed_class = sealed_gib * GIB, MAC_CAPACITY_CLASS
                 else:
                     min_avail = ADMISSION_BYTES
-                self._native_limits = NativeMemoryGuard(min_available_bytes=min_avail)
+                self._native_limits = (NativeMemoryGuard(min_available_bytes=min_avail) if sealed_class is None else
+                                       NativeMemoryGuard(min_available_bytes=min_avail, sealed_for_class=sealed_class))
             # Repeat immediately before constructing a restore candidate too;
             # export validation may have followed an earlier boundary check.
             self._native_limits.check()

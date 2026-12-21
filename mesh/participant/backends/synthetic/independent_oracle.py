@@ -124,6 +124,9 @@ class IndependentOracleReport:
     # records whose proof carries that signature and it did NOT verify against the record as this checker holds it,
     # while the signature was not required and the served form was not given (see verify_fleet_independent)
     home_record_signatures_not_verified: int = 0
+    # sealed signed_terms, validator set given: records whose term this checker found granted to the home
+    # that signed them, by a quorum of the validators (0 when the run does not seal the key or no set was given)
+    term_grants_verified: int = 0
     # accepted offers whose learner signature this checker verified, and how many of them bind the scalars
     learner_signatures_verified: int = 0
     learner_signatures_binding_scalars: int = 0
@@ -135,11 +138,14 @@ class IndependentOracleReport:
     halt_resume_sealed: bool = False
     halt_stops_checked: int = 0
     halt_resumes_verified: int = 0
+    # sealed operator_pause: pause records whose operator signature this checker verified
+    operator_pauses_verified: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             **({"halt_stops_checked": self.halt_stops_checked, "halt_resumes_verified": self.halt_resumes_verified}
                if (self.halt_resume_sealed or self.halt_stops_checked or self.halt_resumes_verified) else {}),
+            **({"operator_pauses_verified": self.operator_pauses_verified} if self.operator_pauses_verified else {}),
             "exact": self.exact,
             "fragments_checked": self.fragments_total,
             "fragments_total": self.fragments_total,
@@ -155,6 +161,7 @@ class IndependentOracleReport:
             "home_proofs_verified": self.home_proofs_verified,
             "home_record_signatures_verified": self.home_record_signatures_verified,
             "home_record_signatures_not_verified": self.home_record_signatures_not_verified,
+            **({"term_grants_verified": self.term_grants_verified} if self.term_grants_verified else {}),
             "learner_signatures_verified": self.learner_signatures_verified,
             "learner_signatures_binding_scalars": self.learner_signatures_binding_scalars,
             "learner_receipts_checked": self.learner_receipts_checked,
@@ -166,6 +173,8 @@ class IndependentOracleReport:
             "acknowledged_offers_checked": self.acknowledged_offers_checked,
             "first_divergence": self.first_divergence.to_dict() if self.first_divergence else None,
             "divergence_count": len(self.divergences),
+            **({"divergence_kinds": {k: sum(1 for d in self.divergences if d.kind == k)
+                                     for k in sorted({d.kind for d in self.divergences})}} if self.divergences else {}),
         }
 
 
@@ -386,6 +395,44 @@ def _verify_home_record_proof(
         return False, f"invalid home Ed25519 signature: {exc}"
 
 
+def _operator_pause_refusal(operator_pubkey: bytes | None, sealed: bool, stats: Mapping[str, Any], *, run_id: str,
+                            highest_seq: int) -> tuple[str, str, int]:
+    """("", "", seq) when a stop record that says it is the operator's pause (``halt.pause`` = 1) is one, else
+    (kind, why, seq). This checker's own reading of the rule: the run seals ``operator_pause`` and the
+    operator key; ``halt.pause.seq`` is a whole number from 1 that is above every earlier pause seq of the
+    fragment; ``halt.pause.at_ms`` is a whole number; ``halt.pause.sig.00`` .. ``.15`` are the sixteen
+    unsigned 32 bit big endian words of the key's Ed25519 signature over the tag
+    ``mesh-run-operator-pause-v1`` and a zero byte, then the JSON object of schema, run_id, action
+    ("pause"), seq, issued_at_ms with sorted keys and no spaces."""
+    def _num(name: str) -> int | None:
+        raw = stats.get(name)
+        if raw is None or float(raw) != int(float(raw)) or float(raw) < 0:
+            return None
+        return int(float(raw))
+
+    seq, at_ms = _num("halt.pause.seq"), _num("halt.pause.at_ms")
+    if not sealed or operator_pubkey is None:
+        return ("operator_pause_not_sealed", "the run does not seal legacy_trunk_home.operator_pause with the operator key", seq or 0)
+    if seq is None or seq < 1 or at_ms is None:
+        return ("operator_pause_not_signed", "halt.pause.seq or halt.pause.at_ms is absent or no whole number", seq or 0)
+    words = []
+    for i in range(16):
+        raw = stats.get(f"halt.pause.sig.{i:02d}")
+        if raw is None or float(raw) != int(float(raw)) or not 0 <= int(float(raw)) <= 0xFFFFFFFF:
+            return ("operator_pause_not_signed", f"statistic halt.pause.sig.{i:02d} is absent or no 32 bit whole number", seq)
+        words.append(int(float(raw)))
+    msg = b"mesh-run-operator-pause-v1\0" + json.dumps(
+        {"schema": "mesh-run-operator-pause-v1", "run_id": str(run_id), "action": "pause", "seq": seq, "issued_at_ms": at_ms},
+        sort_keys=True, separators=(",", ":")).encode("utf-8")
+    try:
+        VerifyKey(bytes(operator_pubkey)).verify(msg, struct.pack(">16I", *words))
+    except (BadSignatureError, ValueError) as exc:
+        return ("operator_pause_not_signed", f"the signature is not the sealed operator key's for this pause ({exc})", seq)
+    if seq <= int(highest_seq):
+        return ("operator_pause_replayed", f"pause seq {seq} is not above the fragment's earlier pause seq {int(highest_seq)}", seq)
+    return ("", "", seq)
+
+
 def _halt_resume_signature_refusal(operator_pubkey: bytes, stats: Mapping[str, Any], *, run_id: str, run_epoch: int,
                                    fragment_id: int, halt_version: int, halt_digest: str) -> str:
     """"" when a resume record's statistics carry the operator's Ed25519 signature over the resume statement
@@ -515,6 +562,62 @@ def _sealed_home_map_digest(sealed_policy: Mapping[str, Any] | None, run_epoch: 
         return None
     body = {"schema": 1, "run_epoch": int(run_epoch), "homes": homes}
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+_TERM_GRANT_DOMAIN = b"mesh-trunk-term-grant-v1"
+_TERM_GRANT_KEYS = frozenset({"v", "run_id", "run_genesis_id", "lineage_id", "fragment", "term", "holder_id",
+                              "home_pubkey", "issued_at_ms", "prev_term", "prev_sha256"})
+
+
+def _verify_term_grant(
+    *,
+    grant_b64: Any,
+    fragment_id: int,
+    term: int,
+    home_pubkey: bytes,
+    validator_sets: Sequence[tuple[Mapping[str, bytes], int]],
+    run_binding: Mapping[str, str] | None = None,
+) -> tuple[bool, str, str]:
+    """A run that seals ``legacy_trunk_home.signed_terms``: the statement that lets a home lead a fragment
+    at a term, checked here from its bytes with no code of the term authority. It must be for exactly this
+    fragment and term, name the home key that signed the record, be bound to the run (``run_binding``, when
+    given), and carry valid signatures of at least a threshold of ONE of the validator sets given (the sealed
+    set; with validator rotation every set of the chain). Returns (ok, why, digest of the payload)."""
+    import base64
+
+    from mesh.wire import cbor
+
+    try:
+        raw = base64.b64decode(str(grant_b64), validate=True)
+        doc = cbor.decode(raw, max_size=8192)
+        payload, signatures = doc["payload"], doc["signatures"]
+        if type(payload) is not dict or set(payload) != _TERM_GRANT_KEYS or not isinstance(signatures, list):
+            return False, "the grant is not a term grant", ""
+        body = _TERM_GRANT_DOMAIN + cbor.encode(payload)
+    except Exception as exc:  # noqa: BLE001 - one reason
+        return False, f"the grant does not decode: {type(exc).__name__}", ""
+    digest = hashlib.sha256(body).hexdigest()
+    if int(payload["fragment"]) != int(fragment_id) or int(payload["term"]) != int(term):
+        return False, f"the grant is for fragment {payload['fragment']} term {payload['term']}", digest
+    if bytes(payload["home_pubkey"]) != bytes(home_pubkey):
+        return False, f"the grant names home {payload['holder_id']}, whose key did not sign this record", digest
+    for key, value in (run_binding or {}).items():
+        if str(payload.get(key)) != str(value):
+            return False, f"the grant's {key} is not this run's", digest
+    best = 0
+    for vmap, threshold in validator_sets:
+        good = set()
+        for item in signatures:
+            try:
+                vid = str(item["validator_id"])
+                VerifyKey(bytes(vmap[vid])).verify(body, bytes(item["sig"]))
+                good.add(vid)
+            except Exception:  # noqa: BLE001 - not a signature of that validator
+                continue
+        if len(good) >= int(threshold) >= 1 and 2 * int(threshold) > len(vmap):
+            return True, "", digest
+        best = max(best, len(good))
+    return False, f"only {best} valid validator signature(s): not a quorum of any validator set given", digest
 
 
 def _verify_home_whole_record_proof(
@@ -931,6 +1034,8 @@ def _additive_of_record(stats: Any) -> tuple[int, int] | None:
     base = (int(stats["pub.xadd_per_block"]), int(stats["pub.xadd_form"]))
     more = tuple(int(stats.get(f"pub.xadd_{k}", 0) or 0) for k in ("outlier_x8", "cap_x8", "keep_x256"))
     hot = tuple(int(stats.get(f"pub.xadd_{k}", 0) or 0) for k in ("hot_x8", "hot_per_block"))
+    if int(stats.get("pub.xadd_outlier_floor", 0) or 0):
+        return base + more + hot + (1,)          # the outlier bound from the smallest selected magnitude
     if any(hot):
         return base + more + hot
     return base + more if any(more) else base
@@ -1083,6 +1188,14 @@ class _IndependentFragmentMachine:
                 d_vals = np.zeros(0, dtype=np.float32)
                 if debt_b:
                     d_idx, d_vals, _ = _decode_csrc_to_sparse_coords(debt_b, self.layout, cls_name)
+                    debt_ppm = (c.get("cls_debt_ppm") or {}).get(cls_name)
+                    if debt_ppm is not None and d_vals.size > 0:
+                        # sealed debt-lane cap (judge_debt_cap): this lane's values times ppm / 1e6, one
+                        # fp32 multiply each; at 0 the lane is not folded at all
+                        if int(debt_ppm) <= 0:
+                            d_idx, d_vals = np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float32)
+                        elif int(debt_ppm) < 1_000_000:
+                            d_vals = d_vals * np.float32(int(debt_ppm) / 1_000_000.0)
                     if d_vals.size > 0:
                         any_debt = True
 
@@ -1387,6 +1500,17 @@ class IndependentGuardPolicy:
     reference_strikes_sealed: bool = False
     # the reputation ledger and the ramp are a function of the record chain (mesh/guards/recorded_ledger.py)
     recorded_ledger: bool = False
+    # parts per million kept of the debt lane of a contributor whose class is not a hardware class
+    debt_weight_unattested_ppm: int = 1_000_000
+    # sealed calibration of the screen to a real learner (absent = the rule before each key)
+    norm_step_from_latest: bool = False       # the upward step of a baseline starts at its newest entry
+    norm_small_cohort_prior: bool = False     # fewer than three offers: the sealed prior, not the history
+    physical_window_steps: int = 0            # the physical bound counts at least this many steps
+    e_norm_ratio_floor_prior: bool = False    # error memory against max(g_norm, the sealed rda prior)
+    # an offer whose fresh packet is all zero meets the standing and weight rules (absent: it skips them)
+    zero_fresh_guarded: bool = False
+    # synchronous pre-merge reference-worker screen for small cohorts (0 = off)
+    small_cohort_reference_max_cohort: int = 0
 
     @classmethod
     def from_sealed(cls, raw: Mapping[str, Any] | None) -> "IndependentGuardPolicy | None":
@@ -1452,8 +1576,16 @@ class IndependentGuardPolicy:
             reputation_enabled=bool(v.get("reputation_enabled", True)),
             physical_inner_lr=float(v.get("physical_inner_lr_ppm", 0) or 0) / 1_000_000.0,
             physical_norm_safety=float(v.get("physical_norm_safety_ppm", 5_000_000) or 0) / 1_000_000.0,
-            reference_strikes_sealed=(bool(v.get("loss_probe_enabled")) or str(v.get("math_validation_mode", "off")) != "off"),
+            reference_strikes_sealed=(bool(v.get("loss_probe_enabled")) or str(v.get("math_validation_mode", "off")) != "off"
+                                      or int(v.get("small_cohort_reference_max_cohort", 0) or 0) > 0),
             recorded_ledger=bool(v.get("recorded_ledger", False)),
+            debt_weight_unattested_ppm=int(v.get("debt_weight_unattested_ppm", 1_000_000)),
+            norm_step_from_latest=bool(v.get("norm_step_from_latest", False)),
+            norm_small_cohort_prior=bool(v.get("norm_small_cohort_prior", False)),
+            physical_window_steps=int(v.get("physical_window_steps", 0) or 0),
+            e_norm_ratio_floor_prior=bool(v.get("e_norm_ratio_floor_prior", False)),
+            zero_fresh_guarded=bool(v.get("zero_fresh_guarded", False)),
+            small_cohort_reference_max_cohort=int(v.get("small_cohort_reference_max_cohort", 0) or 0),
         )
 
     def ramp_scale(self, accepted_rounds: int) -> float:
@@ -1516,13 +1648,171 @@ def _guard_cap_shares(weights: Mapping[str, float], max_share: float) -> dict[st
     return {k: avg for k in out}
 
 
+# Sealed attestation (the run object's `attestation` block): the home holds each attestation class to its
+# sealed share of a cohort's weight, between the cap on new identities and the per-identity cap. This is
+# this checker's own model of that step, from what its caller gives it: the sealed ceilings and the class
+# of each node (read by the caller from the committed, quorum-signed admission records). Empty: the run
+# does not seal attestation and nothing here is consulted. NOT modelled: a class sealed with ceiling 0 or
+# with a contributor cap (the home then leaves offers out; a run that seals either is reported as a
+# divergence by this checker, not silently passed).
+_ATTESTATION: dict[str, Any] = {}
+
+
+def _guard_cap_classes(weights: Mapping[str, float], class_of: Mapping[str, str], ceilings: Mapping[str, float],
+                       when_alone: str) -> dict[str, float]:
+    """Each class with a ceiling below 1 holds at most that share of the cohort weight: the cap on a group
+    (as on the new identities), class after class in name order, repeated until nothing changes. With no
+    weight outside the capped classes all go ("refuse"), or ("allow") the highest-ceiling classes present
+    stand and the classes under them are capped against them."""
+    out = {k: float(v) for k, v in weights.items() if math.isfinite(float(v)) and float(v) > 0.0}
+    capped = {c: float(v) for c, v in ceilings.items() if float(v) < 1.0}
+    free = sum(v for k, v in out.items() if class_of.get(k, "none") not in capped)
+    order = sorted(c for c in capped if capped[c] > 0.0)
+    if out and free <= 0.0 and any(class_of.get(k, "none") in capped for k in out):
+        if when_alone == "refuse":
+            return {}
+        # no class without a ceiling in the cohort: the classes with the highest ceiling present stand, and
+        # every class under them is held to its ceiling against them
+        top = max(capped[class_of.get(k, "none")] for k in out)
+        order = [c for c in order if capped[c] < top]
+    for _ in range(64):
+        changed = False
+        for cls in order:
+            members = {k for k in out if class_of.get(k, "none") == cls}
+            if not members:
+                continue
+            nxt = _guard_cap_young(out, members, capped[cls])
+            if any(abs(nxt[k] - out[k]) > 1e-15 * max(1.0, out[k]) for k in members):
+                changed = True
+            out = nxt
+        if not changed:
+            break
+    return out
+
+
+# Sealed `update_guards.debt_weight_unattested_ppm` below 1000000: the home multiplies the DEBT lane of every
+# accepted contributor whose attestation class is not rooted in hardware by ppm / 1e6 (0: not merged), in
+# every class, and names each such contributor in the record (`<cls>.merge.guard.debtw.<node>` = ppm). This
+# is the checkers' own reading of that rule. Who must be capped is computed from the sealed number, the
+# offers and the class of each node as the caller read it from the committed admission records
+# (`_ATTESTATION["class_of_node"]`); the record's statistics are compared with it and are not what is folded.
+_DEBT_CAP_HARDWARE_CLASSES = ("measured-tpm", "enclave-key")
+_DEBT_CAP_INFIX = ".merge.guard.debtw."
+_DEBT_CAP_PPM = 1_000_000
+
+
+def judge_debt_cap(
+    *,
+    gp: "IndependentGuardPolicy | None",
+    policy: Any,
+    fragment_id: int,
+    version: int,
+    contributors: Sequence[dict[str, Any]],
+    recorded_stats: Mapping[str, Any] | None,
+    fail: Any,
+) -> None:
+    """Set, on each contributor the replay is about to fold, `cls_debt_ppm`: class -> the parts per million
+    of its debt lane the sealed rule keeps (absent: the lane folds whole), and compare with the record.
+
+    `contributors`: the accepted rows as the replay folds them (`node_id`, `offer_id`, `packets`: class ->
+    fresh, debt, g_norm, e_norm; `weight` and optionally `cls_weight`). A contributor is capped in a class
+    when the run seals a factor below 1000000, its node's class is not a hardware class (a node the class
+    view does not know has no class), it sent a debt lane in that class, the debt lane is on, and its
+    weight in that class is positive (the home folds nothing of an offer at weight zero).
+
+    Divergences, by name: `debt_cap_not_stamped` (the rule caps a contributor the record does not name: a
+    home that merged without the cap), `debt_cap_factor_not_sealed` (the record names a factor that is not
+    the sealed one), `debt_cap_not_expected` (the record names a contributor the rule does not cap, or any
+    at all in a run that seals no cap), `debt_cap_stamp_malformed`, and `debt_cap_not_checkable` (the cap is
+    sealed and the caller gave no classes: the record's own factors are then folded, so that the bytes are
+    still compared with what the record says). A home that names the factor and merges the lane whole is
+    reported by the digest of the version."""
+    sealed = int(gp.debt_weight_unattested_ppm) if gp is not None else _DEBT_CAP_PPM
+    stamps: dict[tuple[str, int], float] = {}
+    for key, value in (recorded_stats or {}).items():
+        cls_name, sep, node = str(key).partition(_DEBT_CAP_INFIX)
+        if not sep:
+            continue
+        try:
+            val = float(value)
+            ok = bool(cls_name) and node.isdigit() and str(int(node)) == node and val.is_integer() and 0.0 <= val <= float(_DEBT_CAP_PPM)
+        except (TypeError, ValueError):
+            val, ok = float("nan"), False
+        if not ok:
+            fail(OracleDivergence(
+                kind="debt_cap_stamp_malformed", fragment_id=fragment_id, version=version,
+                expected="<class>.merge.guard.debtw.<node> = a whole number of parts per million in 0..1000000",
+                actual=f"{key} = {value!r}"))
+            continue
+        stamps[(cls_name, int(node))] = val
+    row_of = {int(r["node_id"]): r for r in contributors}
+    for row in contributors:
+        row["cls_debt_ppm"] = {}
+    if sealed >= _DEBT_CAP_PPM and not stamps:
+        return
+
+    def has_debt(row: Mapping[str, Any], cls_name: str) -> bool:
+        pkt = (row.get("packets") or {}).get(cls_name)
+        if pkt is None or not pkt[1] or not getattr(policy, "debt_lane", True):
+            return False
+        w = float((row.get("cls_weight") or {}).get(cls_name, row.get("weight", 0.0)))
+        return math.isfinite(w) and w > 0.0
+
+    class_of_node = _ATTESTATION.get("class_of_node") if _ATTESTATION else None
+    if sealed < _DEBT_CAP_PPM and class_of_node is None:
+        fail(OracleDivergence(
+            kind="debt_cap_not_checkable", fragment_id=fragment_id, version=version,
+            expected="the attestation class of every node (the checker's `attestation` argument): the run seals "
+                     f"update_guards.debt_weight_unattested_ppm = {sealed}",
+            actual="no classes given",
+            detail="who must be capped cannot be computed; the factors the record names are folded as they are"))
+        for (cls_name, node), val in stamps.items():
+            if node in row_of and has_debt(row_of[node], cls_name):
+                row_of[node]["cls_debt_ppm"][cls_name] = int(val)
+        return
+    expected: dict[tuple[str, int], int] = {}
+    if sealed < _DEBT_CAP_PPM:
+        for row in contributors:
+            node = int(row["node_id"])
+            if str((class_of_node or {}).get(node, "unclassified")) in _DEBT_CAP_HARDWARE_CLASSES:
+                continue
+            for cls_name in sorted(row.get("packets") or {}):
+                if cls_name in (_CLS_RDA, _CLS_AVG) and has_debt(row, cls_name):
+                    expected[(cls_name, node)] = sealed
+                    row["cls_debt_ppm"][cls_name] = sealed
+    for (cls_name, node), ppm in sorted(expected.items()):
+        if (cls_name, node) not in stamps:
+            fail(OracleDivergence(
+                kind="debt_cap_not_stamped", fragment_id=fragment_id, version=version,
+                expected=f"{cls_name}{_DEBT_CAP_INFIX}{node} = {ppm} (its class is not a hardware class and it sent a debt lane)",
+                actual="absent", offer_id=str(row_of[node].get("offer_id", "")), node_id=node,
+                detail="a home that merged this contributor's debt lane without the sealed cap"))
+    for (cls_name, node), val in sorted(stamps.items()):
+        if (cls_name, node) not in expected:
+            fail(OracleDivergence(
+                kind="debt_cap_not_expected", fragment_id=fragment_id, version=version,
+                expected=("no debt-lane factor: the run seals none" if sealed >= _DEBT_CAP_PPM else
+                          "no debt-lane factor for this contributor and class (a hardware class, no debt lane, or not accepted)"),
+                actual=f"{cls_name}{_DEBT_CAP_INFIX}{node} = {val!r}", node_id=node,
+                offer_id=str((row_of.get(node) or {}).get("offer_id", ""))))
+        elif int(val) != int(expected[(cls_name, node)]):
+            fail(OracleDivergence(
+                kind="debt_cap_factor_not_sealed", fragment_id=fragment_id, version=version,
+                expected=f"{cls_name}{_DEBT_CAP_INFIX}{node} = {expected[(cls_name, node)]} (the sealed update_guards.debt_weight_unattested_ppm)",
+                actual=f"{val!r}", node_id=node, offer_id=str(row_of[node].get("offer_id", ""))))
+
+
 def _guard_weights_forward(
     base: Mapping[str, float], rounds: Mapping[str, int], gp: IndependentGuardPolicy,
 ) -> dict[str, float]:
     """Cohort weights the guards produce from pre-ramp weights and each identity's accepted rounds."""
     raw = {k: float(base[k]) * gp.ramp_scale(int(rounds[k])) for k in base}
     young = {k for k in base if gp.young_ramp_rounds > 0 and int(rounds[k]) < gp.young_ramp_rounds}
-    return _guard_cap_shares(_guard_cap_young(raw, young, gp.young_cohort_max_share), gp.max_weight_share)
+    mid = _guard_cap_young(raw, young, gp.young_cohort_max_share)
+    if _ATTESTATION.get("ceilings"):
+        mid = _guard_cap_classes(mid, _ATTESTATION.get("class_of_offer") or {}, _ATTESTATION["ceilings"],
+                                 str(_ATTESTATION.get("when_alone", "allow")))
+    return _guard_cap_shares(mid, gp.max_weight_share)
 
 
 def _guard_close(a: float, b: float) -> bool:
@@ -1862,6 +2152,13 @@ class _GuardNormBaseline:
             return [(True, 1.0) for _ in norms], 0.0
         finite = [float(v) for v in norms if math.isfinite(float(v)) and float(v) >= 0.0]
         warmed, med, mad = self.snapshot()
+        if gp.norm_small_cohort_prior and len(finite) < 3 and self.sealed_prior > 0.0:
+            # sealed: one or two offers are held to the sealed prior where the history's baseline is
+            # below it (sealed stage boundaries are not modelled here)
+            p_med = max(self.sealed_prior, gp.norm_floor)
+            if not (warmed and med >= p_med):
+                p_mad = max(0.25 * p_med, gp.norm_floor)
+                return [self._judge(float(v), p_med, p_mad) for v in norms], 0.0
         if not warmed:
             if len(finite) < 3:
                 return [((math.isfinite(float(v)) and float(v) >= 0.0), 1.0) for v in norms], 0.0
@@ -1914,12 +2211,15 @@ class _GuardNormBaseline:
         prior = self._prior()
         up = max(1.0, gp.norm_max_step_ratio)
         down = max(up, _GUARD_MAX_DOWN_STEP)
+        if warmed and med > 0.0 and len(vals) < 3 and gp.norm_small_cohort_prior:
+            return      # sealed: a round of one or two leaves the history as it is
         if warmed and med > 0.0:
             if len(vals) < 3:
                 round_med = med
             else:
                 last = float(self.hist[-1]) if self.hist else med
-                round_med = min(max(raw_med, min(last, med) / down), med * up)
+                up_from = max(last, med) if gp.norm_step_from_latest else med
+                round_med = min(max(raw_med, min(last, med) / down), up_from * up)
         elif prior > 0.0:
             round_med = min(max(raw_med, prior / down), prior * up) if len(vals) >= 3 else prior
         elif self.hist:
@@ -2004,6 +2304,9 @@ _GUARD_REPUTATION_FACTORS = (0.5, 0.25, 0.125, 0.0625)
 _GUARD_INTAKE_FACTORS_FOR = {1.0: (1.0,), 0.5: (1.0, 0.5), 0.25: (1.0, 0.5, 0.25), 0.125: (0.5, 0.25), 0.0625: (0.25,)}
 
 
+from mesh.guards import checker_spans as _span_rule  # noqa: E402 - a checker's own module: the span rule written for the checkers
+
+
 def guard_reason_of(disposition: Any) -> str:
     d = str(disposition)
     return d.split("rejected:", 1)[1] if d.startswith("rejected:") else ""
@@ -2013,7 +2316,9 @@ def guard_reason_is_cohort_stage(reason: str) -> bool:
     """Whether a recorded refusal was decided inside the merge of the round (the offer was admitted and is
     part of the cohort the guards screened), as far as its reason says."""
     return (reason in _GUARD_RECOMPUTED_REASONS or reason in _GUARD_GRANT_REASONS
-            or reason.startswith(("guard_quarantined", "guard_loss_probe")) or reason.startswith("guard_retry_grant"))
+            or reason.startswith(("guard_quarantined", "guard_loss_probe", "guard_layer"))
+            or reason.startswith("guard_retry_grant")
+            or _span_rule.is_span_reason(reason))      # sealed spot_data_span: the span check is a step of the merge
 
 
 # Refusals the home's rule does NOT count against an identity (mesh/guards/engine.py record_refusal,
@@ -2100,12 +2405,413 @@ def guard_reason_kind(disposition_or_reason: Any) -> str:
     return d.split(":", 1)[0]
 
 
-def guard_refusal_is_counted(reason: str) -> bool:
-    """Whether the home's reputation rule counts a recorded refusal with this reason against its sender."""
+def guard_refusal_is_counted(reason: str, *, recorded_ledger: bool = True) -> bool:
+    """Whether the home's reputation rule counts a recorded refusal with this reason against its sender.
+    `recorded_ledger`: the run seals `update_guards.recorded_ledger` (its rule does not count the hourly
+    cap; the rule of a run without the key counts it, as the base commit does)."""
     kind = guard_reason_kind(reason)
-    if kind.startswith(_GUARD_UNCOUNTED_PREFIXES):
+    if kind.startswith(_GUARD_UNCOUNTED_PREFIXES) or (recorded_ledger and kind in _GUARD_UNCOUNTED_KINDS):
         return False
     return kind.startswith("guard_") or kind in _GUARD_COUNTED_PLAIN
+
+
+# ---------------------------------------------------------------------------------------------------
+# Refusals whose CAUSE is in the record chain, the retained offer or the data authority's records.
+#
+# A refusal this checker cannot verify is limited per identity (`judge_unverified`), because a home that
+# invents such refusals costs a learner its offers and its standing. The limit is tripped as easily by a
+# LEARNER: one that sends bad offers on purpose made an honest home fail the check. So every kind whose
+# cause can be shown from what the checker is given is shown here; a row whose cause is shown is verified
+# (it is the sender's own doing, provably) and counts toward no limit. Two strengths:
+#
+#   * decided both ways (pure arithmetic on the offer and the record): `guard_stale`,
+#     `guard_grant_ids_too_many`, `guard_grant_duplicate_in_offer`, `guard_retry_grant_one_window_per_offer`
+#     and `guard_retry_grant_too_old` (from the positions the record states, `guard.grant_floor_pos` /
+#     `guard.grant_newest_pos`, and the cited grants' own positions). A row whose cause is provably ABSENT
+#     is a divergence (`guard_refusal_cause_not_in_the_record`).
+#   * shown or left unverified (the home's decision also rests on state that is in no record, so "not
+#     shown" proves nothing): `guard_retry_grant_age_unknown` (the stored record the home read carried no
+#     position; the collector's may), `guard_round_cap` (the identity's other rows of the same record),
+#     `guard_grant_unknown_flood` (the identity cited a grant no record names), `guard_physical_norm` /
+#     `guard_physical_e_norm` under grant scope (the steps of the cited completed grants), plain
+#     `nonfinite` / `malformed` (the retained bytes). Not shown: the row stays under the limit, as before.
+#
+# What stays unverifiable, and what is done with it:
+#   * `guard_hourly_cap`: a transport throttle; under the recorded ledger it is no reputation strike (home
+#     and checkers; a run without that key counts it as the base commit does). With the recorded
+#     ledger its cause is shown when the chain holds the sealed number of the identity's submissions on
+#     the fragment within the hour before the record (by the records' ledger times); a row that is not
+#     shown is limited as the retry refusals are (it costs the identity an offer and no standing).
+#   * the reference machine's refusals (`guard_loss_probe*`, `guard_layer*`) in a run that seals one: a
+#     learner trips them by sending wrong work, so they count toward no limit; reported per identity.
+#     (Nothing in a record proves them: see the status file's design for signed reference verdicts.)
+#   * `guard_retry_grant_unavailable`, `guard_retry_pubkey_feed_unavailable`: the store was away. No
+#     learner can cause them; they keep their per-identity limit.
+# ---------------------------------------------------------------------------------------------------
+_GUARD_UNCOUNTED_KINDS = frozenset({"guard_hourly_cap"})
+_GUARD_REFERENCE_PREFIXES = ("guard_loss_probe", "guard_layer")
+GUARD_STAT_GRANT_FLOOR = "guard.grant_floor_pos"
+GUARD_STAT_GRANT_NEWEST = "guard.grant_newest_pos"
+_GUARD_MAX_GRANT_IDS_PER_OFFER = 64            # mesh/guards/intake.py MAX_GRANT_IDS_PER_OFFER
+CAUSE_SHOWN, CAUSE_ABSENT, CAUSE_UNKNOWN = "shown", "absent", ""
+_GUARD_CAUSE_KINDS = frozenset({
+    "guard_stale", "guard_grant_ids_too_many", "guard_grant_duplicate_in_offer",
+    "guard_retry_grant_one_window_per_offer", "guard_retry_grant_too_old", "guard_retry_grant_age_unknown",
+    "guard_round_cap", "guard_hourly_cap", "guard_grant_unknown_flood", "guard_physical_norm", "guard_physical_e_norm",
+    "nonfinite", "malformed",
+})
+_GUARD_HOUR_MS = 3_600_000
+_GUARD_HOUR_SLACK_MS = 600_000      # a round's length and the ledger clock's lead over the home's own clock
+# Refusals decided before the home's submission counter is asked (mesh/guards/engine.py `check_intake`
+# and mesh/guards/intake.py `check_trunk_offer_intake`, in order: state commitment, quarantine when
+# recorded_ledger is off, stale, tokens_exceeded, ALL grant refusals in verify_trunk_grant_ids, then
+# round/hourly caps): such a row is no evidence that the identity used one of its submissions of the round.
+_GUARD_BEFORE_THE_COUNTER = frozenset({
+    "guard_stale",
+    "guard_tokens_exceeded",
+    "guard_round_cap",
+    "guard_hourly_cap",
+    "guard_retry_state_commitment_missing",
+    "guard_grant_ids_too_many",
+    "guard_grant_duplicate_in_offer",
+    "guard_retry_grant_one_window_per_offer",
+    "guard_retry_grant_unavailable",
+    "guard_grant_unknown_flood",
+    "guard_grant_reused",
+    "guard_retry_grant_record_absent",
+    "guard_grant_owner_mismatch",
+    "guard_grant_not_completed",
+    "guard_retry_grant_too_old",
+    "guard_retry_grant_age_unknown",
+    "guard_unverified_work",
+    "guard_retry_grant_id_missing",
+    "guard_grant_scope",
+})
+
+
+def _guard_used_submission(disposition: Any, *, recorded_ledger: bool) -> bool:
+    """Whether a row's disposition implies it passed the home's submission counter."""
+    d = str(disposition)
+    if d == _ACCEPTED:
+        return True
+    if not d.startswith("rejected:guard_"):
+        return False
+    k = guard_reason_kind(d)
+    if k in _GUARD_BEFORE_THE_COUNTER:
+        return False
+    if k.startswith("guard_quarantined") and not recorded_ledger:
+        return False
+    return True
+
+
+def _learner_signed_capture(
+    run_id: str | None, fragment_id: int | None, node_id: int, offer_id: str,
+    kept: Mapping[str, Any] | None,
+) -> tuple[int, int, int] | None:
+    """(base version, incarnation, fragment generation) the learner signed (binding 2), or None."""
+    if not run_id or fragment_id is None or not isinstance(kept, Mapping):
+        return None
+    auth, env = kept.get("auth"), kept.get("envelope")
+    if not isinstance(auth, Mapping) or not isinstance(env, Mapping):
+        return None
+    if not (auth.get("scalars_bound", False) and type(auth.get("scalars_binding")) is int and auth.get("scalars_binding") == 2):
+        return None
+    try:
+        if int(env["node_id"]) != int(node_id):
+            return None
+        if not _verify_learner_offer_signature(run_id=str(run_id), fragment_id=int(fragment_id), offer_id=str(offer_id), kept=kept)[0]:
+            return None
+        return int(env["version"]), int(env["incarnation"]), int(env.get("fragment_generation", 0) or 0)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _grant_absent_explained_by_retention(
+    update_guards: Mapping[str, Any] | None,
+    record: Any,
+    grant_ids: Sequence[str],
+    grant_book: "IndependentGrantBook | None",
+) -> bool:
+    """Whether a home's `guard_retry_grant_record_absent` refusal is consistent with the data
+    authority having pruned at least one cited grant under `grant_record_retention_tokens`
+    (while the checker's cumulative offer store still holds the pruned grant record)."""
+    ug = update_guards if isinstance(update_guards, Mapping) else {}
+    retention = int(ug.get("grant_record_retention_tokens", 0) or 0)
+    if retention <= 0 or grant_book is None or not grant_ids:
+        return False
+    stats = getattr(record, "stats", None)
+    if not isinstance(stats, Mapping) or GUARD_STAT_GRANT_NEWEST not in stats:
+        return False
+    newest = int(stats[GUARD_STAT_GRANT_NEWEST])
+    known = [int(r.get("schedule_pos", 0) or 0) for r in grant_book.records.values() if "schedule_pos" in r]
+    if newest <= 0 or newest > max(known or [0]):
+        return False
+    cutoff = newest - retention
+    if cutoff <= 0:
+        return False
+    for gid in grant_ids:
+        rec_g = grant_book.records.get(str(gid))
+        if rec_g is None:
+            return True
+        pos = int(rec_g.get("schedule_pos", 0) or 0)
+        if 0 < pos < cutoff:
+            return True
+    return False
+
+
+def _quarantine_preceded_grant_check(gp: "IndependentGuardPolicy | None", reason: str) -> bool:
+    """When `recorded_ledger` is off, `TrunkUpdateGuard.check_intake` checks quarantine BEFORE
+    `check_trunk_offer_intake` checks grant ids; a quarantined offer without grant ids is then
+    refused as `guard_quarantined_*`, not `guard_retry_grant_id_missing`."""
+    return gp is not None and not bool(gp.recorded_ledger) and str(reason).startswith("guard_quarantined")
+
+
+def _accepted_row_is_empty(row: Any) -> bool:
+    """Whether an accepted row carried an all-zero fresh packet on every class (router_avg never empty)."""
+    from mesh.guards.recorded_ledger import accepted_row_is_empty
+
+    return accepted_row_is_empty(row)
+
+
+def _retained_grant_ids(offer: Mapping[str, Any] | None) -> tuple[str, ...]:
+    if not isinstance(offer, Mapping):
+        return ()
+    gids = offer.get("grant_ids") or ((offer.get("envelope") or {}).get("grant_ids") if isinstance(offer.get("envelope"), Mapping) else None)
+    return tuple(str(g) for g in (gids or ()) if str(g))
+
+
+def _retained_packets(offer: Mapping[str, Any] | None) -> dict[str, tuple[bytes, bytes, float, float]]:
+    out: dict[str, tuple[bytes, bytes, float, float]] = {}
+    for cls_name, lane in ((offer or {}).get("lanes") or {}).items():
+        if isinstance(lane, Mapping) and lane.get("fresh"):
+            out[str(cls_name)] = (bytes(lane["fresh"]), bytes(lane.get("debt") or b""),
+                                  float(lane.get("g_norm", 0.0) or 0.0), float(lane.get("e_norm", 0.0) or 0.0))
+    return out
+
+
+def _learner_signed_capture(run_id: str | None, fragment_id: int | None, node_id: int, offer_id: str,
+                            kept: Mapping[str, Any] | None) -> tuple[int, int, int] | None:
+    """(base version, incarnation, fragment generation) the LEARNER signed for a retained offer, or None.
+
+    Only a signature that binds the envelope's control fields (binding 2) states the generation under the
+    learner's key; the signature is verified here from the offer as the relays hold it, and the envelope
+    must be this node's."""
+    if not run_id or fragment_id is None or not isinstance(kept, Mapping):
+        return None
+    auth, env = kept.get("auth"), kept.get("envelope")
+    if not isinstance(auth, Mapping) or not isinstance(env, Mapping):
+        return None
+    if not (auth.get("scalars_bound", False) and type(auth.get("scalars_binding")) is int and auth.get("scalars_binding") == 2):
+        return None
+    try:
+        if int(env["node_id"]) != int(node_id):
+            return None
+        if not _verify_learner_offer_signature(run_id=str(run_id), fragment_id=int(fragment_id), offer_id=str(offer_id), kept=kept)[0]:
+            return None
+        return int(env["version"]), int(env["incarnation"]), int(env.get("fragment_generation", 0) or 0)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def guard_refusal_cause(update_guards: Mapping[str, Any] | None, gp: "IndependentGuardPolicy", kind: str, *,
+                        record: Any, node_id: int, offer: Mapping[str, Any] | None, offer_version: int | None,
+                        grant_book: "IndependentGrantBook | None" = None, layout: Any = None,
+                        cited_unknown_before: bool = False, submissions_in_the_hour: int | None = None,
+                        retained: Mapping[str, Mapping[str, Any]] | None = None, run_id: str | None = None,
+                        fragment_id: int | None = None, offer_id: str | None = None) -> str:
+    """Whether the cause of a recorded refusal of `kind` is in what the checker holds: `CAUSE_SHOWN`,
+    `CAUSE_ABSENT` (provably not there: the kinds decided both ways only) or `CAUSE_UNKNOWN`.
+    `retained`, `run_id`, `fragment_id`, `offer_id` (the refused offer's): for `guard_round_cap`, the
+    identity's captures of the same round that the home admitted and then replaced (see there)."""
+    ug = update_guards if isinstance(update_guards, Mapping) else {}
+    gids = _retained_grant_ids(offer)
+    if kind == "guard_stale":
+        if offer_version is None:
+            return CAUSE_UNKNOWN
+        lag = (int(record.version) - 1) - int(offer_version)
+        return CAUSE_SHOWN if (lag < 0 or lag > int(ug.get("max_version_lag", 0) or 0)) else CAUSE_ABSENT
+    if kind in ("guard_grant_ids_too_many", "guard_grant_duplicate_in_offer", "guard_retry_grant_one_window_per_offer"):
+        if not gids:
+            return CAUSE_UNKNOWN                 # an offer retained without its citation list decides nothing
+        if kind == "guard_grant_ids_too_many":
+            return CAUSE_SHOWN if len(gids) > _GUARD_MAX_GRANT_IDS_PER_OFFER else CAUSE_ABSENT
+        if kind == "guard_grant_duplicate_in_offer":
+            return CAUSE_SHOWN if len(set(gids)) != len(gids) else CAUSE_ABSENT
+        return CAUSE_SHOWN if len(gids) > 1 else CAUSE_ABSENT
+    if kind in ("guard_retry_grant_too_old", "guard_retry_grant_age_unknown"):
+        stats = getattr(record, "stats", None)
+        retention = int(ug.get("grant_record_retention_tokens", 0) or 0)
+        if grant_book is None or not gids or not isinstance(stats, Mapping) or GUARD_STAT_GRANT_NEWEST not in stats or retention <= 0:
+            return CAUSE_UNKNOWN
+        floor, newest = int(stats.get(GUARD_STAT_GRANT_FLOOR, 0) or 0), int(stats[GUARD_STAT_GRANT_NEWEST])
+        positions = []
+        for gid in gids:
+            rec_g = grant_book.records.get(gid)
+            if rec_g is None or "schedule_pos" not in rec_g:
+                return CAUSE_UNKNOWN
+            positions.append(int(rec_g["schedule_pos"] or 0))
+        # the positions a record states must be ones the data authority's records bear out: the newest
+        # is the position of a grant that exists, and the floor is an earlier cutoff
+        known = [int(r.get("schedule_pos", 0) or 0) for r in grant_book.records.values() if "schedule_pos" in r]
+        if newest > max(known or [0]) or floor > max(0, newest - retention // 2):
+            return CAUSE_UNKNOWN
+        if kind == "guard_retry_grant_too_old":
+            bound = max(floor, newest - retention // 2)
+            return CAUSE_SHOWN if any(0 < pos < bound for pos in positions) else CAUSE_ABSENT
+        # the age is unknown to the HOME when the stored record it read carried no position; the record the
+        # collector hands over may carry one. So this kind is shown or left under the limit, never absent.
+        return CAUSE_SHOWN if (floor > 0 and any(pos <= 0 for pos in positions)) else CAUSE_UNKNOWN
+    if kind == "guard_hourly_cap":
+        cap = int(ug.get("max_submissions_per_hour", 0) or 0)
+        if cap <= 0 or submissions_in_the_hour is None:
+            return CAUSE_UNKNOWN
+        return CAUSE_SHOWN if int(submissions_in_the_hour) >= cap else CAUSE_UNKNOWN
+    if kind == "guard_round_cap":
+        cap = int(ug.get("max_submissions_per_round", 0) or 0)
+        if cap <= 0:
+            return CAUSE_UNKNOWN
+        used = 0
+        rec_led = bool(gp.recorded_ledger) if gp is not None else bool(ug.get("recorded_ledger", False))
+        mine: Any = None            # the refused offer's own signed capture, looked up when first needed
+        for c in getattr(record, "contributors", ()) or ():
+            if int(c.node_id) != int(node_id):
+                continue
+            d = str(c.disposition)
+            if _guard_used_submission(d, recorded_ledger=rec_led):
+                used += 1
+            elif d == "rejected:stale_generation" and offer_id is not None and str(c.offer_id) != str(offer_id) and retained is not None:
+                # A capture the home admitted (its counter counted it) and then replaced by the identity's
+                # next one is recorded `stale_generation`, the same word as a capture refused before the
+                # counter for arriving after a newer one. The record cannot say which, and nothing signed
+                # states the order of arrival. What IS signed: the learner's own order. Counted here: a
+                # capture of the same identity and incarnation, built on the same version as the refused
+                # offer, whose generation UNDER THE LEARNER'S SIGNATURE is lower than the refused offer's.
+                # Then the identity provably made that submission of this round before the one refused
+                # (in its own order), and a home that takes them in that order counts it. A row without
+                # the learner's signature over its generation (no retained offer, binding below 2, another
+                # version or incarnation, an equal or higher generation) counts for nothing, as before.
+                if mine is None:
+                    mine = _learner_signed_capture(run_id, fragment_id, int(node_id), str(offer_id), offer) or ()
+                if mine:
+                    other = _learner_signed_capture(run_id, fragment_id, int(node_id), str(c.offer_id), retained.get(str(c.offer_id)))
+                    if other is not None and other[0] == mine[0] and other[1] == mine[1] and other[2] < mine[2]:
+                        used += 1
+        return CAUSE_SHOWN if used >= cap else CAUSE_UNKNOWN
+    if kind == "guard_grant_unknown_flood":
+        if grant_book is None:
+            return CAUSE_UNKNOWN
+        if cited_unknown_before or any(g not in grant_book.records for g in gids):
+            return CAUSE_SHOWN
+        return CAUSE_UNKNOWN
+    if kind in ("guard_physical_norm", "guard_physical_e_norm"):
+        if grant_book is None or layout is None or not gids or not isinstance(offer, Mapping):
+            return CAUSE_UNKNOWN
+        who = grant_book.participant_of_node.get(int(node_id), "")
+        tokens = 0
+        for gid in gids:
+            rec_g = grant_book.records.get(gid)
+            if (rec_g is None or str(rec_g.get("participant_id", "")) != who or not bool(rec_g.get("completed"))
+                    or int(rec_g.get("completed_tokens", 0) or 0) <= 0):
+                return CAUSE_UNKNOWN             # the home refuses such an offer for the grant, earlier
+            tokens += int(rec_g["completed_tokens"])
+        steps = max(1, tokens // grant_book.tokens_per_step)
+        try:
+            holds = _guard_intake_refusal_holds(gp, layout, kind, _retained_packets(offer), steps)
+        except Exception:  # noqa: BLE001 - bytes this checker cannot read show nothing
+            return CAUSE_UNKNOWN
+        return CAUSE_SHOWN if holds else CAUSE_UNKNOWN
+    if kind in ("nonfinite", "malformed"):
+        pk = _retained_packets(offer)
+        if not pk:
+            return CAUSE_UNKNOWN
+        try:
+            from mesh.runtime.backbone import csrda_wire as _csrda_wire
+        except Exception:  # noqa: BLE001
+            return CAUSE_UNKNOWN
+        for _cls, (fresh_b, debt_b, g0, e0) in pk.items():
+            if not (math.isfinite(g0) and math.isfinite(e0)):
+                if kind == "nonfinite":
+                    return CAUSE_SHOWN
+                continue
+            for raw in (fresh_b, debt_b):
+                if not raw:
+                    continue
+                try:
+                    contrib = _csrda_wire.decode_contribution(bytes(raw))
+                except Exception:  # noqa: BLE001 - not a frame
+                    if kind == "malformed":
+                        return CAUSE_SHOWN
+                    continue
+                if kind == "nonfinite":
+                    try:
+                        for part in getattr(contrib, "parts", None) or [contrib]:
+                            for name in ("values", "vals", "scales"):
+                                arr = getattr(part, name, None)
+                                if arr is not None and not bool(np.all(np.isfinite(np.asarray(arr, dtype=np.float64)))):
+                                    return CAUSE_SHOWN
+                    except Exception:  # noqa: BLE001
+                        continue
+        return CAUSE_UNKNOWN
+    return CAUSE_UNKNOWN
+
+
+def guard_note_row(guard_ledger: "GuardStandingLedger", update_guards: Mapping[str, Any] | None, gp: "IndependentGuardPolicy", *,
+                   fragment_id: int, record: Any, row: Any, retained: Mapping[str, Mapping[str, Any]],
+                   offer_version: int | None, reproduced: bool, grant_book: "IndependentGrantBook | None",
+                   layout: Any, fail: Any, run_id: str | None = None) -> None:
+    """One contributor row of a record into the standing ledger (both checkers call this). `offer_version`:
+    the version the relay's acknowledgement names for the offer (None: taken from the retained envelope
+    when there is one); `reproduced`: the home's own arrival checks refuse the offer's bytes for the
+    recorded reason. Here the row's cause is looked for where it can be in the record
+    (`guard_refusal_cause`) and reported when it is provably absent."""
+    oid = str(row.offer_id)
+    kind = guard_reason_kind(row.disposition) if row.disposition != _ACCEPTED else ""
+    kept = retained.get(oid)
+    if offer_version is None and isinstance(kept, Mapping) and isinstance(kept.get("envelope"), Mapping) and "version" in kept["envelope"]:
+        offer_version = int(kept["envelope"]["version"])
+    reproduced = bool(reproduced)
+    cause = CAUSE_UNKNOWN
+    nid = int(row.node_id)
+    if kind and grant_book is not None and any(g not in grant_book.records for g in _retained_grant_ids(kept)):
+        guard_ledger.cited_unknown.add(nid)
+    # the identity's submissions on this fragment that the home's counter counted, by the ledger time of
+    # their record (records of a fragment are noted in version order)
+    stats = getattr(record, "stats", None)
+    t_rec = stats.get("guard.t_ms") if isinstance(stats, Mapping) else None
+    rec_led = bool(gp.recorded_ledger) if gp is not None else bool((update_guards or {}).get("recorded_ledger", False))
+    used_a_submission = _guard_used_submission(row.disposition, recorded_ledger=rec_led)
+    in_the_hour = None
+    if t_rec is not None:
+        times = guard_ledger.submission_times.setdefault((int(fragment_id), nid), [])
+        in_the_hour = sum(1 for t in times if t > int(t_rec) - _GUARD_HOUR_MS - _GUARD_HOUR_SLACK_MS)
+        if used_a_submission:
+            times.append(int(t_rec))
+    if kind in _GUARD_CAUSE_KINDS and not guard_ledger.is_verified_kind(kind, int(fragment_id)):
+        cause = guard_refusal_cause(
+            update_guards, gp, kind, record=record, node_id=nid, offer=kept, offer_version=offer_version,
+            grant_book=grant_book, layout=layout, cited_unknown_before=(nid in guard_ledger.cited_unknown),
+            submissions_in_the_hour=in_the_hour, retained=retained, run_id=run_id, fragment_id=int(fragment_id), offer_id=oid)
+        if cause == CAUSE_ABSENT:
+            fail(OracleDivergence(
+                kind="guard_refusal_cause_not_in_the_record", fragment_id=int(fragment_id), version=int(record.version),
+                expected=f"the cause of {kind} in the refused offer and the record (it is decided by them alone)",
+                actual="absent: the offer as the relays hold it does not have it", offer_id=oid, node_id=nid,
+                detail="a refusal an honest home cannot have made of this offer"))
+    span_book = getattr(guard_ledger, "span_book", None)
+    if span_book is not None:
+        # sealed spot_data_span: the span rule over the retained offer, the grant records and the earlier
+        # records (mesh/guards/checker_spans.py); a record is judged whole the first time a row of it comes
+        span_book.note_record(int(fragment_id), record, retained)
+        sp_row = span_book.row(int(fragment_id), int(record.version), oid)
+        if sp_row is not None:
+            if sp_row.divergence is not None:
+                fail(OracleDivergence(kind=sp_row.divergence[0], fragment_id=int(fragment_id), version=int(record.version),
+                                      expected=sp_row.divergence[1], actual=sp_row.divergence[2], offer_id=oid, node_id=nid,
+                                      detail=sp_row.divergence[3]))
+            if sp_row.cause == _span_rule.SHOWN:
+                cause = CAUSE_SHOWN
+    guard_ledger.note_row(int(fragment_id), int(record.version), nid, row.disposition, offer_version=offer_version,
+                          reproduced=reproduced, cause=cause)
 
 
 class GuardStandingLedger:
@@ -2144,7 +2850,13 @@ class GuardStandingLedger:
         self._uncounted_unverified: dict[int, dict[str, int]] = {}
         self._row_serial = 0
         self.reproduced = 0
+        self.cause_shown = 0                                  # rows verified by `guard_refusal_cause`
+        self.cited_unknown: set[int] = set()                  # identities that cited a grant no record names
+        self.submission_times: dict[tuple[int, int], list[int]] = {}   # (fragment, node) -> ledger times of counted submissions
+        # refusals no checker can verify that count toward NO limit (a learner can cause them): reported
+        self._not_limited: dict[int, dict[str, int]] = {}
         self.legacy_counts: Mapping[int, int] | None = None
+        self.span_book: Any = None                            # sealed spot_data_span: the checkers' span rule over the chain
 
     @classmethod
     def from_counts(cls, gp: "IndependentGuardPolicy", counts: Mapping[int, int]) -> "GuardStandingLedger":
@@ -2167,19 +2879,27 @@ class GuardStandingLedger:
                 or (self._grant and kind in _GUARD_GRANT_REASONS))
 
     def note_row(self, fragment_id: int, version: int, node_id: int, disposition: Any, *,
-                 offer_version: int | None = None, reproduced: bool = False) -> None:
+                 offer_version: int | None = None, reproduced: bool = False, cause: str = "") -> None:
         """One contributor row of a record (accepted or refused). `offer_version`: the version the refused
         offer was built on, when the caller knows it (the relay's acknowledgement names it). `reproduced`:
         the caller ran the home's own arrival checks on the offer's bytes and they refuse it for this
-        reason (`guard_intake_refusal_reproduced`): the row is verified."""
+        reason (`guard_intake_refusal_reproduced`): the row is verified. `cause`: `CAUSE_SHOWN` when the
+        caller found the refusal's cause in the record and the offer (`guard_refusal_cause`): verified."""
         nid = int(node_id)
         self._seen_rows[nid] = self._seen_rows.get(nid, 0) + 1
         d = str(disposition)
         if not d.startswith("rejected:"):
             return
         kind = guard_reason_kind(d)
-        if not guard_refusal_is_counted(kind):
-            if kind.startswith("guard_retry_") and not (self._grant and kind in _GUARD_RETRY_RECOMPUTED):
+        shown = str(cause) == CAUSE_SHOWN
+        self.cause_shown += int(shown)
+        if kind.startswith(_GUARD_REFERENCE_PREFIXES) and self.gp.reference_strikes_sealed:
+            # no checker can verify it and a learner can cause it: reported, under no limit
+            per_n = self._not_limited.setdefault(nid, {})
+            per_n[kind] = per_n.get(kind, 0) + 1
+        if not guard_refusal_is_counted(kind, recorded_ledger=bool(self.gp.recorded_ledger)):
+            if ((kind.startswith("guard_retry_") or kind in _GUARD_UNCOUNTED_KINDS)
+                    and not (self._grant and kind in _GUARD_RETRY_RECOMPUTED) and not shown):
                 per_k = self._uncounted_unverified.setdefault(nid, {})
                 per_k[kind] = per_k.get(kind, 0) + 1
             return
@@ -2191,7 +2911,7 @@ class GuardStandingLedger:
         else:
             self._row_serial += 1
             round_key = ("row", self._row_serial)      # its own round: the home may have counted it as one
-        verified = self.is_verified_kind(kind, int(fragment_id)) or (bool(reproduced) and at_arrival)
+        verified = self.is_verified_kind(kind, int(fragment_id)) or (bool(reproduced) and at_arrival) or shown
         self.reproduced += int(bool(reproduced) and at_arrival)
         self._rows.setdefault(nid, []).append((int(fragment_id), int(version), kind, verified, at_arrival, round_key))
 
@@ -2256,6 +2976,13 @@ class GuardStandingLedger:
         out["limit_rate"] = max_rate
         out["reference_strikes_sealed"] = bool(self.gp.reference_strikes_sealed)
         out["refusals_at_arrival_reproduced_from_the_offer_bytes"] = int(self.reproduced)
+        if self.span_book is not None:
+            out["data_spans"] = self.span_book.summary()      # sealed spot_data_span: what the span rule decided, and what it could not
+        if self.cause_shown or self._not_limited:
+            # only when there is something to say: a report of a run without such rows reads as before
+            out["refusals_whose_cause_is_in_the_record"] = int(self.cause_shown)
+            out["not_verifiable_and_under_no_limit"] = {
+                str(nid): dict(sorted(kinds.items())) for nid, kinds in sorted(self._not_limited.items())}
         over: list[tuple[int, str, str]] = []
         for nid_s, row_s in out["contributors"].items():
             over_n = int(row_s["counted_by_the_home_rule"]) > limit_n
@@ -2277,15 +3004,21 @@ class GuardStandingLedger:
         """Per identity with a refusal this checker did not verify: how many the home's rule counts, how many
         it does not count (retry refusals whose cause is in no record), its rows in the chain and the rate."""
         per: dict[str, dict[str, Any]] = {}
+        free = self.gp.reference_strikes_sealed
+
+        def limited(r: tuple) -> bool:
+            # an unverified row that counts toward the limit: not the reference machine's in a run that seals one
+            return not r[3] and not (free and str(r[2]).startswith(_GUARD_REFERENCE_PREFIXES))
+
         for nid in sorted(set(self._rows) | set(self._uncounted_unverified)):
-            counted = sum(1 for r in self._rows.get(nid, ()) if not r[3])
+            counted = sum(1 for r in self._rows.get(nid, ()) if limited(r))
             unc_kinds = dict(sorted((self._uncounted_unverified.get(nid) or {}).items()))
             uncounted = int(sum(unc_kinds.values()))
             if counted or uncounted:
                 rows = max(1, int(self._seen_rows.get(nid, 0)))
                 kinds: dict[str, int] = {}
                 for r in self._rows.get(nid, ()):
-                    if not r[3]:
+                    if limited(r):
                         kinds[r[2]] = kinds.get(r[2], 0) + 1
                 per[str(nid)] = {"counted_by_the_home_rule": counted, "not_counted": uncounted, "rows": rows,
                                  "rate": round((counted + uncounted) / rows, 6), "kinds": dict(sorted(kinds.items())),
@@ -2300,7 +3033,9 @@ class GuardStandingLedger:
 
 def build_recorded_ledger_index(guard_policy: "IndependentGuardPolicy | None", update_guards: Mapping[str, Any] | None,
                                 records_by_fragment: Mapping[int, Sequence[Any]], fragment_ids: Sequence[int],
-                                record_proofs: Mapping[str, Mapping[str, Any]] | None, fail: Any) -> Any:
+                                record_proofs: Mapping[str, Mapping[str, Any]] | None, fail: Any,
+                                spot_verdicts: Sequence[Mapping[str, Any]] | None = None,
+                                spot_attestation_view: Any = None) -> Any:
     """Sealed `update_guards.recorded_ledger`: every record of the run indexed for the ledger rule (None
     without the key: the records are then judged by `GuardStandingLedger` and the bounds). The stamps the
     chain does not allow are reported here; a reference machine strike named in a record of a run that
@@ -2327,7 +3062,78 @@ def build_recorded_ledger_index(guard_policy: "IndependentGuardPolicy | None", u
             kind="guard_reference_strike_without_a_reference_machine", fragment_id=-1, version=0,
             expected="no guard.ref.<node> in any record: the run seals no reference machine",
             actual=json.dumps(dict(sorted(index.reference.items())))))
+    # Spot validation strikes (`guard.spot.<node>.<verdict id>`): each is verified against its signed
+    # verdict, or it is a divergence. Never accepted unverified (mesh/guards/spot_check.py).
+    index.spot_summary = None
+    if index.spot or spot_verdicts or str((update_guards or {}).get("spot_validation", "")):
+        from mesh.guards.spot_check import check_spot_strikes
+
+        spot_faults, index.spot_summary = check_spot_strikes(
+            index, update_guards, {int(f): list(records_by_fragment.get(f, ()) or ()) for f in fragment_ids},
+            record_proofs, spot_verdicts, attestation_view=spot_attestation_view)
+        for g, u, kind, expected, actual, nid in spot_faults:
+            fail(OracleDivergence(kind=kind, fragment_id=int(g), version=int(u), expected=expected, actual=actual, node_id=int(nid),
+                                  detail="a spot validation strike named in a record (update_guards.spot_validation)"))
     return index
+
+
+from mesh.guards import reference_verdict as _reference_verdict  # noqa: E402 - a checker's own module: it reads records and verdicts
+
+
+def sealed_ledger_clock_bound_ms(update_guards: Any) -> int | None:
+    """The bound the run seals (`update_guards.ledger_clock_bound_ms`), read from the sealed block as it
+    is; None when the run seals none (then the ledger time is checked only to rise, as before the key)."""
+    if not isinstance(update_guards, Mapping):
+        return None
+    raw = update_guards.get("ledger_clock_bound_ms")
+    return int(raw) if type(raw) is int and raw > 0 else None
+
+
+def ledger_time_anchor(run_id: str, records_by_fragment: Mapping[int, Sequence[Any]],
+                       retained: Mapping[str, Mapping[str, Any]], bound_ms: int, fail: Any) -> dict[str, Any]:
+    """The ledger time of every record against a clock the home does not control (checker argument
+    `ledger_clock_bound_ms`; the recorded guard ledger).
+
+    `guard.t_ms` is the home's own clock: the chain only says it rises. A home that moves it far ahead
+    erases an identity's strikes and quarantine at once; one that lets it crawl a millisecond a version
+    keeps an identity quarantined for hundreds of thousands of versions. The learners sign a time of
+    their own into every offer (`ts_ms` of the node-auth header a relay keeps beside the envelope; the
+    signature binds it to the offer, and a relay refused the offer when that time was outside its own
+    clock's skew). For a record that holds at least one row (accepted or refused) whose retained offer
+    carries a learner signature that verifies, M is the lower median of those signed times, and the
+    record's ledger time must be within `bound_ms` of M: a home alone cannot move M, and a minority of
+    learners cannot either. Seal the bound above the longest round plus the learners' clock bound.
+
+    A record without such an offer has no anchor: it is held by the chain's own rule (its time lies
+    between its neighbours', which are anchored when they hold offers). Returns the counts for the
+    report. Not shown by this: that the learners' clocks are right (the start check bounds them)."""
+    out = {"bound_ms": int(bound_ms), "records_anchored": 0, "records_without_an_anchor": 0, "records_outside_the_bound": 0}
+    for g, recs in sorted(records_by_fragment.items()):
+        for rec in sorted(recs, key=lambda r: int(r.version)):
+            stats = getattr(rec, "stats", None)
+            t = stats.get("guard.t_ms") if isinstance(stats, Mapping) else None
+            if t is None:
+                continue
+            times = []
+            for c in getattr(rec, "contributors", ()) or ():
+                kept = retained.get(str(c.offer_id))
+                if not isinstance(kept, Mapping) or not isinstance(kept.get("auth"), Mapping):
+                    continue
+                if _verify_learner_offer_signature(run_id=run_id, fragment_id=int(g), offer_id=str(c.offer_id), kept=kept)[0]:
+                    times.append(int(kept["auth"]["ts_ms"]))
+            if not times:
+                out["records_without_an_anchor"] += 1
+                continue
+            out["records_anchored"] += 1
+            median = sorted(times)[(len(times) - 1) // 2]
+            if abs(int(t) - median) > int(bound_ms):
+                out["records_outside_the_bound"] += 1
+                fail(OracleDivergence(
+                    kind="guard_ledger_time_not_anchored", fragment_id=int(g), version=int(rec.version),
+                    expected=f"within {int(bound_ms)} ms of {median} (the lower median of the times {len(times)} learners signed into this round's offers)",
+                    actual=f"{int(t)} ({int(t) - median:+d} ms)",
+                    detail="the ledger time a record carries against the learners' own signed times"))
+    return out
 
 
 class IndependentGrantBook:
@@ -2385,11 +3191,18 @@ def _guard_intake_refusal_holds(gp: "IndependentGuardPolicy", layout: SyntheticF
         return rda is not None and g0 > gp.max_g_norm
     if kind == "guard_e_norm_ratio":
         e0 = float(rda[3]) if rda is not None else 0.0
-        return rda is not None and e0 > 0.0 and e0 / max(g0, 1e-6) > gp.max_e_norm_ratio
-    if kind != "guard_physical_norm" or gp.physical_inner_lr <= 0.0:
+        e_ref = max(g0, 1e-6)
+        if gp.e_norm_ratio_floor_prior:
+            e_ref = max(e_ref, float(gp.norm_prior_rda))
+        return rda is not None and e0 > 0.0 and e0 / e_ref > gp.max_e_norm_ratio
+    if kind not in ("guard_physical_norm", "guard_physical_e_norm") or gp.physical_inner_lr <= 0.0:
         return False
+    c_steps = max(int(c_steps), int(gp.physical_window_steps))
     bound = max(float(gp.norm_floor), max(1.0, float(gp.physical_norm_safety)) * float(max(1, int(c_steps)))
                 * float(gp.physical_inner_lr) * math.sqrt(float(max(1, int(layout.numel)))))
+    if kind == "guard_physical_e_norm":
+        # the carried-error norm of the rda lane above the physical bound times the sealed ratio
+        return rda is not None and float(rda[3]) > bound * gp.max_e_norm_ratio
     if rda is not None and g0 > bound:
         return True
     for cls_name in (_CLS_RDA, _CLS_AVG):
@@ -2626,14 +3439,30 @@ def _guard_recompute_round(
                     json.dumps({c_: seen_pin[c_] for c_ in sorted(seen_pin)}), pin_key)
     # a grant citation the data authority's records refuse is refused when the offer arrives: the offer
     # never joins the cohort (no pass sees it, it is no cohort evidence)
+    for row in rows:
+        if not row.get("accepted") and not row.get("grant_refusal") and _span_rule.is_span_reason(row.get("rec_reason") or ""):
+            # sealed spot_data_span: refused by the span check, a step of the merge after the grant citation
+            # and before the standing is read. Whether the refusal is the rule's is judged where every row
+            # is noted (`guard_note_row`); here the offer leaves the cohort as the record says, in the merge.
+            row["grant_refusal"], row["grant_at_intake"], row["span_row"] = str(row["rec_reason"]), False, True
     at_intake = {str(r["offer_id"]): str(r["grant_refusal"]) for r in rows if r.get("grant_refusal") and r.get("grant_at_intake")}
     for row in rows:
         reason = str(row.get("rec_reason") or "")
         row["trusted_refusal"] = ""
+        if row.get("span_row"):
+            continue
         if derived is not None:
             # the recorded ledger: who is out is derived, not read from the record
             d_row = derived(int(row["node_id"]))
-            if gp.reputation_enabled and d_row.quarantined:
+            if gp.reputation_enabled and d_row.quarantined and (
+                    str(row["offer_id"]) in at_intake or reason.startswith("guard_retry_grant")):
+                # refused when it arrived, for the grants it cites: the merge, where the ledger is read,
+                # never saw this offer, so the record names the grant refusal and not the quarantine. (A
+                # quarantined learner that went on citing grants no record names made an honest home's
+                # record read as a wrong reason.) The grant refusal itself is judged where the others are.
+                row["trusted_refusal"] = reason
+                notes["refusals_at_arrival_of_a_quarantined_identity"] = notes.get("refusals_at_arrival_of_a_quarantined_identity", 0) + 1
+            elif gp.reputation_enabled and d_row.quarantined:
                 row["trusted_refusal"] = f"guard_quarantined_{d_row.action}"
                 row["derived_refusal"] = True
                 notes["quarantine_refusals_derived"] = notes.get("quarantine_refusals_derived", 0) + 1
@@ -2709,10 +3538,23 @@ def _guard_recompute_round(
         baseline = baselines[(fragment_id, cls_name)]
         class_numel = sum(ks.numel for ks in layout.keys_for_class(cls_name))
         survivors = [it for it in res["kept"] if it["oid"] not in dropped]
+        # Sealed zero_fresh_guarded: an all-zero packet meets the weight rule (reputation factor, ramp, both
+        # share caps) with the kept offers, in the cohort's order; it has no duplicate or direction
+        # multiplier and no clip. (Who is out for its standing was taken out above, key or no key.)
+        zero_ruled: list[dict[str, Any]] = []
         for it in res["zero"]:
-            if it["oid"] in out_rows:                      # an all-zero packet keeps its unguarded weight and lanes
+            if it["oid"] not in out_rows:
+                continue
+            if gp.zero_fresh_guarded:
+                it["dup"], it["dir"], it["clip"] = 1.0, 1.0, 1.0
+                zero_ruled.append(it)
+            else:                                          # an all-zero packet keeps its unguarded weight and lanes
                 out_rows[it["oid"]]["cls_weight"][cls_name] = float(it["row"]["w0"])
                 out_rows[it["oid"]]["lanes"][cls_name] = (it["g0"], it["e0"])
+        kept_only = survivors
+        if zero_ruled:
+            _place = {str(r_["offer_id"]): i_ for i_, r_ in enumerate(live)}
+            survivors = sorted([*kept_only, *zero_ruled], key=lambda it_: _place[it_["oid"]])
         weights: dict[str, float] = {}
         if survivors:
             # the home's order of operations: the duplicate multiplier, then the direction multiplier (only
@@ -2724,6 +3566,10 @@ def _guard_recompute_round(
                 return m_
 
             base = {it["oid"]: float(it["row"]["w0"]) * _mult(it, it["dup"]) for it in survivors}
+            if _ATTESTATION.get("ceilings"):      # sealed attestation: the class of each offer's node, for the class cap
+                _ATTESTATION["class_of_offer"] = {
+                    it["oid"]: str((_ATTESTATION.get("class_of_node") or {}).get(int(it["row"]["node_id"]), "unclassified"))
+                    for it in survivors}
             recorded = {}
             for it in survivors:
                 rec_pc = (it["row"].get("rec_per_class") or {}).get(cls_name) or {}
@@ -2966,7 +3812,27 @@ def _guard_recompute_round(
         radial_raw = policy.effective_radial_target() == "raw"
         if not survivors:
             pinned = False
-        for it in survivors:
+        for it in zero_ruled:
+            # folded at the weight the rule gives it, its lanes as sent; no norm enters the history
+            row = it["row"]
+            w = float(weights.get(it["oid"], 0.0))
+            if w <= 0.0:
+                dropped.setdefault(it["oid"], set()).add("guard_zero_weight")
+                last_drops.add(it["oid"])
+                continue
+            if row.get("accepted"):
+                rec_pc = (row.get("rec_per_class") or {}).get(cls_name) or {}
+                rec_g, rec_e = float(rec_pc.get("g_norm", it["g0"])), float(rec_pc.get("e_norm", it["e0"]))
+                rec_clip = float(rec_pc.get("guard_clip_scale", 1.0))
+                if rec_g != it["g0"] or rec_clip != 1.0:
+                    div("guard_clip_mismatch", row, f"g_norm {it['g0']!r} clip 1.0", f"g_norm {rec_g!r} clip {rec_clip!r}",
+                        f"{cls_name}: an all-zero fresh packet is not clipped")
+                if rec_e != it["e0"]:
+                    div("guard_lane_mismatch", row, f"e_norm {it['e0']!r}", f"e_norm {rec_e!r}", cls_name)
+            if it["oid"] in out_rows:
+                out_rows[it["oid"]]["cls_weight"][cls_name] = w
+                out_rows[it["oid"]]["lanes"][cls_name] = (it["g0"], it["e0"])
+        for it in kept_only:
             row = it["row"]
             w = float(weights.get(it["oid"], 0.0))
             if w <= 0.0:
@@ -2974,6 +3840,18 @@ def _guard_recompute_round(
                 last_drops.add(it["oid"])
                 continue
             unit = cls_name == _CLS_RDA
+            eff_clip = float(it["clip"])
+            if row.get("accepted") and gp.small_cohort_reference_max_cohort > 0 and len(kept_only) <= gp.small_cohort_reference_max_cohort:
+                rec_pc_pre = (row.get("rec_per_class") or {}).get(cls_name) or {}
+                if unit:
+                    rec_g_pre = float(rec_pc_pre.get("g_norm", it["g0"]))
+                    if it["g0"] > 0.0 and 0.0 < rec_g_pre < it["g0"] * eff_clip:
+                        eff_clip = rec_g_pre / it["g0"]
+                else:
+                    rec_c_pre = float(rec_pc_pre.get("guard_clip_scale", 1.0))
+                    if 0.0 < rec_c_pre < eff_clip:
+                        eff_clip = rec_c_pre
+                it["clip"] = eff_clip
             exp_g = it["g0"] * it["clip"] if unit else it["g0"]
             exp_e = min(it["e0"], exp_g * gp.max_e_norm_ratio) if exp_g > 0.0 else it["e0"]
             exp_clip = 1.0 if (unit or it["clip"] >= 1.0 - 1e-9) else it["clip"]
@@ -3173,6 +4051,7 @@ def verify_fleet_independent(
     acknowledged_offers: Sequence[Mapping[str, Any]] = (),
     grant_records: Mapping[str, Mapping[str, Any]] | None = None,
     grant_identities: Mapping[int, str] | None = None,
+    span_records: Mapping[str, Mapping[str, Any]] | None = None,
     state_out: dict | None = None,
     require_whole_record_signatures: bool = False,
     served_record_fields: Mapping[str, Any] | None = None,
@@ -3180,8 +4059,20 @@ def verify_fleet_independent(
     max_unverified_counted_refusals: int | None = None,
     max_unverified_refusal_rate: float | None = None,
     max_unverified_uncounted_refusals: int | None = None,
+    ledger_clock_bound_ms: int | None = None,
+    reference_verdicts: Sequence[Mapping[str, Any]] | None = None,
+    validator_sets: Sequence[tuple[Mapping[str, bytes], int]] | None = None,
+    run_binding: Mapping[str, str] | None = None,
+    attestation: Mapping[str, Any] | None = None,
+    spot_verdicts: Sequence[Mapping[str, Any]] | None = None,
+    spot_attestation_view: Any = None,
 ) -> IndependentOracleReport:
     """Run the fully independent pure-NumPy oracle over a completed simulation run.
+
+    `attestation`: for a run that seals attestation, {"ceilings": class -> share of a trunk cohort's weight
+    (0..1), "when_alone": "allow" | "refuse", "class_of_node": node id -> class}, the classes as the caller
+    read them from the committed admission records. The class cap is then part of the weight rule this
+    checker requires bit for bit. None: the run does not seal attestation.
 
     `max_unverified_uncounted_refusals`: the most recorded refusals of ONE identity that the home's rule
     does not count and this checker cannot verify (retry refusals: the grant store unavailable, a citation
@@ -3225,6 +4116,11 @@ def verify_fleet_independent(
     to judge a run with `enforce_grant_scope` sealed."""
     layouts, genesis_digests, man = load_layouts_from_genesis(genesis_dir)
     policy = IndependentPolicy.from_sealed_policy(sealed_policy)
+    _ATTESTATION.clear()
+    if attestation:
+        _ATTESTATION.update({"ceilings": {str(c): float(v) for c, v in dict(attestation["ceilings"]).items()},
+                             "when_alone": str(attestation.get("when_alone", "allow")),
+                             "class_of_node": {int(n): str(c) for n, c in dict(attestation.get("class_of_node") or {}).items()}})
     guard_policy = IndependentGuardPolicy.from_sealed(update_guards)
     guard_accepted: dict[int, dict[int, set[int]]] = {}  # node -> fragment -> versions it was accepted in
     guard_baselines: dict[tuple[int, str], _GuardNormBaseline] = {}
@@ -3244,6 +4140,10 @@ def verify_fleet_independent(
     if guard_policy is not None:
         guard_ledger = GuardStandingLedger(
             guard_policy, verified_grant_reasons=grant_book is not None, replayed_fragments=replay_fragments,
+            router_fragments=[f for f, l_ in layouts.items() if l_.is_router_fragment])
+        # sealed spot_data_span: both checkers judge span refusals by one rule (mesh/guards/checker_spans.py)
+        guard_ledger.span_book = _span_rule.span_book_for(
+            update_guards, span_records, grant_records, grant_identities,
             router_fragments=[f for f, l_ in layouts.items() if l_.is_router_fragment])
     owner_set = {int(n) for n in owner_node_ids}
 
@@ -3275,7 +4175,8 @@ def verify_fleet_independent(
                 detail="the run cannot be judged exactly with this setting sealed",
             ))
     ledger_index = build_recorded_ledger_index(
-        guard_policy, update_guards, records_by_fragment, sorted(layouts), record_proofs, _fail)
+        guard_policy, update_guards, records_by_fragment, sorted(layouts), record_proofs, _fail, spot_verdicts=spot_verdicts,
+        spot_attestation_view=spot_attestation_view)
 
     authoritative_digests: dict[tuple[int, int], str] = {
         (int(fid), 0): str(dig) for fid, dig in genesis_digests.items()
@@ -3290,10 +4191,19 @@ def verify_fleet_independent(
     home_proofs_verified = 0
     home_record_signatures_verified = 0
     home_record_signatures_not_verified = 0
+    # A run that seals legacy_trunk_home.signed_terms, when the caller gives the validator set(s): every
+    # record that comes with a home proof must also come with the validators' grant of its term to the home
+    # key that signed it (in the proof, or once for the page), and one (fragment, term) has ONE grant.
+    check_term_grants = bool((sealed_policy or {}).get("signed_terms") is True and validator_sets)
+    term_grants_verified = 0
+    term_grant_of: dict[tuple[int, int], str] = {}
+    page_grants = (record_proofs or {}).get("grants") if isinstance((record_proofs or {}).get("grants"), Mapping) else {}
     per_fragment: dict[int, dict[str, Any]] = {}
     # the sealed operator key that alone resumes a halted fragment (None: the run seals none)
     halt_stops_checked = 0
     halt_resumes_verified = 0
+    operator_pauses_verified = 0
+    operator_pause_sealed = (sealed_policy or {}).get("operator_pause") is True
     operator_pubkey: bytes | None = None
     _op_raw = (sealed_policy or {}).get("halt_resume_pubkey")
     if _op_raw is not None:
@@ -3318,6 +4228,7 @@ def verify_fleet_independent(
         frag_admitted = 0
         halted_at: int | None = None        # the version of the halt record that stopped this fragment, until resumed
         halts_in_a_row = 0
+        pause_seq_highest = 0               # sealed operator_pause: the highest pause seq this fragment's chain recorded
 
         for rec in recs:
             v = int(rec.version)
@@ -3400,6 +4311,30 @@ def verify_fleet_independent(
                     expected=f"a proof for {pkey} that covers the term and the whole record", actual="absent",
                 ))
 
+            # the validators' grant of the record's term to the home that signed it (sealed signed_terms)
+            if check_term_grants and proof is not None:
+                rec_term = int(rec.term)
+                signer_pub = home_pubkeys.get(str(proof.get("holder_id", "")), b"")
+                grant_b64 = proof.get("grant_b64") or page_grants.get(f"{fid}:{rec_term}")
+                if not grant_b64:
+                    ok_grant, why_grant, grant_digest = False, "the record's proof carries no grant of its term", ""
+                else:
+                    ok_grant, why_grant, grant_digest = _verify_term_grant(
+                        grant_b64=grant_b64, fragment_id=fid, term=rec_term, home_pubkey=signer_pub,
+                        validator_sets=validator_sets or (), run_binding=run_binding)
+                if ok_grant and term_grant_of.setdefault((fid, rec_term), grant_digest) != grant_digest:
+                    ok_grant, why_grant = False, "another grant of this fragment and term was shown with an earlier record"
+                    kind_grant = "term_granted_twice"
+                else:
+                    kind_grant = "term_not_granted"
+                if ok_grant:
+                    term_grants_verified += 1
+                else:
+                    _fail(OracleDivergence(
+                        kind=kind_grant, fragment_id=fid, version=v,
+                        expected=f"a grant of term {rec_term} to the home that signed the record, signed by a quorum of the validators",
+                        actual=why_grant,
+                    ))
             # Sealed halt_resume_pubkey: a fragment its home's circuit breaker stopped (the halt record says
             # so) continues only with a NOOP "resume" that carries the sealed operator key's signature for
             # exactly that halt. A FINAL record may seal a stopped fragment.
@@ -3448,6 +4383,18 @@ def verify_fleet_independent(
                         expected="halt.stop = 1 on the third consecutive halt (the run seals the operator key)",
                         actual=f"consecutive halt {halts_in_a_row} without the mark"))
                     halted_at = v
+            if _hr_stop and float(_hr_stats.get("halt.pause", 0.0) or 0.0) == 1.0:
+                # Sealed operator_pause: a stop that says it is the operator's pause must be one.
+                _op_kind, _op_why, _op_seq = _operator_pause_refusal(
+                    operator_pubkey, operator_pause_sealed, _hr_stats, run_id=run_id, highest_seq=pause_seq_highest)
+                if _op_kind:
+                    _fail(OracleDivergence(
+                        kind=_op_kind, fragment_id=fid, version=v,
+                        expected="a pause record signed by the sealed operator key with a pause seq above the fragment's earlier ones",
+                        actual=_op_why))
+                else:
+                    operator_pauses_verified += 1
+                pause_seq_highest = max(pause_seq_highest, int(_op_seq))
             if _hr_stop:
                 halted_at = v
                 halt_stops_checked += 1
@@ -3465,15 +4412,21 @@ def verify_fleet_independent(
             for c in rec.contributors:
                 if guard_ledger is not None:
                     kind_c = guard_reason_kind(c.disposition) if c.disposition != _ACCEPTED else ""
-                    guard_ledger.note_row(
-                        fid, v, int(c.node_id), c.disposition, offer_version=ack_version.get(str(c.offer_id)),
+                    guard_note_row(
+                        guard_ledger, update_guards, guard_policy, fragment_id=fid, record=rec, row=c, retained=retained,
+                        offer_version=ack_version.get(str(c.offer_id)),
                         reproduced=(kind_c in _GUARD_INTAKE_REPRODUCIBLE and str(c.offer_id) in retained
-                                    and guard_intake_refusal_reproduced(update_guards, kind_c, dict(retained[str(c.offer_id)], c_tokens=int(c.c_tokens)))))
+                                    and guard_intake_refusal_reproduced(update_guards, kind_c, dict(retained[str(c.offer_id)], c_tokens=int(c.c_tokens)))),
+                        grant_book=grant_book, layout=layouts.get(fid), fail=_fail, run_id=run_id)
                 if c.disposition != _ACCEPTED:
                     continue
                 nid = int(c.node_id)
-                if guard_policy is not None and rec.kind == _KIND_UPDATE:
-                    # every accepted round raises the home's count for the identity, a router round too
+                _empty_acc = bool(
+                    guard_policy is not None and guard_policy.zero_fresh_guarded
+                    and _accepted_row_is_empty(c)
+                )
+                if guard_policy is not None and rec.kind == _KIND_UPDATE and not _empty_acc:
+                    # every accepted non-empty round raises the home's count for the identity, a router round too
                     # (it records no position: -1, lower than any)
                     pos_h = -1
                     for cls_p in sorted(rec_pins):
@@ -3493,7 +4446,7 @@ def verify_fleet_independent(
                         offer_id=oid, node_id=nid,
                     ))
                 seen_nodes.add(nid)
-                if guard_policy is not None and rec.kind == _KIND_UPDATE:
+                if guard_policy is not None and rec.kind == _KIND_UPDATE and not _empty_acc:
                     guard_accepted.setdefault(nid, {}).setdefault(fid, set()).add(v)
                 if oid in fault_offers:
                     fault_offers_accepted += 1
@@ -3787,16 +4740,18 @@ def verify_fleet_independent(
                         int(offer["node_id"]), fid, offer["grant_ids"], tokens, steps, cited, str(c.offer_id))
                     if reason.startswith("guard_retry_") and guard_reason_kind(reason) in _GUARD_RETRY_RECOMPUTED \
                             and guard_reason_kind(why) != guard_reason_kind(reason):
-                        # a retry refusal whose cause is in the offer (no grant cited) or in the data authority's
-                        # records (the cited grant is not there): the cause must be there
-                        _fail(OracleDivergence(
-                            kind="guard_grant_mismatch", fragment_id=fid, version=int(rec.version),
-                            expected=(why or "the offer's grants are in the data authority's records"), actual=reason,
-                            offer_id=str(c.offer_id), node_id=int(c.node_id),
-                        ))
+                        if not (guard_reason_kind(reason) == "guard_retry_grant_record_absent"
+                                and _grant_absent_explained_by_retention(update_guards, rec, offer["grant_ids"], grant_book)):
+                            # a retry refusal whose cause is in the offer (no grant cited) or in the data authority's
+                            # records (the cited grant is not there): the cause must be there
+                            _fail(OracleDivergence(
+                                kind="guard_grant_mismatch", fragment_id=fid, version=int(rec.version),
+                                expected=(why or "the offer's grants are in the data authority's records"), actual=reason,
+                                offer_id=str(c.offer_id), node_id=int(c.node_id),
+                            ))
                     if why.startswith("guard_retry_"):
                         # the store's state at the moment of the round is not in the chain: as recorded
-                        if not reason.startswith("guard_retry_"):
+                        if not reason.startswith("guard_retry_") and not _quarantine_preceded_grant_check(guard_policy, reason):
                             _fail(OracleDivergence(
                                 kind="guard_grant_mismatch", fragment_id=fid, version=int(rec.version),
                                 expected=why, actual=("accepted" if accepted else reason),
@@ -3962,6 +4917,9 @@ def verify_fleet_independent(
                         kind="publication_mode_not_sealed", fragment_id=fid, version=v,
                         expected="the publication mode the run sealed", actual=mode_why,
                     ))
+                # sealed debt-lane cap: who is capped is computed here and folded; the record is compared
+                judge_debt_cap(gp=guard_policy, policy=policy, fragment_id=fid, version=v, contributors=contribs_in,
+                               recorded_stats=(rec.stats if isinstance(rec.stats, Mapping) else None), fail=_fail)
                 try:
                     exp_dig, _s_debt = machine.step_regular(
                         version=v,
@@ -4072,6 +5030,24 @@ def verify_fleet_independent(
         unverified_summary["recorded_ledger"] = ledger_index is not None
         if ledger_index is not None:
             unverified_summary["reference_strikes_named_in_records"] = dict(sorted(ledger_index.reference.items()))
+            # the caller's bound, else the one the run seals (update_guards.ledger_clock_bound_ms)
+            _clock_bound = ledger_clock_bound_ms if ledger_clock_bound_ms is not None else sealed_ledger_clock_bound_ms(update_guards)
+            # the reference machine's strikes and refusals, each by its signed verdict (mesh/guards/reference_verdict.py)
+            if _reference_verdict.verdicts_are_required(update_guards, reference_verdicts):
+                _ref_faults, _ref_summary = _reference_verdict.check_reference_verdicts(
+                    update_guards, records_by_fragment, reference_verdicts, run_id=run_id,
+                    home_pubkeys=[str(p_) for p_ in ((sealed_policy or {}).get("home_pubkeys") or {}).values()],
+                    retained_offers=retained, t_of=ledger_index.t_of, clock_bound_ms=_clock_bound)
+                for _g, _u, _kind, _exp, _act, _nid in _ref_faults:
+                    _fail(OracleDivergence(kind=_kind, fragment_id=int(_g), version=int(_u), expected=_exp, actual=_act, node_id=int(_nid),
+                                           detail="a reference machine's strike or refusal is verified by its signed verdict"))
+                unverified_summary["reference_verdicts"] = _ref_summary
+            if _clock_bound is not None:
+                # the ledger time of every record against the learners' signed times (`ledger_time_anchor`)
+                unverified_summary["ledger_time_anchor"] = ledger_time_anchor(
+                    run_id, records_by_fragment, retained, int(_clock_bound), _fail)
+            if getattr(ledger_index, "spot_summary", None) is not None:
+                unverified_summary["spot_validation"] = ledger_index.spot_summary
 
     zero_frags = sorted(fid for fid, info in per_fragment.items() if int(info["updates"]) == 0)
     advancing = len(layouts) - len(zero_frags)
@@ -4098,11 +5074,13 @@ def verify_fleet_independent(
         home_proofs_verified=home_proofs_verified,
         home_record_signatures_verified=home_record_signatures_verified,
         home_record_signatures_not_verified=home_record_signatures_not_verified,
+        term_grants_verified=term_grants_verified,
         learner_signatures_verified=sum(learner_sig_counts.values()),
         learner_signatures_binding_scalars=int(learner_sig_counts.get("scalars_bound", 0)),
         halt_resume_sealed=_op_raw is not None,
         halt_stops_checked=halt_stops_checked,
         halt_resumes_verified=halt_resumes_verified,
+        operator_pauses_verified=operator_pauses_verified,
         learner_receipts_checked=learner_receipts_checked,
         learner_installs_checked=learner_installs_checked,
         expert_folds_checked=expert_folds_checked,

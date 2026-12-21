@@ -101,6 +101,9 @@ def redact_bounded(data: bytes, patterns: tuple[bytes, ...], *, final: bool) -> 
 
 
 _HEALTH_PREFIX = b"LEARNER_HEALTH "
+_OPS_PREFIX = b"LEARNER_OPS "
+_SAYS_PREFIX = b"LEARNER: "
+_PROGRESS_MARK = b'"checkpoint_restore_progress"'
 
 
 class RankLog:
@@ -113,6 +116,10 @@ class RankLog:
         *,
         read_size: int = 65536,
         on_health: Callable[[dict], None] | None = None,
+        on_ops: Callable[[dict], None] | None = None,
+        on_says: Callable[[str], None] | None = None,
+        on_state: Callable[[dict], None] | None = None,
+        on_progress: Callable[[dict], None] | None = None,
     ) -> None:
         if isinstance(read_size, bool) or not isinstance(read_size, int) or read_size < 1:
             raise ConfigError("rank log read size must be positive")
@@ -120,6 +127,14 @@ class RankLog:
         # (after redaction). A line split across two reads is missed; the rank prints the next one at
         # its next change of state.
         self._on_health = on_health
+        # Operations lane (both optional; absent: nothing differs). ``on_ops``: the parsed body of every
+        # ``LEARNER_OPS {...}`` line; ``on_says``: every ``LEARNER: ...`` line (what the rank says to the
+        # person who runs the machine). A line split across two reads is put together for these two.
+        self._on_ops = on_ops
+        self._on_says = on_says
+        self._on_state = on_state        # every LEARNER_HEALTH body, for the plain holding lines
+        self._on_progress = on_progress  # every restore progress event (a JSON line) of the first join
+        self._ops_tail = b""
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._secrets = secrets
@@ -169,6 +184,35 @@ class RankLog:
                     pass
         return self.path.open("ab", buffering=0)
 
+    def _scan_ops(self, emit: bytes) -> None:
+        try:
+            data = self._ops_tail + emit
+            lines = data.split(b"\n")
+            self._ops_tail = lines.pop()[-65536:]          # the unfinished last line, bounded
+            for line in lines:
+                if self._on_ops is not None and line.startswith(_OPS_PREFIX):
+                    try:
+                        self._on_ops(json.loads(line[len(_OPS_PREFIX):]))
+                    except Exception:
+                        pass
+                elif self._on_state is not None and line.startswith(_HEALTH_PREFIX):
+                    try:
+                        self._on_state(json.loads(line[len(_HEALTH_PREFIX):]))
+                    except Exception:
+                        pass
+                elif self._on_progress is not None and line.startswith(b"{") and _PROGRESS_MARK in line:
+                    try:
+                        self._on_progress(json.loads(line))
+                    except Exception:
+                        pass
+                elif self._on_says is not None and line.startswith(_SAYS_PREFIX):
+                    try:
+                        self._on_says(line[:1000].decode("utf-8", "replace"))
+                    except Exception:
+                        pass
+        except Exception:
+            self._ops_tail = b""                           # an observer never stops the log
+
     def _run(self) -> None:
         pending = b""
         failed = False
@@ -203,6 +247,9 @@ class RankLog:
                                 self._on_health(json.loads(line[len(_HEALTH_PREFIX):]))
                             except Exception:
                                 pass        # a malformed line or a failing observer never stops the log
+                if emit and (self._on_ops is not None or self._on_says is not None or self._on_state is not None
+                             or self._on_progress is not None):
+                    self._scan_ops(emit)
                 if emit:
                     try:
                         if self._max_bytes > 0 and written + len(emit) > self._max_bytes:

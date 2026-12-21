@@ -72,7 +72,7 @@ class World:
     """The control store with one admitted, live founding owner; one relay; one trunk home."""
 
     def __init__(self, tmp_path: Path, monkeypatch):
-        from ops.fleet.test_environment import ProcessTable, _allocate, start_local_etcd
+        from ops.launch.fine3.local_env import ProcessTable, _allocate, start_local_etcd
 
         etcd_bin = _etcd_bin()
         if not etcd_bin:

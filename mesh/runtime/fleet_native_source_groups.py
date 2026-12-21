@@ -178,6 +178,8 @@ def tensor_values(reader, tree, *, require_all_small=False):
                 layout = value['__native_tensor_v1__']
                 reader.layout(layout)
                 for cid in layout['chunks']:
+                    if getattr(reader, 'derived_codes', False) and cid not in reader.artifacts.value['payloads']:
+                        continue  # a derived expert code chunk: computed by the row reader, never fetched
                     size = payload_size(reader.artifacts.value,cid)
                     if size > SLICE_BYTES:
                         if require_all_small:

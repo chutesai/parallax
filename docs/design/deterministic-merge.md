@@ -94,8 +94,9 @@ the guard ledger through the same `read_ledger` function the home uses when `rec
 
 ## Not covered
 
-- The checkers are library functions. The simulator ([runner.py](../../mesh/sim/runner.py)) calls them;
-  no command in the launch tooling runs them against a live run.
+- The simulator ([runner.py](../../mesh/sim/runner.py)) calls the checkers as library functions. For a live
+  run, [check_run_trunk.py](../../ops/launch/fine3/check_run_trunk.py) runs the trunk checker read-only over
+  the run's work directory.
 - Both checkers load fragment layouts through the synthetic backend's layout module
   ([layout.py](../../mesh/participant/backends/synthetic/layout.py)).
 - A file of fixed test vectors to compare digests across hosts is not in this tree. The docstring of

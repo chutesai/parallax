@@ -4661,11 +4661,16 @@ class FederatedReLoRAAsyncController(KeyResilience):
                 or 256
             )
             lane_cap = max(
-                8, global_cap // owner_modulus(self.world_size)
+                8, global_cap // owner_phase_modulus(self.world_size)
             )
+        # A lane is an owner: the sealed owner slot count where the learner's entry installed
+        # owner slots, else the ownership modulus as before (``owner_phase_modulus``).  A
+        # learner's ``world_size`` is not a number of owners (under the learner tier: its leased
+        # composer id plus one), and with it every expert id was a lane and a batch of its own.
+        _lane_modulus = owner_phase_modulus(self.world_size)
         lane_pending: dict[int, int] = {}
         for pending_key in self._pending_keys:
-            lane = expert_owner(pending_key.expert_id, self.world_size)
+            lane = int(pending_key.expert_id) % _lane_modulus
             lane_pending[lane] = lane_pending.get(lane, 0) + 1
         due: list = []
         phase_owner = owner_phase_id(completed_step, self.world_size)
@@ -4753,7 +4758,7 @@ class FederatedReLoRAAsyncController(KeyResilience):
                     )
                     self._note_capture_gate(key, "delta_pin", completed_step)
                     continue
-                _lane = expert_owner(expert_id, _world)
+                _lane = int(expert_id) % _lane_modulus
                 own_token_key = _token_mode and (
                     _physical_owner_of(expert_id, _world, layer_index=key.layer_index) == _me)
                 if not own_token_key and lane_pending.get(_lane, 0) >= lane_cap:
@@ -4880,14 +4885,14 @@ class FederatedReLoRAAsyncController(KeyResilience):
                     continue
                 peer_headroom -= 1
             # Reset-blocked keys were filtered before any credit debit.
-            owner = expert_owner(expert_id, _world)
+            owner = int(expert_id) % _lane_modulus
             groups.setdefault(owner, []).append((runtime_index, expert_id, key))
             remaining -= 1
         _rotation = sorted(
             groups.items(),
             key=lambda kv: (
                 _physical_owner_of(kv[1][0][1], _world, layer_index=kv[1][0][2].layer_index) != _me,
-                (kv[0] + int(completed_step)) % owner_modulus(_world),
+                (kv[0] + int(completed_step)) % _lane_modulus,
             ),
         )
         return _CaptureSelection(
@@ -5016,6 +5021,11 @@ class FederatedReLoRAAsyncController(KeyResilience):
         from mesh.runtime.legacy_expert_profile import DEFAULT_EXPERT_LANE_POLICY
 
         pol = extract_expert_lane_policy(getattr(self, "_expert_policy", None))
+        if bool(getattr(pol, "census", False)):
+            # The cohort is drawn from the validators' signed census of live learners
+            # (mesh/runtime/expert_census.py), not from this composer's world size.
+            return FederatedReLoRAAsyncController._census_cohort_member(
+                self, pol, layer_ordinal, expert_id, base_version, composer_id)
         # Nothing sealed: the base commit's cohort (sample size from the process
         # environment, the roster's own size, the first k of the hash ranking).
         unsealed = pol is DEFAULT_EXPERT_LANE_POLICY
@@ -5055,6 +5065,30 @@ class FederatedReLoRAAsyncController(KeyResilience):
         )[:k]
         return cid in cohort
 
+    def _census_cohort_member(self, pol, layer_ordinal: int, expert_id: int, base_version: int, composer_id: int) -> bool:
+        """A learner's own answer under a sealed census.  ``expert_census_provider`` (set by the
+        binding: the census records the learner's relays showed it, verified against the sealed
+        validator quorum) gives the newest census; while there is none everybody is in, as
+        without the key.  The learner's count of a version's re-draws starts at the first census
+        epoch at which it considered the version (``expert_census.LearnerCohortBook``)."""
+        from mesh.runtime import expert_census as _EC
+
+        rule = _EC.census_policy(pol)
+        if rule is None:
+            return True
+        book = getattr(self, "_census_cohort_book", None)
+        if book is None or book.rule != rule:
+            book = self._census_cohort_book = _EC.LearnerCohortBook(rule)
+        provider = getattr(self, "expert_census_provider", None)
+        census = None
+        if callable(provider):
+            try:
+                census = provider()
+            except Exception:  # noqa: BLE001 - no census is "everybody", never a failed step
+                census = None
+        return book.member(census, layer_ordinal=int(layer_ordinal), expert_id=int(expert_id),
+                           base_version=int(base_version), composer_id=int(composer_id))
+
     def _in_evidence_cohort(
         self, layer_ordinal: int, expert_id: int, base_version: int
     ) -> bool:
@@ -5091,6 +5125,20 @@ class FederatedReLoRAAsyncController(KeyResilience):
 
         pol = extract_expert_lane_policy(getattr(self, "_expert_policy", None))
         world = max(1, int(getattr(self, "world_size", 1)))
+        if bool(getattr(pol, "census", False)):
+            from mesh.runtime import expert_census as _EC
+
+            provider = getattr(self, "expert_census_provider", None)
+            try:
+                census = provider() if callable(provider) else None
+            except Exception:  # noqa: BLE001
+                census = None
+            book = getattr(self, "_census_cohort_book", None)
+            out = _EC.census_summary(_EC.census_policy(pol), census)
+            out.update({"fleet_size": int(getattr(census, "learners", 0) or 0), "fleet_size_from": "census",
+                        "census_provider": bool(callable(provider)),
+                        "asked_without_a_census": int(getattr(book, "without_a_census", 0) or 0)})
+            return out
         if pol is DEFAULT_EXPERT_LANE_POLICY:
             k, fleet, source = _evidence_sample(None), world, "world_size"
         else:

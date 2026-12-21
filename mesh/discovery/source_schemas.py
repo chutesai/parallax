@@ -293,6 +293,26 @@ def _receipt(row, q, run_object):
         require(S.binding_of(row) == S.binding_of(run_object), 'receipt run differs')
 
 
+_CUT_CHAIN = ('validator-set-chain', '')    # where one snapshot's index keeps the chain its link rows make
+
+
+def _cut_validator_chain(run_object, element, source_rows, indexed):
+    """The validator chain of the cut under judgement (``validator_set.chain_of_cut``): built once per
+    indexed snapshot, never kept beyond it. A row judged alone (no cut beside it) has only itself."""
+    from mesh.control import validator_set as _VS
+    if indexed is not None and _CUT_CHAIN in indexed:
+        return indexed[_CUT_CHAIN]
+    if indexed is not None:
+        members = indexed.get((_VS.CUT_DOMAIN, '0'), {})
+    else:
+        members = {row['k']: row['row'] for row in (source_rows if source_rows is not None else [element])
+                   if row['domain'] == _VS.CUT_DOMAIN and row['partition'] == '0'}
+    chain = _VS.chain_of_cut(run_object, {k: v for k, v in members.items() if k.startswith(_VS.CUT_PREFIX)})
+    if indexed is not None:
+        indexed[_CUT_CHAIN] = chain
+    return chain
+
+
 def validate_source_row(element, *, run_object=None, keys=None, control_key=None, route_spec=None, source_rows=None, _validated=False, read_checkpoint=None):
     """Validate one combined-source element, without asserting acceptance."""
     return _validate_source_row(element, run_object=run_object, keys=keys, control_key=control_key,
@@ -339,7 +359,7 @@ def _validate_source_row(element, *, run_object, keys, control_key, route_spec, 
         require((domain, partition) in {(r['domain'], r['partition']) for r in route_spec}, 'source partition is outside run')
     # Apply exactly the publisher's inventory policy as well as the binding.
     # Gate two-tier head predicate on learner_tier so tier-off matches base 589306942 identically.
-    from mesh.control import learner_tier as _LT, open_admission as _OA
+    from mesh.control import learner_tier as _LT, open_admission as _OA, validator_set as _VS
     from mesh.control.heads import (READ_SOURCE_KEYS, READ_SOURCE_PREFIXES, V2_EFFECT_SOURCE_PREFIXES,
         SNAPSHOT_SOURCES, CPU_R1_SOURCE_PREFIXES, cpu_r1_export, cpu_retirement_source,
         services_replay_source, head_source_key_included,
@@ -383,6 +403,7 @@ def _validate_source_row(element, *, run_object, keys, control_key, route_spec, 
                 and key.startswith('native-ready-group/')
             or version == 2 and key == 'policy'
             or _OA.is_enabled(run_object) and domain == 'members' and key == _OA.KEY_LOG_HEAD
+            or _VS.cut_exports(run_object, domain, key)
             or version == 2 and 'cluster_geneses_cid' in run_object and key in ('lineage', 'genesis', 'route', 'policy'),
             'source key/domain is not exported')
     raw, row = element['row'], cbor.decode(element['row'])
@@ -408,9 +429,20 @@ def _validate_source_row(element, *, run_object, keys, control_key, route_spec, 
             'corrupt learner-revocation/epoch row',
         )
         return
+    if _VS.cut_exports(run_object, domain, key):
+        # a validator set link: it is the link of its own sequence in the chain this cut's rows make
+        require(partition == '0', 'validator set link outside partition 0')
+        chain = _cut_validator_chain(run_object, element, source_rows, indexed)
+        links = chain.links()
+        require(key in tuple(_VS.cut_key(n) for n in range(1, len(links) + 1))
+                and links[int(key[len(_VS.CUT_PREFIX):]) - 1] == raw, 'validator set link row differs from its chain')
+        return
     if domain == 'members' and key == _OA.KEY_LOG_HEAD:
         require(_OA.is_enabled(run_object) and partition == '0', 'open-admit-log-head requires enabled open_admission')
-        _OA.verify_log_head(raw, run_object=run_object)
+        # under sealed validator rotation the head is judged by the chain the links of THIS cut make
+        # (this process holds no control store and keeps nothing between cuts)
+        chain = _cut_validator_chain(run_object, element, source_rows, indexed) if _VS.enabled(run_object) else None
+        _OA.verify_log_head(raw, run_object=run_object, validator_chain=chain)
         return
     if domain == 'grants' and parse_grant_shard_counters_key(key) not in (None, 0):
         from mesh.control import canon_corpus_policy as _CCP

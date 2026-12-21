@@ -48,7 +48,7 @@ from ops.fleet.artifacts.native_qualification import (
     stage_qualification_dir,
 )
 from ops.launch.fine3 import scale_profile_kit as _SPK
-from ops.fleet.test_environment import (
+from ops.launch.fine3.local_env import (
     ProcessTable,
     _allocate,
     _child_env,
@@ -60,7 +60,7 @@ from ops.fleet.test_environment import (
     _sign_returned,
     start_local_etcd,
 )
-from ops.qual.dyn_netqual.commands import textual_multiaddr
+from ops.launch.fine3.addresses import textual_multiaddr
 
 
 class ShardedMemberInventory:
@@ -150,16 +150,173 @@ class UnixTileExporter(socketserver.ThreadingMixIn, socketserver.UnixStreamServe
         super().server_close()
 
 
-def _wait_tcp(host: str, port: int, deadline: float, proc: subprocess.Popen, label: str) -> None:
+def _wait_tcp(host: str, port: int, deadline: float, proc: subprocess.Popen, label: str, accept=None) -> None:
+    """Wait until ``host:port`` accepts a connection. ``accept`` (optional): called once the port accepts;
+    it returns ``(True, '')`` when the listener is the process waited for and ``(False, why)`` when it is
+    not (yet): the port then counts as not open, and ``why`` is added to the error. Without ``accept`` any
+    listener opens the port, as before."""
+    why = ''
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            raise RuntimeError(f'{label} exited early with code {proc.returncode}')
+            if accept is not None and not why:
+                # The process ended before its port was ever looked at (a relay on Linux ends at once when its
+                # port is taken): one look now, so that the error says WHO holds the port.
+                try:
+                    with socket.create_connection((host, port), timeout=0.5):
+                        pass
+                    _ok, why = accept(proc)
+                except OSError:
+                    why = ''
+            raise RuntimeError(f'{label} exited early with code {proc.returncode}' + (f' ({why})' if why else ''))
         try:
             with socket.create_connection((host, port), timeout=0.5):
+                pass
+            if accept is None:
                 return
+            ok, why = accept(proc)
+            if ok:
+                return
+            time.sleep(0.2)
         except OSError:
             time.sleep(0.1)
-    raise RuntimeError(f'timeout waiting for {label} at {host}:{port}')
+    raise RuntimeError(f'timeout waiting for {label} at {host}:{port}' + (f' ({why})' if why else ''))
+
+
+HOME_STATUS_SCHEMA = 'syncer-home-status-v1'
+
+
+def _ephemeral_port_range() -> tuple[int, int] | None:
+    """The TCP ports this operating system hands out by itself (a bind to port 0, a connection's own end),
+    read from the system: ``(first, last)``; None when this system does not say."""
+    try:
+        linux = Path('/proc/sys/net/ipv4/ip_local_port_range')
+        if linux.is_file():
+            first, last = (int(x) for x in linux.read_text(encoding='ascii').split()[:2])
+        else:
+            vals = []
+            for name in ('net.inet.ip.portrange.first', 'net.inet.ip.portrange.last',
+                         'net.inet.ip.portrange.hifirst', 'net.inet.ip.portrange.hilast'):
+                vals.append(int(subprocess.run(['sysctl', '-n', name], capture_output=True, text=True,
+                                               timeout=10, check=True).stdout.strip()))
+            first, last = min(vals[0], vals[2]), max(vals[1], vals[3])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if not 1024 <= first <= last <= 65535:
+        return None
+    return first, last
+
+
+def _allocate_outside_ephemeral(host: str, count: int, *, floor: int = 10240, rng=None) -> list[int]:
+    """``count`` distinct ports on ``host`` that are free now and lie OUTSIDE the operating system's own
+    range (``_ephemeral_port_range``): below it from ``floor`` up, or above it when there is no room below.
+    For ports that are written down now and bound later. When the system does not say its range, or leaves
+    too little room outside it, the ports are free ports of this moment as before (``_allocate``)."""
+    import random
+
+    span = _ephemeral_port_range()
+    if span is None:
+        return _allocate(host, count)
+    first, last = span
+    bands = [(lo, hi) for lo, hi in ((floor, first - 1), (last + 1, 65535)) if hi - lo + 1 >= max(256, 8 * count)]
+    if not bands:
+        return _allocate(host, count)
+    lo, hi = bands[0]
+    rng = rng or random.SystemRandom()
+    ports: list[int] = []
+    for _ in range(64 * count):
+        if len(ports) == count:
+            break
+        port = rng.randint(lo, hi)
+        if port in ports:
+            continue
+        try:
+            with socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.bind((host, port))
+        except OSError:
+            continue
+        ports.append(port)
+    if len(ports) != count:
+        return _allocate(host, count)
+    return ports
+
+
+def _home_status_answer(host: str, port: int, *, timeout_s: float = 3.0) -> tuple[str, dict | None, str]:
+    """Who answers ``GET /status`` on a trunk home's status port.
+
+    ``('home', doc, '')``: a trunk home's status document (its ``schema``); WHICH home is the caller's
+    question (``pid``, ``holder_id``, ``run_id`` in ``doc``). ``('other', None, why)``: something answered
+    and it is not a trunk home (an HTTP error, a body that is not a home's status, bytes that are not
+    HTTP). ``('silent', None, why)``: nothing answered in time or nothing listens."""
+    import http.client
+    import urllib.error
+    import urllib.request
+
+    url = f'http://{host}:{int(port)}/status'
+    try:
+        with urllib.request.urlopen(url, timeout=float(timeout_s)) as resp:
+            raw = resp.read(8 * 1024 * 1024)
+    except urllib.error.HTTPError as exc:
+        return 'other', None, f'it answers HTTP {exc.code} on /status'
+    except http.client.BadStatusLine as exc:
+        if isinstance(exc, http.client.RemoteDisconnected):
+            return 'silent', None, 'the connection was closed without an answer'
+        return 'other', None, 'it does not answer HTTP'
+    except (OSError, http.client.HTTPException) as exc:    # refused, reset, timed out (URLError is an OSError)
+        return 'silent', None, f'no answer: {type(exc).__name__}: {exc}'
+    try:
+        doc = json.loads(raw.decode('utf-8'))
+    except ValueError:
+        doc = None
+    if not isinstance(doc, dict) or doc.get('schema') != HOME_STATUS_SCHEMA:
+        return 'other', None, "its /status is not a trunk home's status document"
+    return 'home', doc, ''
+
+
+def _home_status_is_child(host: str, port: int, proc: subprocess.Popen, holder_id=None) -> tuple[bool, str]:
+    """``accept`` of the launcher's wait for ONE home: the status port is open only when the home that
+    answers on it is the launcher's own child (the process id in its status document, and its holder id).
+    Whatever else listens there, another process or another home, does not make this home ready."""
+    kind, doc, why = _home_status_answer(host, port)
+    if kind == 'home':
+        try:
+            pid = int(doc.get('pid'))
+        except (TypeError, ValueError):
+            pid = -1
+        if pid == proc.pid and (holder_id is None or str(doc.get('holder_id')) == str(holder_id)):
+            return True, ''
+        why = (f'a trunk home answers there, but another one: pid={doc.get("pid")} '
+               f'holder_id={doc.get("holder_id")}, not pid={proc.pid} holder_id={holder_id}')
+    if kind == 'silent':
+        return False, f'status port {host}:{port} accepts connections but {why}'
+    return False, f'status port {host}:{port} is held by something that is not this home: {why}'
+
+
+def _status_port_bindable(bind: str, port: int) -> bool:
+    """Whether a trunk home could bind its status port now (the bind of its HTTP server, same option)."""
+    try:
+        with socket.socket(socket.AF_INET6 if ':' in bind else socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind((bind, int(port)))
+        return True
+    except OSError:
+        return False
+
+
+def _record_home_status_port(work: Path, idx: int, old_port: int, new_port: int) -> None:
+    """Write a home's new status port where its readers look: ``trunk_home_config.json`` (an unsigned,
+    local file; nothing sealed holds the number). One writer at a time (a launcher per home may run)."""
+    import fcntl
+
+    cfg_p = work / 'trunk_home_config.json'
+    with open(work / '.trunk_home_config.lock', 'a+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cfg = json.loads(cfg_p.read_text(encoding='utf-8'))
+        for h in cfg.get('homes') or []:
+            if int(h.get('home_index', -1)) == int(idx) and int(h.get('status_port', 0)) == int(old_port):
+                h['status_port'] = int(new_port)
+        tmp = cfg_p.with_name(f'.trunk_home_config.{os.getpid()}.tmp')
+        tmp.write_text(json.dumps(cfg, indent=2), encoding='utf-8')
+        os.replace(tmp, cfg_p)
 
 
 def _home_progress_token(proc: subprocess.Popen, log_path: Path | None) -> tuple[float, int]:
@@ -189,9 +346,9 @@ def _home_progress_token(proc: subprocess.Popen, log_path: Path | None) -> tuple
 
 def _wait_home_status(
     host: str, port: int, proc: subprocess.Popen, label: str, *, log_path: Path | None, started: float,
-    timeout_s: float = 180.0, extend_s: float = 0.0, max_s: float = 0.0,
+    timeout_s: float = 180.0, extend_s: float = 0.0, max_s: float = 0.0, accept=None,
 ) -> None:
-    """Wait for a trunk home's status port. ``timeout_s`` after ``started`` the home has failed, unless
+    """Wait for a trunk home's status port (``accept``: as in ``_wait_tcp``). ``timeout_s`` after ``started`` the home has failed, unless
     ``extend_s`` > 0 and the home has shown progress since the last look (``_home_progress_token``:
     at least 0.2 CPU seconds or a longer log): then it gets ``extend_s`` more, again and again, up to
     ``max_s`` after ``started`` (0: no extension beyond ``timeout_s``). A home whose process has
@@ -205,11 +362,17 @@ def _wait_home_status(
         # longer than ``timeout_s``, this wait begins after its own deadline, and progress "since the last
         # look" would be judged over no time at all. The home gets one extension period first (a hardware run).
         deadline = min(hard, time.monotonic() + float(extend_s))
+    why = ''
     while True:
         if proc.poll() is not None:
-            raise RuntimeError(f'{label} exited early with code {proc.returncode}')
+            raise RuntimeError(f'{label} exited early with code {proc.returncode}' + (f' ({why})' if why else ''))
         try:
             with socket.create_connection((host, port), timeout=0.5):
+                pass
+            if accept is None:
+                return
+            ok, why = accept(proc)
+            if ok:
                 return
         except OSError:
             pass
@@ -228,7 +391,7 @@ def _wait_home_status(
                     last = current
                     deadline = min(hard, now + float(extend_s))
                     continue
-            raise RuntimeError(f'timeout waiting for {label} at {host}:{port}')
+            raise RuntimeError(f'timeout waiting for {label} at {host}:{port}' + (f' ({why})' if why else ''))
         time.sleep(0.1)
 
 
@@ -250,7 +413,7 @@ def _provision_relay_identities(
         raise ValueError(f'relay_count must be >= 1, got {relay_count!r}')
     if type(voter_count) is not int or voter_count < 0:
         raise ValueError(f'voter_count must be >= 0, got {voter_count!r}')
-    from ops.fleet.test_environment import TestEnvReuse
+    from ops.launch.fine3.local_env import TestEnvReuse
     key_dir = work / 'keys'
     key_dir.mkdir(parents=True, exist_ok=True)
     out: dict[str, bytes] = {}
@@ -270,6 +433,27 @@ def _provision_relay_identities(
             else:
                 _install_control_key(vol, control_seed)
     return out
+
+
+def _runtime_relay_discovery_port(volume: Path) -> int | None:
+    """The TCP port of the sidecar address in the peer record of ``<volume>/runtime-relay.cbor`` (the relay's own
+    key signed it); None when the volume holds no such document or the record names no sidecar address."""
+    doc = Path(volume) / 'runtime-relay.cbor'
+    if not doc.is_file():
+        return None
+    try:
+        from mesh.wire import cbor as _cbor, envelope as _envelope
+        row = _cbor.decode(doc.read_bytes())
+        body = _envelope.open_envelope(bytes(row['peer_record']))['_body']
+        for m in body.get('multiaddrs') or []:
+            m = bytes(m)
+            # /ip4/<4 bytes>/tcp/<2 bytes>/p2p/...: the sidecar's address is the one that carries a peer id
+            if len(m) > 10 and m[0] == 0x04 and m[5] == 0x06 and m[8:10] == b'\xa5\x03':
+                port = int.from_bytes(m[6:8], 'big')
+                return port if port > 0 else None
+    except Exception:  # noqa: BLE001 - an unreadable document changes nothing here (the relay runtime judges it)
+        return None
+    return None
 
 
 def _parse_inventory_relay_hosts(inventory_path: str | Path | None) -> tuple[int | None, list[str] | None]:
@@ -323,6 +507,8 @@ def _issue_cluster_tls_certs(
     n_homes: int = 0,
     home_hosts: list[str] | None = None,
     etcd_nodes: list[dict] | None = None,
+    relay_listen_ips: dict[int, str] | None = None,
+    admission_validator_ids: list[str] | None = None,
 ) -> dict[str, object]:
     """Generate or reuse the Run CA and issue run-bound TLS certs for relays, trunk homes,
     etcd voters, and control-plane clients during ceremony (F14)."""
@@ -371,6 +557,11 @@ def _issue_cluster_tls_certs(
     for spec in relay_specs:
         idx = int(spec['index'])
         san_ips, san_dns = _host_sans(str(spec['host']))
+        # a relay that listens on another address than its sealed one (a private address behind a translated
+        # public one) probes its own listener there at start: the certificate must be valid for it too
+        _listen_ip = str((relay_listen_ips or {}).get(idx) or '').strip()
+        if _listen_ip and _listen_ip not in san_ips:
+            san_ips.append(_listen_ip)
         pub = relay_pubkeys.get(idx)
         peer_id = ids.peer_id(pub) if pub is not None else None
         relay_certs[str(idx)] = issue_run_cert(
@@ -463,6 +654,58 @@ def _issue_cluster_tls_certs(
             is_client=True,
         )
 
+    # Admission links: each validator signer serves TLS with its own leaf and demands the
+    # coordinator's client leaf; the coordinator serves learners with a server leaf. Names of
+    # every known host of the kit go into the server leaves (signers and coordinator run on them).
+    admission_certs: dict[str, object] = {}
+    if admission_validator_ids:
+        from mesh.runtime.backbone.tls import ROLE_ADMISSION_COORDINATOR, ROLE_ADMISSION_SIGNER
+        adm_ips: list[str] = ['127.0.0.1']
+        adm_dns: list[str] = ['localhost']
+        _adm_hosts = [str(spec['host']) for spec in relay_specs] + list(home_hosts or ())
+        _adm_hosts += [(_urlsplit(str(e.get('client', ''))).hostname or '') for e in (etcd_nodes or ())]
+        for _h in _adm_hosts:
+            _ips, _dns = _host_sans(_h)
+            adm_ips += [x for x in _ips if x not in adm_ips]
+            adm_dns += [x for x in _dns if x not in adm_dns]
+        prev_adm = (
+            existing_ca.get('admission')
+            if isinstance(existing_ca, dict) and isinstance(existing_ca.get('admission'), dict)
+            else {}
+        )
+
+        def _adm_cert(prev: object, **kw) -> dict[str, str]:
+            if (
+                isinstance(prev, dict) and prev.get('cert_path') and prev.get('key_path')
+                and Path(str(prev['cert_path'])).is_file() and Path(str(prev['key_path'])).is_file()
+            ):
+                return dict(prev)
+            return issue_run_cert(
+                pki_dir / 'admission', run_genesis_id=run_genesis_id,
+                ca_cert_path=ca_info['ca_cert_path'], ca_key_path=ca_info['ca_key_path'], **kw,
+            )
+
+        from mesh.control.validator_admission_service import signer_cert_name as _signer_cert_name
+        prev_signers = prev_adm.get('signers') if isinstance(prev_adm.get('signers'), dict) else {}
+        admission_certs = {
+            'signers': {
+                str(vid): _adm_cert(
+                    prev_signers.get(str(vid)), name=_signer_cert_name(str(vid)), role=ROLE_ADMISSION_SIGNER,
+                    san_ips=adm_ips, san_dns=adm_dns, is_server=True, is_client=False,
+                )
+                for vid in sorted(str(v) for v in admission_validator_ids)
+            },
+            'coordinator': _adm_cert(
+                prev_adm.get('coordinator'), name='admission-coordinator', role=ROLE_ADMISSION_COORDINATOR,
+                san_ips=adm_ips, san_dns=adm_dns, is_server=True, is_client=False,
+            ),
+            'coordinator_client': _adm_cert(
+                prev_adm.get('coordinator_client'), name='admission-coordinator-client',
+                role=ROLE_ADMISSION_COORDINATOR, san_ips=['127.0.0.1'], san_dns=['localhost'],
+                is_server=False, is_client=True,
+            ),
+        }
+
     return {
         'ca_cert_path': ca_info['ca_cert_path'],
         'ca_key_path': ca_info['ca_key_path'],
@@ -472,7 +715,54 @@ def _issue_cluster_tls_certs(
         'trunk_homes': trunk_home_certs,
         'etcd_voters': etcd_voter_certs,
         'control_client': control_client_cert,
+        **({'admission': admission_certs} if admission_certs else {}),
     }
+
+
+def _admission_tls_from_work(work_dir: Path | str | None) -> dict[str, object]:
+    """The admission leaves the ceremony issued (``cluster_info.json`` -> ``tls_pki.admission``) and
+    the run CA path, or ``{}`` when the kit has none."""
+    if not work_dir:
+        return {}
+    try:
+        ci = json.loads((Path(work_dir).resolve() / 'cluster_info.json').read_text(encoding='utf-8'))
+        pki = ci.get('tls_pki') if isinstance(ci, dict) else None
+        adm = pki.get('admission') if isinstance(pki, dict) else None
+        if isinstance(adm, dict) and pki.get('ca_cert_path'):
+            return {'ca': str(pki['ca_cert_path']), **adm}
+    except Exception:
+        pass
+    return {}
+
+
+def _sealed_run_object_under(work: Path) -> dict | None:
+    """The finalized run object of a kit directory, decoded without verification (used only to
+    refuse a start; a document that asks for more checks than the real one cannot weaken anything)."""
+    from mesh.wire import cbor as _cbor
+    from mesh.wire import envelope as _env
+    for cand in (work / 'run' / 'run-object.cbor', work / 'trust' / 'run-object.cbor', work / 'run-object.cbor'):
+        if cand.is_file():
+            try:
+                body = _env.open_envelope(cand.read_bytes())['body']
+                doc = _cbor.decode(body) if isinstance(body, (bytes, bytearray)) else body
+                if isinstance(doc, dict):
+                    return doc
+            except Exception:
+                continue
+    return None
+
+
+def _enforce_control_store_mtls(work: Path, argv: list[str]) -> None:
+    """Sealed ``transport_security.mtls_control``: refuse to start a control store voter that would
+    not verify client certificates on its client and peer ports."""
+    ro = _sealed_run_object_under(work)
+    if ro is None:
+        return
+    from mesh.runtime.backbone.tls import enforce_control_store_client_auth
+    try:
+        enforce_control_store_client_auth(argv, run_object=ro)
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from None
 
 
 def build_relay_cluster_specs(
@@ -751,6 +1041,10 @@ def _cmd_etcd(args) -> int:
                         '--max-wals', str(max_wals),
                         '--max-snapshots', str(max_snapshots),
                     ]
+                    from ops.launch.fine3.fleet import hostcerts as _hostcerts
+                    _crl = _hostcerts.crl_path_beside(ca_cert_path)     # the run's revoked client certificates, when the tree has the list
+                    if _crl.is_file():
+                        argv.extend(['--client-crl-file', str(_crl)])
                     etcd_env = {
                         'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
                         'TMPDIR': os.environ.get('TMPDIR', str(etcd_dir)),
@@ -766,6 +1060,8 @@ def _cmd_etcd(args) -> int:
                     table.add(proc, argv, f'etcd-{n["name"]}')
                 endpoints = [n['client'] for n in nodes]
                 cc = prep_pki['control_client']
+                # a restart on a finalized kit: this launcher's own store client is under the sealed pq_kex
+                _btls.adopt_sealed_pq_kex_from_work_dir(work)
                 ssl_ctx = _btls.make_etcd_ssl_context(
                     ca_path=ca_cert_path,
                     cert_path=str(cc['cert_path']),
@@ -808,6 +1104,8 @@ def _cmd_etcd(args) -> int:
                     flush=True,
                 )
             else:
+                # no run PKI in this kit: a plaintext store. A finalized run that seals mtls_control forbids it.
+                _enforce_control_store_mtls(work, [str(etcd_bin)])
                 raw_hosts = [h.strip() for h in str(getattr(args, 'voter_hosts', '') or '').split(',') if h.strip()]
                 if len(raw_hosts) == 1:
                     raw_hosts = raw_hosts * 3
@@ -913,6 +1211,13 @@ def _cmd_etcd_voter(args) -> int:
             '--peer-key-file', str(Path(tls_key).resolve()),
             '--peer-client-cert-auth=true',
         ])
+        # a run whose ceremony tree holds a revocation list for control store client certificates (a tree made with
+        # per-host certificates, ops/launch/fine3/fleet/hostcerts.py): this voter reads it at every new connection.
+        # No such file: started as before.
+        from ops.launch.fine3.fleet import hostcerts as _hostcerts
+        _crl = _hostcerts.crl_path_beside(tls_ca)
+        if _crl.is_file():
+            argv.extend(['--client-crl-file', str(_crl)])
 
     etcd_env = {
         'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
@@ -931,6 +1236,7 @@ def _cmd_etcd_voter(args) -> int:
 
     signal.signal(signal.SIGTERM, _on_sig)
     signal.signal(signal.SIGINT, _on_sig)
+    _enforce_control_store_mtls(work, argv)
     log_fh = (data_dir.parent / f'{voter_name}.log').open('ab')
     try:
         proc = subprocess.Popen(
@@ -1181,6 +1487,28 @@ def _load_signed_credential_validity(run_dir: Path, fallback_info: dict | None =
     return dict(CV.ACCEPTANCE_DEFAULTS)
 
 
+def _parse_class_min_available_gib(raw: str | None) -> dict[str, int] | None:
+    """--open-admission-class-min-available-gib: class=GiB[,class=GiB...] -> the sealed map, or None."""
+    text = str(raw or '').strip()
+    if not text:
+        return None
+    flag = '--open-admission-class-min-available-gib'
+    out: dict[str, int] = {}
+    for item in text.split(','):
+        item = item.strip()
+        if not item:
+            continue
+        cls_name, sep, gib_str = item.partition('=')
+        if not sep:
+            raise SystemExit(f'Invalid {flag} entry {item!r} (expected class=GiB)')
+        try:
+            gib = int(gib_str.strip())
+        except ValueError as exc:
+            raise SystemExit(f'Invalid integer in {flag}: {item!r}') from exc
+        out[cls_name.strip()] = gib
+    return out or None
+
+
 def _parse_class_limits(raw: str | None) -> dict[str, int] | None:
     text = str(raw or '').strip()
     if not text:
@@ -1282,15 +1610,26 @@ def _apply_sealed_trunk_scale_policy(
     for key in getattr(_TA, 'SEALED_INTAKE_CAP_KEYS', ()):
         if key in lth_tmpl and lth_tmpl[key] is not None:
             lth_policy[key] = int(lth_tmpl[key])
+    for key in getattr(_TA, 'SEALED_RELAY_INT_KEYS', ()) + getattr(_TA, 'SEALED_HOME_MEMORY_CAP_KEYS', ()):
+        if key in lth_tmpl and lth_tmpl[key] is not None:
+            lth_policy[key] = int(lth_tmpl[key])
     # The home's aggregate publication bounds (parts per billion and the window): sealed when the template
     # names them, all four or none (trunk_authority.sealed_aggregate_bounds refuses a partial set).
     for key in getattr(_TA, 'AGGREGATE_BOUND_KEYS', ()):
         if key in lth_tmpl and lth_tmpl[key] is not None:
             lth_policy[key] = lth_tmpl[key]
+    # Validator-signed lease terms (mesh.runtime.trunk_term_grant): sealed only when the template says true.
+    # The run then needs one term signer per validator (`term-floor` at genesis, then `term-signer`).
+    if lth_tmpl.get('signed_terms') is True:
+        lth_policy['signed_terms'] = True
     # The operator key that alone resumes a halted fragment: sealed when named (the template, or
     # --trunk-halt-resume-pubkey through _apply_trunk_halt_resume_pubkey); never written otherwise.
     if lth_tmpl.get('halt_resume_pubkey') is not None:
         lth_policy['halt_resume_pubkey'] = lth_tmpl['halt_resume_pubkey']
+    # The same operator key may pause and resume the whole run (operator_pause.py): sealed when named
+    # (the template, or --trunk-home-flag operator_pause); never written otherwise.
+    if lth_tmpl.get('operator_pause') is True:
+        lth_policy['operator_pause'] = True
     for key in getattr(_TA, 'SEALED_RELAY_FLAG_KEYS', ()):
         if lth_tmpl.get(key) is True:
             lth_policy[key] = True
@@ -1523,18 +1862,26 @@ def _cmd_prepare(args) -> int:
                 is_client=True,
             )
         pki_info['etcd_voters'] = etcd_voter_certs
-        pki_info['control_client'] = issue_run_cert(
-            work / 'pki' / 'control_client',
-            name='control-client',
-            role='control_client',
-            run_genesis_id=run_gen_bytes,
-            ca_cert_path=pki_info['ca_cert_path'],
-            ca_key_path=pki_info['ca_key_path'],
-            san_ips=['127.0.0.1'],
-            san_dns=['localhost'],
-            is_server=False,
-            is_client=True,
-        )
+        _host_certs_spec = _per_host_certs_spec(args, pki_info)
+        if _host_certs_spec is not None:
+            # one control store client certificate per host (ops/launch/fine3/fleet/hostcerts.py): this host's own
+            # at the path below, every other host's under pki/control_client/hosts/<host>/
+            from ops.launch.fine3.fleet import hostcerts as _hostcerts
+            pki_info['control_client'] = _hostcerts.issue_control_clients(work, pki_info, _host_certs_spec)
+            pki_info['host_certs'] = _hostcerts.record(_host_certs_spec)
+        else:
+            pki_info['control_client'] = issue_run_cert(
+                work / 'pki' / 'control_client',
+                name='control-client',
+                role='control_client',
+                run_genesis_id=run_gen_bytes,
+                ca_cert_path=pki_info['ca_cert_path'],
+                ca_key_path=pki_info['ca_key_path'],
+                san_ips=['127.0.0.1'],
+                san_dns=['localhost'],
+                is_server=False,
+                is_client=True,
+            )
 
     # Provision replica service identity only when canon_server mode is selected
     if data_source == S.DATA_SOURCE_CANON_SERVER:
@@ -1564,6 +1911,8 @@ def _cmd_prepare(args) -> int:
     shape_id = template['shape']
     opt_flag = bool(template.get('optimized_recipe', True))
     ord_flag = bool(template.get('ordered_reductions', False))
+    # Sealed model.join_transport: what the join export need not carry as it is ('' = everything, the base).
+    join_transport = '+'.join(S.join_transport_features(template.get('join_transport') or ''))
     geom = dict(template['geometry'])
     total_blocks = int(geom['B'])
 
@@ -1760,7 +2109,15 @@ def _cmd_prepare(args) -> int:
         staged_manifest_json.write_text(json.dumps(bound_manifest_obj, indent=2, sort_keys=True) + '\n', encoding='utf-8')
 
         san_ips = [ip.strip() for ip in (getattr(args, 'tls_san_ips', None) or '127.0.0.1').split(',') if ip.strip()]
-        if pki_info is not None:
+        if pki_info is not None and _per_host_certs_spec(args, pki_info) is not None:
+            # one corpus server certificate per corpus host, each naming its own addresses only (hostcerts.py);
+            # the pin every verifier holds stays the run CA's digest
+            from ops.launch.fine3.fleet import hostcerts as _hostcerts
+            origin_cert = _hostcerts.issue_corpus_servers(work, pki_info, _per_host_certs_spec(args, pki_info))
+            tls_cert = Path(origin_cert['cert_path'])
+            tls_key = Path(origin_cert['key_path'])
+            tls_sha256 = bytes.fromhex(pki_info['ca_sha256_hex'])
+        elif pki_info is not None:
             from mesh.runtime.backbone.tls import issue_run_cert
             origin_cert = issue_run_cert(
                 work / 'tls',
@@ -2064,6 +2421,8 @@ def _cmd_prepare(args) -> int:
         raw_oa_max = int(getattr(args, 'open_admission_max_nodes', 0) or 0)
         oa_max_nodes = raw_oa_max if raw_oa_max > 0 else int(template.get('max_nodes', 1000))
         oa_class_limits = _parse_class_limits(getattr(args, 'open_admission_class_limits', ''))
+        oa_class_min_available = _parse_class_min_available_gib(
+            getattr(args, 'open_admission_class_min_available_gib', ''))
         open_admit_cfg = {
             'v': 1,
             'enabled': True,
@@ -2078,6 +2437,7 @@ def _cmd_prepare(args) -> int:
             'revocation_operator_pubkeys': rev_op_pubs,
             'coordinator_pubkeys': coord_pubs,
             **({'class_limits': oa_class_limits} if oa_class_limits is not None else {}),
+            **({'class_min_available_gib': oa_class_min_available} if oa_class_min_available is not None else {}),
             'class_template_classes': tpl_classes,
         }
 
@@ -2096,6 +2456,7 @@ def _cmd_prepare(args) -> int:
         'total_blocks': total_blocks,
         'optimized_recipe': opt_flag,
         'ordered_reductions': ord_flag,
+        **({'join_transport': join_transport} if join_transport else {}),
         **({'data_source': data_source} if canon_prep_info is not None else {}),
         'corpus': {
             'seq_len': seq_len,
@@ -2184,6 +2545,7 @@ def _build_export_config_for_prep(
         'accumulation': int(accumulation),
         'optimized_recipe': bool(prep_info.get('optimized_recipe', True)),
         'ordered_reductions': bool(prep_info.get('ordered_reductions', False)),
+        **({'join_transport': str(prep_info['join_transport'])} if prep_info.get('join_transport') else {}),
     }
     if accumulation_by_class:
         cfg['accumulation_by_class'] = {str(k): int(v) for k, v in accumulation_by_class.items()}
@@ -2441,12 +2803,14 @@ def _trunk_transport_flags(args) -> dict:
 
 
 _TRUNK_HOME_FLAG_KEYS = {'publication_direct_fallback': bool, 'router_gate_bf16': bool, 'offer_send_min_kbps': int,
-                         'relay_mirror_evict': bool}
+                         'relay_mirror_evict': bool, 'operator_pause': bool, 'offers_stay_compact': bool,
+                         'relay_offer_hold_s': int, 'relay_offer_hold_max_mib': int}
 # The keys the transport flags can seal, and of those the ones the launch policy table holds PROOF-ONLY (the
 # table is the one place a class is written: this list used to repeat it by hand).
 _TRANSPORT_FLAG_KEYS = ('publication_additive', 'router_additive', 'max_cohort_per_round', 'fixed_round_clock_s',
                         'publication_direct_fallback', 'router_gate_bf16', 'offer_send_min_kbps',
-                        'relay_mirror_evict')
+                        'relay_mirror_evict', 'operator_pause', 'offers_stay_compact',
+                        'relay_offer_hold_s', 'relay_offer_hold_max_mib')
 _PROOF_ONLY_TRANSPORT_FLAG_KEYS = tuple(
     k for k in _TRANSPORT_FLAG_KEYS
     if _PP.classify_key(f'legacy_trunk_home.{k}').policy_class == _PP.PolicyClass.PROOF_ONLY)
@@ -2617,6 +2981,49 @@ def _apply_trunk_transport_flags(args, lth_tmpl: dict) -> dict:
             )
         lth_tmpl[key] = value
     return lth_tmpl
+
+
+def _admission_validator_ids_of(spec: dict) -> list[str]:
+    """The validators whose admission signers get a TLS leaf at finalize: the set ``open_admission`` names,
+    or, in a run that seals ``validator_quorum.rotation`` (the set is then taken out of ``open_admission``:
+    ``_seal_validator_rotation``), the sealed ``validator_quorum``. Before, a rotation run got NO admission
+    leaves at all, and every signer of a run that seals TLS ended at start with REFUSED_TLS_REQUIRED."""
+    for block in ((spec.get('open_admission') or {}), (spec.get('validator_quorum') or {})):
+        ids = [str(v['validator_id']) for v in (block.get('validators') or ())
+               if isinstance(v, dict) and v.get('validator_id')]
+        if ids:
+            return ids
+    return []
+
+
+def _seal_validator_rotation(args, spec: dict) -> None:
+    """``finalize --validator-rotation``: seal ``validator_quorum.rotation`` (mesh/control/validator_set.py), so
+    that a validator whose key or host is lost can be replaced during the run. Two things follow from it.
+    The validator set every verifier uses is the sealed ``validator_quorum`` followed by its signed chain,
+    so ``open_admission`` no longer repeats the set (a set written there never rotates). And who may order a
+    rotation is the run's ONE operator key, ``legacy_trunk_home.halt_resume_pubkey``: the rotation block
+    carries no key list of its own, and without the operator key the flag is refused. Not given: nothing
+    changes."""
+    if not bool(getattr(args, 'validator_rotation', False)):
+        return
+    from mesh.control import validator_set as _VS
+
+    vq, oa = spec.get('validator_quorum'), spec.get('open_admission')
+    if not isinstance(vq, dict) or not isinstance(oa, dict):
+        raise SystemExit('REFUSED_VALIDATOR_ROTATION: --validator-rotation needs the validators of an open-admission run '
+                         '(prepare --validator-pubkey-json ... --open-admission-quorum N)')
+    lth = spec.get('legacy_trunk_home')
+    if not (isinstance(lth, dict) and lth.get(_VS.RUN_OPERATOR_KEY)):
+        raise SystemExit('REFUSED_VALIDATOR_ROTATION: a rotation is ordered by the run\'s operator key: give finalize '
+                         '--trunk-halt-resume-pubkey (legacy_trunk_home.halt_resume_pubkey) with --validator-rotation')
+    if 2 * int(vq['threshold']) <= len(vq['validators']) or int(vq['threshold']) < 2:
+        raise SystemExit('REFUSED_VALIDATOR_ROTATION: the quorum must be a majority of at least two validators')
+    vq['rotation'] = {'v': 1}
+    oa.pop('validators', None)
+    oa.pop('quorum_threshold', None)
+    print(f"[finalize] VALIDATOR_ROTATION_SEALED validators={len(vq['validators'])} threshold={int(vq['threshold'])} "
+          f"operator_key={str(lth[_VS.RUN_OPERATOR_KEY])[:16]}... (one validator in, one out a step, ordered with the "
+          'operator key and signed by a quorum of the current validators)', flush=True)
 
 
 HALT_RESUME_SEED_FILE = 'halt-resume-operator.seed'
@@ -3179,8 +3586,12 @@ def _finalize_ceremony(args, work: Path, etcd_info: dict, template: dict, prep_i
             ),
             voter_count=voter_count,
         )
-        discovery_ports = _allocate(args.relay_ip, relay_count)
-        backbone_ports = _allocate(args.relay_ip, relay_count)
+        # These two ports of every relay are SEALED (the peer records, the bootstrap list) and bound later,
+        # when the relays start: they cannot be moved then. They are therefore taken outside the range the
+        # operating system hands out by itself (a free port of that range can be given to any other process
+        # of the host, a connection's own end included, before the relays start).
+        _relay_ports = _allocate_outside_ephemeral(args.relay_ip, 2 * relay_count)
+        discovery_ports, backbone_ports = _relay_ports[:relay_count], _relay_ports[relay_count:]
         for index, rspec in enumerate(relay_specs):
             rhost = str(rspec['host'])
             relays_meta.append({
@@ -3377,6 +3788,7 @@ def _finalize_ceremony(args, work: Path, etcd_info: dict, template: dict, prep_i
         'shape': shape_id,
         'optimized_recipe': bool(prep_info['optimized_recipe']),
         'ordered_reductions': bool(prep_info['ordered_reductions']),
+        **({'join_transport': str(prep_info['join_transport'])} if prep_info.get('join_transport') else {}),
         'geometry': dict(template['geometry']),
         'max_nodes': max_nodes_val,
         'state_paging': _state_paging_v4(
@@ -3507,6 +3919,8 @@ def _finalize_ceremony(args, work: Path, etcd_info: dict, template: dict, prep_i
             **({'revocation_operator_pubkeys': list(oa_prep['revocation_operator_pubkeys'])} if oa_prep.get('revocation_operator_pubkeys') else {}),
             **({'coordinator_pubkeys': list(oa_prep['coordinator_pubkeys'])} if oa_prep.get('coordinator_pubkeys') else {}),
             **({'class_limits': dict(oa_prep['class_limits'])} if oa_prep.get('class_limits') is not None else {}),
+            **({'class_min_available_gib': dict(oa_prep['class_min_available_gib'])}
+               if oa_prep.get('class_min_available_gib') is not None else {}),
             **({'allow_zero_learners': True} if (bool(oa_prep.get('allow_zero_learners', False)) or zero_learner_open) else {}),
         }
         if bool(oa_prep.get('allow_zero_learners', False)) or zero_learner_open:
@@ -3557,6 +3971,36 @@ def _finalize_ceremony(args, work: Path, etcd_info: dict, template: dict, prep_i
             'run_ca_sha256': str(pki_prep['ca_sha256_hex']),
             'mtls_control': True,
         }
+        if getattr(args, 'pq_kex', None):
+            spec['transport_security']['pq_kex'] = str(args.pq_kex)
+        if getattr(args, 'control_port_offset', None):
+            spec['transport_security']['control_port_offset'] = int(args.control_port_offset)
+        if str(getattr(args, 'content_keys', None) or 'off') == 'required':
+            # Epoch content keys (proof-only): relays serve learners sealed envelopes. The publishers are the
+            # relays themselves (their identity keys, made above); dealers, auditors and the gateway are named.
+            _ck_dealers = [str(x).strip().lower() for x in (getattr(args, 'content_key_dealer', None) or [])]
+            _ck_auditors = [str(x).strip().lower() for x in (getattr(args, 'content_key_auditor', None) or [])]
+            _ck_gateways = [str(x).strip().rstrip('/') for x in (getattr(args, 'content_key_gateway', None) or [])]
+            _ck_k = int(getattr(args, 'content_key_threshold', None) or 0)
+            for _ck_hex in _ck_dealers + _ck_auditors:
+                if len(_ck_hex) != 64 or any(c not in '0123456789abcdef' for c in _ck_hex):
+                    raise SystemExit(f'REFUSED_CONTENT_KEY_POLICY: {_ck_hex!r} is not a 32-byte public key in hex')
+            if _ck_k < 2 or not _ck_dealers or not _ck_gateways:
+                raise SystemExit('REFUSED_CONTENT_KEY_POLICY: --content-keys required needs --content-key-threshold (2 or more), '
+                                 'at least one --content-key-dealer and at least one --content-key-gateway (https URL)')
+            spec['transport_security'].update({
+                'content_keys': 'required',
+                'content_key_threshold': _ck_k,
+                'content_key_dealers': sorted(set(_ck_dealers)),
+                'content_key_publishers': sorted({relay_pubkeys[i].hex() for i in relay_pubkeys}),
+                'content_key_gateways': sorted(set(_ck_gateways)),
+            })
+            if _ck_auditors:
+                spec['transport_security']['content_key_auditors'] = sorted(set(_ck_auditors))
+            print('[finalize] CONTENT_KEYS sealed: relays serve learners sealed envelopes on the trunk reads '
+                  '(version blobs, absolutes, blobs by id). LIMIT: the expert lane (SyncExperts, FetchBundle, expert '
+                  'keyframes) still serves learners plaintext; the relay store is plaintext; deal epoch 1 with '
+                  '`content-key-deal` before learners join', flush=True)
     lt_prep = prep_info.get('learner_tier')
     lt_tmpl = template.get('learner_tier')
     if lt_prep is not None or lt_tmpl is not None:
@@ -3581,6 +4025,14 @@ def _finalize_ceremony(args, work: Path, etcd_info: dict, template: dict, prep_i
         oe_block['enabled'] = True
         spec['ownership_epochs'] = oe_block
         _validate_ownership_epochs_finalize_spec(spec, prep_info)
+    if isinstance(template.get('attestation'), dict) and bool(template['attestation'].get('enabled', False)):
+        # sealed attestation of learners (mesh.control.attestation): the template's block, validated at the seal
+        spec['attestation'] = dict(template['attestation'])
+    for _trust_key in ('release_pins', 'learner_protection'):
+        # the release keys a learner's package is verified against, and the protection library policy: the
+        # template's maps, validated at the seal (ops/fleet/artifacts/v2.py); absent: nothing is sealed
+        if isinstance(template.get(_trust_key), dict):
+            spec[_trust_key] = dict(template[_trust_key])
     _ug_tmpl = template.get('update_guards')
     if _sp_block is not None:
         spec['update_guards'] = dict(_ug_tmpl)
@@ -3787,14 +4239,19 @@ def _finalize_ceremony(args, work: Path, etcd_info: dict, template: dict, prep_i
         lth_policy.update(_SPK.trunk_flags(_sp_block))
         spec['trunk_authority'] = S.TRUNK_AUTHORITY_LEGACY_HOME
         spec['legacy_trunk_home'] = lth_policy
+        _seal_validator_rotation(args, spec)
         port_base_arg = getattr(args, 'home_status_port_base', None)
         status_port_base = int(
             port_base_arg
             if port_base_arg is not None
             else os.environ.get('MESH_TRUNK_HOME_STATUS_PORT_BASE', '9610')
         )
+        # which of the ports are free ports of this moment (nobody chose the number): only such a port is
+        # replaced by the launcher when another process holds it at the home's start
+        home_status_allocated = False
         if args.relay_ip == '127.0.0.1' and (port_base_arg is None or status_port_base <= 0):
             home_status_ports = _allocate('127.0.0.1', n_homes)
+            home_status_allocated = True
         elif port_base_arg is not None and status_port_base > 0:
             home_status_ports = []
             for i in range(n_homes):
@@ -3834,6 +4291,7 @@ def _finalize_ceremony(args, work: Path, etcd_info: dict, template: dict, prep_i
                     'key_file': str(home_keys_dir / f'home-{i}.key'),
                     'state_dir': str(work / 'trunk_home_state' / f'home-{i}'),
                     'status_port': int(home_status_ports[i]),
+                    **({'status_port_allocated': True} if home_status_allocated else {}),
                     'fragments': [p for p in range(n_frags) if home_map_dict[p] == home_eps[i]],
                 }
                 for i in range(n_homes)
@@ -4166,6 +4624,9 @@ def _finalize_ceremony(args, work: Path, etcd_info: dict, template: dict, prep_i
             n_homes=(int(trunk_home_cfg['n_homes']) if isinstance(trunk_home_cfg, dict) else 0),
             home_hosts=_th_hosts,
             etcd_nodes=list(etcd_info.get('nodes') or ()),
+            relay_listen_ips={int(m['index']): str(m['private_ip']) for m in relays_meta
+                              if m.get('private_ip') and str(m['private_ip']) != str(m['public_ip'])},
+            admission_validator_ids=_admission_validator_ids_of(spec),
         )
 
     bootstraps = []
@@ -4211,6 +4672,7 @@ def _finalize_ceremony(args, work: Path, etcd_info: dict, template: dict, prep_i
         'shape': shape_id,
         'optimized_recipe': bool(prep_info['optimized_recipe']),
         'ordered_reductions': bool(prep_info['ordered_reductions']),
+        **({'join_transport': str(prep_info['join_transport'])} if prep_info.get('join_transport') else {}),
         'native_owner_layout': S.NATIVE_OWNER_LAYOUT_V2,
         'geometry': template['geometry'],
         'etcd_endpoints': etcd_info['endpoints'],
@@ -4378,6 +4840,38 @@ def _wait_home_started(wait, state: dict, idx: int, proc, respawn, *, others, su
             time.sleep(0.1)
 
 
+def _refresh_own_peer_record_if_sealed(work: Path, run_dir: Path, endpoints: str, index: int, relay_base: Path, log) -> None:
+    """Sealed ``relay_tier_policy.blackout_reentry`` only. A relay that was down for longer than its peer
+    record lives (600 s) cannot start: the record in its volume has run out, and only the root-key tools
+    signed it again. The record is the relay's OWN (signed with its node key, which is on this host): the
+    launcher has that one relay's record signed again with that key just before it starts the relay. No
+    root key is read (``root_seed=None``: the bootstrap source document is not touched), and no volume of a
+    relay that runs is opened."""
+    try:
+        from mesh.control import blackout_quorum as _BQ
+        from mesh.wire import envelope as _env
+        ro = _env.open_envelope((Path(run_dir) / 'run-object.cbor').read_bytes())['_body']
+        if _BQ.policy(ro) is None:
+            return
+        from mesh.control import blackout_resume as _br
+        from mesh.control.client import EtcdControlStore
+        name = f'relay-{int(index)}'
+        volumes = Path(relay_base) / 'volumes'
+        if not (volumes / name).is_dir():
+            volumes = Path(work) / 'volumes'
+        store = EtcdControlStore([e for e in str(endpoints).split(',') if e])
+        try:
+            out = _br.refresh_expired_relay_peer_records(store, run_dir=Path(run_dir), volumes_dir=volumes,
+                                                         root_seed=None, only={name})
+        finally:
+            store.close()
+        for row in out['refreshed_peers']:
+            log(f'[relays] {name} OWN_PEER_RECORD_SIGNED_AGAIN seq={row["seq"]} (it had run out; signed with the '
+                f'relay\'s own node key)')
+    except Exception as exc:  # never a reason not to start the relay: it says itself why it cannot serve
+        log(f'[relays] relay-{index} OWN_PEER_RECORD_REFRESH_FAILED {type(exc).__name__}: {exc}')
+
+
 def _relay_supervisor(args, work: Path, run_dir: Path, endpoints: str, relays_meta, relay_launch: dict, stop_flag: dict):
     """The per-relay supervisor of ``relays --supervise``; ``None`` without the flag (old behaviour)."""
     if not bool(getattr(args, 'supervise', False)):
@@ -4393,7 +4887,9 @@ def _relay_supervisor(args, work: Path, run_dir: Path, endpoints: str, relays_me
     def probe(index):
         rm = relays_meta[index]
         host = str(rm.get('private_ip') or rm['public_ip'])
-        for port in (int(rm['backbone_port']), int(rm['discovery_port'])):
+        # (a relay key admitted during the run: its sidecar listens where its own record says, as it is launched)
+        disc = _runtime_relay_discovery_port(work / 'volumes' / f'relay-{index}') or int(rm['discovery_port'])
+        for port in (int(rm['backbone_port']), disc):
             try:
                 with socket.create_connection((host, port), timeout=0.5):
                     pass
@@ -4403,6 +4899,7 @@ def _relay_supervisor(args, work: Path, run_dir: Path, endpoints: str, relays_me
 
     def before_start(index, none_running):
         _refresh_bootstrap_source_if_needed(work, run_dir)
+        _refresh_own_peer_record_if_sealed(work, run_dir, endpoints, index, relay_base, log)
         if none_running and bool(getattr(args, 'auto_resume', False)):
             # No relay of this host runs. If every relay was away for longer than the head's
             # staleness bound, none of them can publish the next head without the re-entry record.
@@ -4417,6 +4914,7 @@ def _relay_supervisor(args, work: Path, run_dir: Path, endpoints: str, relays_me
                 resume['until'] = time.monotonic() + 600.0
 
     resume = {'until': 0.0}
+    relay_base = Path(getattr(args, 'relay_work_dir', None) or work).resolve()
 
     def none_serving(for_s):
         # Every relay is up and none serves: they came back together (or took longer to start than
@@ -4442,9 +4940,41 @@ def _relay_supervisor(args, work: Path, run_dir: Path, endpoints: str, relays_me
                               youngest_start_s=lambda: box['supervisor'].youngest_start_s(),
                               log=log)
 
-    relay_base = Path(getattr(args, 'relay_work_dir', None) or work).resolve()
+    def holder(index, pid):
+        # READY and ALREADY_SERVING come from the relay's OWN processes on its ports (the process this
+        # launcher started, or the relay that serves from this relay's volume), never from whatever listens.
+        rm = relays_meta[index]
+        host = str(rm.get('private_ip') or rm['public_ip'])
+        volume = relay_base / 'volumes' / f'relay-{index}'
+        if not volume.is_dir():
+            volume = work / 'volumes' / f'relay-{index}'
+        disc = _runtime_relay_discovery_port(volume) or int(rm['discovery_port'])
+        ports = (int(rm['backbone_port']), disc)
+        # Whose sockets they are is asked of the operating system (a look at every process): once it has
+        # said "the relay's own", that stands for a few seconds as long as the ports still answer.
+        kept = holder_kept.get(index)
+        now = time.monotonic()
+        if kept is not None and kept[0] == pid and now - kept[1] < 5.0:
+            for port in ports:
+                try:
+                    with socket.create_connection((host, port), timeout=0.5):
+                        pass
+                except OSError:
+                    holder_kept.pop(index, None)
+                    return 'closed', f'{host}:{port} does not accept connections'
+            return 'own', ''
+        tree = RS.tree_pids(pid) if pid is not None else RS.relay_tree_from_volume(volume)
+        out = RS.relay_ports_holder(host, ports, tree)
+        if out[0] == 'own':
+            holder_kept[index] = (pid, now)
+        else:
+            holder_kept.pop(index, None)
+        return out
+
+    holder_kept = {}
+
     box['supervisor'] = RS.RelaySupervisor(
-        spawn=spawn, probe=probe, before_start=before_start,
+        spawn=spawn, probe=probe, holder=holder, before_start=before_start,
         children=RS.descendants, end_leftovers=RS.end_leftovers,
         status=lambda index: RS.log_tail_line(relay_base / f'relay-{index}.log'),
         none_serving=none_serving, read_bytes=RS.process_read_bytes,
@@ -4648,6 +5178,14 @@ def _cmd_relays(args) -> int:
                     r_vol_dir = r_base_dir / 'volumes' / f'relay-{index}'
                     if not r_vol_dir.is_dir():
                         r_vol_dir = work / 'volumes' / f'relay-{index}'
+                    # A relay key admitted during the run (its volume holds runtime-relay.cbor): its sidecar listens
+                    # where ITS OWN signed peer record says, not where the ceremony put the relay of this index. A
+                    # new key in a lost relay's place takes another sidecar port on purpose: the root-signed
+                    # bootstrap list still names the lost key at the old one, and a sidecar that finds another key
+                    # there ends itself ("impostor peer id"); nothing answering there is only an unreachable source.
+                    _rt_dp = _runtime_relay_discovery_port(r_vol_dir)
+                    if _rt_dp is not None:
+                        r_dp = _rt_dp
                     argv = [
                         sys.executable, '-m', 'mesh.runtime.backbone.run_backbone',
                         '--dyn-enable', '--region', r_region,
@@ -4710,6 +5248,8 @@ def _cmd_relays(args) -> int:
                     elif isinstance(relay_pol, dict) and relay_pol.get('classed_admission') is True:
                         renv['MESH_PXP2P_MAX_CONNECTIONS'] = '4096'
                     renv.update(_sp_relay_env)
+                    # the signed releases the operator placed (the signers get the same directory)
+                    renv.update(relay_attestation_env(work))
                     _ro_ts = ro_body.get('transport_security') if isinstance(ro_body, dict) else None
                     _ro_tls_sealed = bool(isinstance(_ro_ts, dict) and _ro_ts.get('tls_required'))
                     if tls_pki is not None and (_ro_tls_sealed or info.get('tls_enabled') or os.environ.get('MESH_GRPC_TLS', '0').strip().lower() in ('1', 'true', 'yes', 'on')):
@@ -4807,9 +5347,24 @@ def _cmd_relays(args) -> int:
                 if len(launch_waves) > 1:
                     time.sleep(0.75)
 
+            from ops.launch.fine3 import relay_supervision as _RS
+
+            def _relay_own_port(_index, _host, _port, _said=set()):
+                # READY comes from THIS relay's processes on its port, never from whatever listens there
+                def accept(p):
+                    state, why = _RS.port_holder(_host, _port, _RS.tree_pids(p.pid))
+                    if state == 'other' and (_index, _port) not in _said:
+                        _said.add((_index, _port))
+                        print(f'[relays] relay-{_index} PORT_TAKEN {why}; relay-{_index} pid={p.pid} is NOT ready',
+                              flush=True)
+                    return state in ('own', 'unknown'), why
+                return accept
+
             for index, proc, bind_ip, bport, dport, _ in relay_procs:
-                _wait_tcp(bind_ip, bport, deadline, proc, f'relay-{index} backbone')
-                _wait_tcp(bind_ip, dport, deadline, proc, f'relay-{index} pxp2p')
+                _wait_tcp(bind_ip, bport, deadline, proc, f'relay-{index} backbone',
+                          accept=_relay_own_port(index, bind_ip, bport))
+                _wait_tcp(bind_ip, dport, deadline, proc, f'relay-{index} pxp2p',
+                          accept=_relay_own_port(index, bind_ip, dport))
                 print(f'[relays] relay-{index} READY backbone={bind_ip}:{bport} pxp2p={bind_ip}:{dport}', flush=True)
 
             if supervisor is not None and not supervisor.all_ready():
@@ -4827,6 +5382,31 @@ def _cmd_relays(args) -> int:
             nas_server.shutdown()
             nas_server.server_close()
         table.close()
+
+
+def _per_host_certs_spec(args, pki_info):
+    """``prepare --per-host-certs-json FILE``: the validated file, or None when the flag is absent (then the tree
+    is made as before: one control store client key, one corpus server key). Refused without a run CA."""
+    path = getattr(args, 'per_host_certs_json', None)
+    if not path:
+        return None
+    if pki_info is None:
+        raise SystemExit('REFUSED_HOST_CERTS: --per-host-certs-json needs the run CA (--run-pki or --production)')
+    from ops.launch.fine3.fleet import hostcerts as _hostcerts
+    return _hostcerts.load_spec(path)
+
+
+def _replica_own_tls(work: Path, args, cc: dict) -> tuple[str, str]:
+    """The corpus replica's certificate and key: the flags, else this host's own pair (tls/canon-replica.*, a tree
+    made with per-host certificates), else the one pair of a tree made before them."""
+    cert, key = getattr(args, 'tls_cert', None), getattr(args, 'tls_key', None)
+    if cert and key:
+        return str(cert), str(key)
+    from ops.launch.fine3.fleet import hostcerts as _hostcerts
+    own = _hostcerts.replica_tls_files(work)
+    if own is not None:
+        return own
+    return str(cert or cc['tls_cert']), str(key or cc['tls_key'])
 
 
 def _cmd_canon_server(args) -> int:
@@ -4862,6 +5442,8 @@ def _cmd_canon_server(args) -> int:
         '--allow-pubkey-file', str(work / 'keys' / 'canon-replica.pub'),
         '--io-workers', str(args.io_workers),
     ]
+    for _allow in sorted((work / 'keys').glob('canon-allow-*.pub')):  # further operator readers of the corpus (the spot validator's token loader); none: nothing added
+        argv.extend(['--allow-pubkey-file', str(_allow)])
     if getattr(args, 'cidx_max_bytes', None) is not None:
         argv.extend(['--cidx-max-bytes', str(args.cidx_max_bytes)])
     if bool(getattr(args, 'production', False)):
@@ -4913,8 +5495,7 @@ def _cmd_canon_replica(args) -> int:
         raise SystemExit(
             f'REFUSED_REPLICA_UNVERIFIED: required control key {ctrl_pub} is missing; refusing to start unverified replica'
         )
-    tls_cert = getattr(args, 'tls_cert', None) or cc['tls_cert']
-    tls_key = getattr(args, 'tls_key', None) or cc['tls_key']
+    tls_cert, tls_key = _replica_own_tls(work, args, cc)
     if bool(getattr(args, 'origin_replica', False)):
         argv = [
             '--origin-replica',
@@ -6073,6 +6654,17 @@ def _home_status_base_url(h: dict[str, Any]) -> tuple[str, str, int] | None:
     return f'http://{host}:{port}', host, port
 
 
+def _not_this_home(st: Any, h: dict[str, Any]) -> str:
+    """Why the answer ``st`` of a status port is NOT the status document of trunk home ``h`` (its schema, and
+    its holder id when the home's row names one); '' when it is that home's."""
+    if not isinstance(st, dict) or st.get('schema') != HOME_STATUS_SCHEMA:
+        return "the answer on /status is not a trunk home's status document (another process holds the port)"
+    want = h.get('holder_id')
+    if want is not None and str(st.get('holder_id')) != str(want):
+        return f'a trunk home answers there, but another one: holder_id={st.get("holder_id")}, not {want}'
+    return ''
+
+
 def _home_control_token(h: dict[str, Any]) -> str:
     """Resolve control token for a local or remote trunk home."""
     inline = str(h.get('control_token', '') or '').strip()
@@ -6113,6 +6705,10 @@ def probe_trunk_homes_health(
         try:
             with urllib.request.urlopen(f'{base_url}/status', timeout=float(timeout_s)) as resp:
                 st = json.loads(resp.read().decode('utf-8'))
+            not_home = _not_this_home(st, h)
+            if not_home:
+                # another process answers on the home's port: that is not a living home
+                return self_relay, {'alive': False, 'fragments': [], 'error': f'not_the_home:{not_home}'}
             frags_raw = st.get('fragments') or {}
             frags = sorted(int(f) for f in (frags_raw.keys() if isinstance(frags_raw, dict) else frags_raw))
             return self_relay, {'alive': True, 'fragments': frags, 'error': ''}
@@ -6178,6 +6774,16 @@ def _handoff_departing_homes(
             if allow_failover_skip_dead:
                 return None
             return self_relay, {'error': f'status_failed:{type(exc).__name__}:{exc}', 'pending': []}
+        not_home = _not_this_home(st, h)
+        if not_home:
+            # The control token is the home's secret: it is posted only to a peer whose /status is that home's
+            # own status document. Whatever else holds the port (another process took it) gets nothing.
+            cfg_frags = [int(f) for f in (h.get('fragments') or [])]
+            wanted = [p for p in cfg_frags if p in home_map and str(home_map[p]) != self_relay]
+            if allow_failover_skip_dead:
+                return None
+            # (as a status that could not be read: an error, so that a planned move does not flip the map)
+            return self_relay, {'error': f'not_the_home:{base_url}: {not_home}', 'requested': wanted, 'pending': wanted}
         frags_raw = st.get('fragments') or {}
         cur_frags = sorted(int(f) for f in (frags_raw.keys() if isinstance(frags_raw, dict) else frags_raw))
         departing = [p for p in cur_frags if p in home_map and str(home_map[p]) != self_relay]
@@ -6389,12 +6995,23 @@ def publish_signed_home_map(
             }
             if active_homes is not None:
                 payload['active_homes'] = [str(h).strip() for h in active_homes if str(h).strip()]
+            _hm_tls = None
+            if any(str(u).lower().startswith('https://') for u in v_urls):
+                _hm_adm = _admission_tls_from_work(work)
+                _hm_cli = _hm_adm.get('coordinator_client') if isinstance(_hm_adm.get('coordinator_client'), dict) else {}
+                if not _hm_adm.get('ca'):
+                    raise RuntimeError('REFUSED_TLS_CONFIG: https validator signer URLs need the admission leaves of the kit (cluster_info.json tls_pki.admission)')
+                _hm_tls = _VAS._SignerTLS.build(
+                    ca_path=str(_hm_adm['ca']), cert_path=_hm_cli.get('cert_path'), key_path=_hm_cli.get('key_path'),
+                    run_object=ro,
+                )
             raw = _VAS.collect_quorum_home_map_signature(
                 run_object=ro,
                 home_map_payload=payload,
                 validator_urls=v_urls,
                 caller_seed=auth_seed,
                 rpc_timeout_s=float(rpc_timeout_s),
+                signer_tls=_hm_tls,
             )
             verified = verify_signed_home_map(raw, run_object=ro, min_epoch=int(epoch), n_fragments=n_frags)
         else:
@@ -6640,6 +7257,62 @@ def _cmd_trunk_home(args) -> int:
         procs = []
         home_spawn = {}
         home_restart = {}
+        home_status = {}    # per home: its status port now, the bind address, whether finalize allocated the port
+        home_last = {}      # per home: the process started last
+
+        def _home_accept(_idx):
+            # READY comes from THIS home's answer on its status port, never from whatever listens there
+            return lambda p: _home_status_is_child('127.0.0.1', home_status[_idx]['port'], p,
+                                                   home_status[_idx]['holder_id'])
+
+        def _status_port_before_restart(_idx):
+            """A home whose last process ended because its status port was not free (its exit code 4)
+            while another process holds the port now. A port that finalize allocated (a free port of that
+            moment, a number nobody chose and nothing sealed holds) is replaced by a free one, written to
+            ``trunk_home_config.json`` for the port's readers. A port the operator fixed stays: the line
+            names it, and the home is started again with it (it comes back when the port is free)."""
+            hs, exited = home_status[_idx], home_last.get(_idx)
+            if exited is None or exited.returncode != 4 or _status_port_bindable(hs['bind'], hs['port']):
+                return
+            old = int(hs['port'])
+            probe_host = '127.0.0.1' if hs['bind'] in ('0.0.0.0', '::', '') else hs['bind']
+            kind, doc, _why = _home_status_answer(probe_host, old)
+            if kind == 'silent':        # asked once more: a busy home answers late
+                time.sleep(1.0)
+                kind, doc, _why = _home_status_answer(probe_host, old)
+            if kind == 'home':
+                # Another TRUNK HOME holds the port (a home of an earlier launcher that still runs, or a
+                # home of another run): never moved, a second home of this holder must not start beside it.
+                print(
+                    f'[trunk-home] home-{_idx} STATUS_PORT_TAKEN {hs["bind"]}:{old} is held by another trunk '
+                    f'home (pid={doc.get("pid")} holder_id={doc.get("holder_id")} run_id={doc.get("run_id")}): '
+                    f'not moved. If that is this home left running by an earlier launcher, stop it (or this '
+                    f'launcher); the home is started again with the same port at every restart', flush=True)
+                return
+            if not hs['allocated']:
+                print(
+                    f'[trunk-home] home-{_idx} STATUS_PORT_TAKEN {hs["bind"]}:{old} is held by another process '
+                    f'and the home cannot start without it. This port was fixed by the operator (finalize '
+                    f'--home-status-port-base or --trunk-home-specs-json, or the run was finalized before '
+                    f'allocated ports were marked): it is not moved. Free the port; the home is started '
+                    f'again with it at every restart', flush=True)
+                return
+            new = int(_allocate(hs['bind'], 1)[0])
+            r_argv, r_env, r_log = home_spawn[_idx]
+            r_argv, r_env = list(r_argv), dict(r_env)
+            r_argv[r_argv.index('--status-port') + 1] = str(new)
+            r_env['MESH_TRUNK_STATUS_PORT'] = str(new)
+            _record_home_status_port(work, _idx, old, new)
+            home_spawn[_idx] = (r_argv, r_env, r_log)
+            hs['port'] = new
+            for _h in homes:
+                if int(_h['home_index']) == _idx:
+                    _h['status_port'] = new
+            print(
+                f'[trunk-home] home-{_idx} STATUS_PORT_TAKEN {hs["bind"]}:{old} is held by another process; '
+                f'the port was a free port allocated at finalize: moved to {hs["bind"]}:{new} '
+                f'(written to {work / "trunk_home_config.json"})', flush=True)
+
         from mesh.control import scale_profile as _SP
         base_env = _SP.scrub_inherited(os.environ)
         base_env['PYTHONDONTWRITEBYTECODE'] = '1'
@@ -6801,6 +7474,9 @@ def _cmd_trunk_home(args) -> int:
             table.add(proc, argv, f'trunk-home-{idx}')
             procs.append((idx, proc, int(h['status_port']), log_fh, h['fragments']))
             home_spawn[idx] = (argv, henv, log_path)
+            home_last[idx] = proc
+            home_status[idx] = dict(port=int(h['status_port']), bind=status_bind, holder_id=h['holder_id'],
+                                    allocated=bool(h.get('status_port_allocated', False)))
 
         status_started = time.monotonic()
         status_timeout_s = float(getattr(args, 'status_port_timeout_s', 180.0))
@@ -6808,29 +7484,34 @@ def _cmd_trunk_home(args) -> int:
         status_max_s = float(getattr(args, 'status_port_max_s', 0.0))
         deadline = status_started + 180.0
         for pos, (idx, proc, sport, home_log_fh, frags) in enumerate(list(procs)):
-            def _wait_one(p, restarted_at, _idx=idx, _sport=sport, _fh=home_log_fh):
+            def _wait_one(p, restarted_at, _idx=idx, _fh=home_log_fh):
+                _sport = home_status[_idx]['port']
                 if status_timeout_s == 180.0 and status_extend_s <= 0.0:
                     _wait_tcp('127.0.0.1', _sport, deadline if restarted_at is None else restarted_at + 180.0,
-                              p, f'trunk-home-{_idx} status')
+                              p, f'trunk-home-{_idx} status', accept=_home_accept(_idx))
                 else:
                     _wait_home_status(
                         '127.0.0.1', _sport, p, f'trunk-home-{_idx} status', log_path=Path(_fh.name),
                         started=status_started if restarted_at is None else restarted_at,
                         timeout_s=status_timeout_s, extend_s=status_extend_s, max_s=status_max_s,
+                        accept=_home_accept(_idx),
                     )
 
             def _respawn_starting(_idx=idx):
+                _status_port_before_restart(_idx)
                 r_argv, r_env, r_log = home_spawn[_idx]
                 with r_log.open('ab') as r_fh:
                     r_proc = subprocess.Popen(r_argv, env=r_env, stdout=r_fh, stderr=subprocess.STDOUT,
                                               start_new_session=True)
                 table.add(r_proc, r_argv, f'trunk-home-{_idx}')
+                home_last[_idx] = r_proc
                 return r_proc
 
             proc = _wait_home_started(
                 _wait_one, home_restart, idx, proc, _respawn_starting,
                 others=lambda _idx=idx: [o for o, op, _, _, _ in procs if o != _idx and op.poll() is None],
                 supervise=bool(getattr(args, 'supervise', False)), stop=lambda: stop_flag['stop'])
+            sport = home_status[idx]['port']
             procs[pos] = (idx, proc, sport, home_log_fh, frags)
             print(
                 f'[trunk-home] home-{idx} READY pid={proc.pid} status=127.0.0.1:{sport} '
@@ -6853,16 +7534,18 @@ def _cmd_trunk_home(args) -> int:
                         # One home's exit is that home's: it is started again alone, from its durable
                         # state, after a backoff. The other homes are never signalled.
                         def _respawn(_idx=idx):
+                            _status_port_before_restart(_idx)
                             r_argv, r_env, r_log = home_spawn[_idx]
                             with r_log.open('ab') as r_fh:
                                 r_proc = subprocess.Popen(r_argv, env=r_env, stdout=r_fh, stderr=subprocess.STDOUT,
                                                           start_new_session=True)
                             table.add(r_proc, r_argv, f'trunk-home-{_idx}')
+                            home_last[_idx] = r_proc
                             return r_proc
                         new_proc = _restart_exited_home(home_restart, idx, proc, _respawn,
                                                         others=[o for o, op, _, _, _ in procs if o != idx and op.poll() is None])
                         if new_proc is not None:
-                            procs[pos] = (idx, new_proc, sport, log_fh, frags)
+                            procs[pos] = (idx, new_proc, home_status[idx]['port'], log_fh, frags)
                         continue
                     if not dyn_homes_auto:
                         raise RuntimeError(f'trunk-home-{idx} exited unexpectedly with code {proc.returncode}')
@@ -6976,7 +7659,9 @@ def _cmd_trunk_home(args) -> int:
                         start_new_session=True,
                     )
                     table.add(new_proc, r_argv, f'trunk-home-{idx}-respawn')
-                    _wait_tcp('127.0.0.1', sport, time.monotonic() + 90.0, new_proc, f'trunk-home-{idx} respawn')
+                    home_last[idx] = new_proc
+                    _wait_tcp('127.0.0.1', sport, time.monotonic() + 90.0, new_proc, f'trunk-home-{idx} respawn',
+                              accept=_home_accept(idx))
                     procs[pos] = (idx, new_proc, sport, log_fh, frags)
                     print(f'[trunk-home] home-{idx} REPLACED pid={new_proc.pid} status=127.0.0.1:{sport}', flush=True)
                     all_eps = [str(home_meta_by_idx[o_idx]['self_relay']) for o_idx, _, _, _, _ in procs]
@@ -7297,6 +7982,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_prep.add_argument('--cidx-cache-dir', default=None, help='Local NVMe cache directory for .cidx mmap indexes')
     p_prep.add_argument('--block-server-urls', default=None, help='Comma-separated pinned canon server/replica HTTPS URLs')
     p_prep.add_argument('--tls-san-ips', default='127.0.0.1', help='Comma-separated SAN IPs for canon server TLS cert')
+    p_prep.add_argument('--per-host-certs-json', default=None, help='File {v:1, self, hosts:[{name, addresses, corpus}]}: one control store client certificate per host and one corpus server certificate per corpus host (ops/launch/fine3/fleet/hostcerts.py); absent: one of each for the whole fleet, as before')
     p_prep.add_argument('--mix-weights-json', default=None, help='Owner per-member mix weights JSON to sign and bind')
     p_prep.add_argument('--signed-mix-weights', default=None, help='Pre-signed canon-mix-weights CBOR envelope')
     p_prep.add_argument('--stage-tokens', type=int, default=0, help='Override target stage tokens (default from template/S1)')
@@ -7319,6 +8005,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_prep.add_argument('--open-admission-require-attestation', action='store_true', help='Require attestation digest allow-list verification on admission')
     p_prep.add_argument('--open-admission-max-nodes', type=int, default=0, help='Seal open_admission.max_nodes fleet limit (default template max_nodes)')
     p_prep.add_argument('--open-admission-class-limits', default='', help='Optional comma-separated class=limit caps (e.g. spark-gb10-128=500,m5max-128=500)')
+    p_prep.add_argument('--open-admission-class-min-available-gib', default='',
+                        help='Optional comma-separated class=GiB: seals open_admission.class_min_available_gib, the available host '
+                             'memory a learner of that class must find at its admission self-check (e.g. m5max-128=100); '
+                             'omitted: not sealed, every class checks what it did before')
     p_prep.add_argument('--class-template-classes', default='', help='Comma-separated capacity classes for emitted class templates')
     p_prep.add_argument('--shard-tokens', type=int, default=0)
     p_prep.add_argument('--lr-warmup-tokens', type=int, default=0, help='Override template native_lr_schedule.warmup_tokens')
@@ -7370,6 +8060,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_fin.add_argument('--trunk-publication-zstd-level', type=int, default=None, help='Seal legacy_trunk_home.publication_zstd_level: published blobs go through zstd at this level (1..19) when that is smaller. Allowed with --production. Omitted: not sealed')
     p_fin.add_argument('--trunk-publication-zstd-library', default=None, help='Seal legacy_trunk_home.publication_zstd_library, "<binding>:<libzstd version>" (for example zstandard:1.6.0): every home publishes compressed blobs with exactly that zstd and refuses to start with another. Required with --production when --trunk-publication-zstd-level is sealed. Omitted: not sealed')
     p_fin.add_argument('--trunk-outer-arithmetic', type=int, default=None, choices=(0, 1), help='legacy_trunk_home.outer_arithmetic. Default: 1 is sealed (every scalar of the trunk outer step from fixed-order double precision sums: the same published bytes on every host type and thread count). 0: not sealed (library reductions: all homes of the run must be one processor family, library build and thread count); proof-only, refused with --production')
+    p_fin.add_argument('--validator-rotation', action='store_true', default=False, help='Seal validator_quorum.rotation: a lost validator key or host can be replaced during the run, one a step, ordered with the operator key (--trunk-halt-resume-pubkey, required with this flag) and signed by a quorum of the current validators. open_admission then does not repeat the validator set (the sealed validator_quorum and its signed chain are the set). Proof-only.')
     p_fin.add_argument('--trunk-halt-resume-pubkey', default=None, metavar='HEX|FILE|generate', help="Seal legacy_trunk_home.halt_resume_pubkey: the operator's Ed25519 public key (64 hex characters, or a file holding it), or 'generate' for a new key pair under <work>/keys (move the seed off the host). With it sealed a fragment its home's circuit breaker stopped stays stopped over every restart and takeover until a resume statement signed by this key is given (ops/launch/fine3/resume_halted_fragment.py). Never the root key, the control service key, the ceremony operator key or a home key. Default: not sealed (a halted fragment is reopened by a restart, as before)")
     p_fin.add_argument('--trunk-publication-grid', default=None, metavar='BITS:HYSTERESIS[:FLOOR]', help='Seal legacy_trunk_home.publication_grid (for example 5:0.25): the home publishes bf16 values that keep BITS significand bits (3..8) and changes a published value only when its exact state has moved more than (0.5 + HYSTERESIS) of a grid step away (HYSTERESIS a multiple of 1/64 in 0..0.5); optional FLOOR: floor_from_median. Home side only. Needs exact_publication in the template. Refused with --production. Omitted: not sealed, the published value is chosen as before.')
     p_fin.add_argument('--trunk-publication-additive', default=None, metavar='PER_BLOCK:BITS', help='Seal legacy_trunk_home.publication_additive (for example 128:1): the home publishes, for at most PER_BLOCK values of every block of 4,096 (1..2048), a low-bit additive value with one scale per block (BITS 1 = sign, 2 = ternary, 4 = 4-bit) and keeps the remainder; learners install by adding. A proof run only: refused with --production. Not with publication_direct, publication_grid or sync_compact. Omitted: not sealed')
@@ -7379,6 +8070,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_fin.add_argument('--trunk-home-flag', action='append', default=None, metavar='NAME[=N]', help='Seal one proof-only key of legacy_trunk_home (repeatable): publication_direct_fallback, router_gate_bf16, offer_send_min_kbps=N. Refused with --production. Omitted: not sealed')
     p_fin.add_argument('--trunk-offer-coding', default=None, choices=('compact1',), help='Seal legacy_trunk_home.offer_coding: learners upload offer frames in this coding and relays expand them. Allowed with --production. Omitted: not sealed')
     p_fin.add_argument('--lead-fleet-tokens', type=int, default=0, help='Override RunObject lead_fleet_tokens (0 = auto-scale with fleet size for N>2)')
+    p_fin.add_argument('--control-port-offset', type=int, default=None,
+                       help='Seal transport_security.control_port_offset: every TLS gRPC server also listens on port+offset where a run CA client certificate is required (proof-only)')
+    p_fin.add_argument('--pq-kex', choices=('off', 'preferred', 'required'), default=None,
+                       help='Seal transport_security.pq_kex: hybrid post-quantum key exchange (X25519MLKEM768) on every TLS link (proof-only)')
+    p_fin.add_argument('--content-keys', choices=('off', 'required'), default=None,
+                       help='Seal transport_security.content_keys: relays serve learners sealed envelopes on the trunk reads; epoch keys are released k of n by the validators (proof-only). The relays\' identity keys are sealed as the publishers')
+    p_fin.add_argument('--content-key-threshold', type=int, default=None, help='Seal transport_security.content_key_threshold: k of the k-of-n key release (2 or more; proof-only)')
+    p_fin.add_argument('--content-key-dealer', action='append', default=None, metavar='PUBHEX', help='Seal one Ed25519 public key that may deal an epoch (repeatable; proof-only)')
+    p_fin.add_argument('--content-key-auditor', action='append', default=None, metavar='PUBHEX', help='Seal one Ed25519 public key that is released to as auditor (repeatable; proof-only)')
+    p_fin.add_argument('--content-key-gateway', action='append', default=None, metavar='URL', help='Seal one https URL of the key release gateway, the admission coordinator (repeatable; proof-only)')
     p_fin.add_argument('--experimental-learner-tier', action='store_true', default=False, help='Explicitly permit sealing learner_tier from a finalize template (needed on a run that is not production; a production run seals the tier, which it requires, with or without this flag)')
     p_fin.add_argument('--grant-target-s', type=int, default=None, help='Optional sealed grant duration target in seconds (e.g. 60-120) for class-based larger grants')
     p_fin.add_argument('--validator-quorum-json', default=None, help='Optional JSON file sealing validator_quorum into RunObject for dynamic ownership epochs')
@@ -7501,6 +8202,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_rb.add_argument('--trust-root-sha256', default='', help='Pinned 64-hex SHA-256 fingerprint of root.pub')
     p_ref = sub.add_parser('refresh-peers')
     p_ref.add_argument('--work-dir', required=True)
+    # the manual commands of a production run name the root key pin by a flag, as every role's command does
+    p_ref.add_argument('--root-pub', default='', help='Operator-provisioned path to root.pub strictly outside the work tree')
+    p_ref.add_argument('--trust-root-sha256', default='', help='Pinned 64-hex SHA-256 fingerprint of root.pub')
+    p_are = sub.add_parser('authorize-reentry', help='OPERATOR: authorize the relays to re-enter after a control store stall, with the run\'s operator key (sealed relay_tier_policy.blackout_reentry); the relays may be running; holds no root key')
+    p_are.add_argument('--work-dir', required=True)
+    p_are.add_argument('--operator-key', required=True, help='File with the operator\'s 32-byte key (raw or 64 hex): the key sealed in legacy_trunk_home.halt_resume_pubkey')
+    p_are.add_argument('--etcd-endpoints', default='', help='Comma-separated control store endpoints (default: from the work directory)')
+    # the root PUBLIC key pin by a flag, as the other manual commands take it (the same pin the variable gives)
+    p_are.add_argument('--root-pub', default='', help='Operator-provisioned path to root.pub strictly outside the work tree')
+    p_are.add_argument('--trust-root-sha256', default='', help='Pinned 64-hex SHA-256 fingerprint of root.pub')
 
     p_cs = sub.add_parser('canon-server')
     p_cs.add_argument('--work-dir', required=True)
@@ -7644,6 +8355,59 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_as.add_argument('--allow-legacy-unmarked-run-object', action='store_true', default=False)
     p_as.add_argument('--root-pub', default='', help='Operator-provisioned path to root.pub strictly outside the work tree')
     p_as.add_argument('--trust-root-sha256', default='', help='Pinned 64-hex SHA-256 fingerprint of root.pub')
+    p_as.add_argument('--tls-ca', default='', help='Run CA; default: the kit work-dir (required when the run seals tls_required)')
+    p_as.add_argument('--tls-cert', default='', help="This signer's run CA leaf; default: the one the ceremony issued for --validator-id")
+    p_as.add_argument('--tls-key', default='')
+
+    for _name, _help in (
+        ('term-floor', "Write ONE validator's term record file, the operator's step (term 0 at genesis; refuses to replace a file)"),
+        ('term-signer', "Run ONE validator's trunk term signer (sealed legacy_trunk_home.signed_terms): the term authority is the validators"),
+        ('term-status', 'Read the term authority from the control store: signer addresses and the grant of every fragment, each verified'),
+    ):
+        p_ts = sub.add_parser(_name, help=_help)
+        p_ts.add_argument('--work-dir', required=True, help='Kit work-dir (run object, control store endpoints and client certificate)')
+        p_ts.add_argument('--root-pub', default='', help='Operator-provisioned path to root.pub strictly outside the work tree')
+        p_ts.add_argument('--trust-root-sha256', default='', help='Pinned 64-hex SHA-256 fingerprint of root.pub')
+        if _name != 'term-status':
+            p_ts.add_argument('--validator-id', required=True, help='Validator ID sealed in RunObject validator_quorum')
+            p_ts.add_argument('--validator-dir', required=True, help='Dedicated host directory holding ONLY this validator seed')
+            p_ts.add_argument('--seed-file', default='', help='Optional path to this validator 32-byte Ed25519 seed')
+            p_ts.add_argument('--state-file', default='', help='The term record file (default <validator-dir>/term_signer/terms.json)')
+        if _name == 'term-floor':
+            p_ts.add_argument('--term', type=int, required=True, help='0 at genesis; for a validator that lost its file and cannot learn the others\' floors, a term at or above every term that may have been granted')
+        if _name == 'term-signer':
+            p_ts.add_argument('--bind', default='127.0.0.1')
+            p_ts.add_argument('--port', required=True, type=int)
+            p_ts.add_argument('--advertise-url', default='', help='The address homes reach this signer at (default http://<bind>:<port>); written to the control store signed with the validator key')
+        if _name == 'term-status':
+            p_ts.add_argument('--require-all-fragments', action='store_true', help='Exit 1 unless every fragment has a verified grant')
+            p_ts.add_argument('--json-out', default='')
+
+    for _name, _help in (
+        ('validator-rotate', "The operator's step of a run that seals validator rotation: one validator out, one in, ordered with the operator key and signed by a quorum of the CURRENT validators in their own processes"),
+        ('validator-set', 'Read the validator set the control store holds now (the sealed set and every committed link, each verified)'),
+    ):
+        p_vr = sub.add_parser(_name, help=_help)
+        p_vr.add_argument('--work-dir', required=True, help='Kit work-dir (run object, control store endpoints and client certificate)')
+        p_vr.add_argument('--root-pub', default='', help='Operator-provisioned path to root.pub strictly outside the work tree')
+        p_vr.add_argument('--trust-root-sha256', default='', help='Pinned 64-hex SHA-256 fingerprint of root.pub')
+        if _name == 'validator-rotate':
+            p_vr.add_argument('--remove', default='', help='Validator id to take out')
+            p_vr.add_argument('--add-pubkey-json', default='', help='The <id>.pub.json of the validator to put in (init-validator made it on that validator\'s host)')
+            p_vr.add_argument('--validator-url', action='append', default=[], help='Admission signer address of a CURRENT validator (repeat): each is asked for its signature of the step')
+            p_vr.add_argument('--operator-seed-file', default='', help="The operator's key file (the run's operator key, legacy_trunk_home.halt_resume_pubkey); needed for everything but --dry-run")
+            p_vr.add_argument('--dry-run', action='store_true', default=False)
+        else:
+            p_vr.add_argument('--json-out', default='')
+
+    p_ckd = sub.add_parser('content-key-deal', help='Deal one epoch content key to the validators through the gateway (sealed transport_security.content_keys); rotation is dealing the next epoch')
+    p_ckd.add_argument('--work-dir', required=True, help='Kit work-dir (signed run object, run CA)')
+    p_ckd.add_argument('--epoch', required=True, type=int, help='Epoch number to deal (1, then 2, ...); an epoch is dealt once')
+    p_ckd.add_argument('--dealer-seed-file', required=True, help='32-byte Ed25519 seed of a dealer sealed in content_key_dealers')
+    p_ckd.add_argument('--admission-url', required=True, help='https URL of the admission coordinator (the gateway)')
+    p_ckd.add_argument('--root-pub', default='', help='Pinned root public key file (outside the work tree)')
+    p_ckd.add_argument('--run-object', default='', help='Explicit path to signed run-object.cbor (default: <work-dir>/run/run-object.cbor)')
+    p_ckd.add_argument('--tls-ca', default='', help='Run CA; default: the one in the kit work-dir')
 
     p_ac = sub.add_parser('admission-coordinator', help='Run stateless open-admission quorum coordinator (holds zero validator keys)')
     p_ac.add_argument('--work-dir', default='', help='Optional kit work-dir to read run-object, capability table, and etcd endpoints')
@@ -7668,6 +8432,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_ac.add_argument('--allow-legacy-unmarked-run-object', action='store_true', default=False)
     p_ac.add_argument('--root-pub', default='', help='Operator-provisioned path to root.pub strictly outside the work tree')
     p_ac.add_argument('--trust-root-sha256', default='', help='Pinned 64-hex SHA-256 fingerprint of root.pub')
+    p_ac.add_argument('--tls-ca', default='', help='Run CA; default: the kit work-dir (required when the run seals tls_required)')
+    p_ac.add_argument('--tls-cert', default='', help="The coordinator's server leaf; default: the one the ceremony issued")
+    p_ac.add_argument('--tls-key', default='')
+    p_ac.add_argument('--tls-client-cert', default='', help="The coordinator's client leaf for the validator signers; default: the ceremony's")
+    p_ac.add_argument('--tls-client-key', default='')
     return parser
 
 
@@ -7804,6 +8573,63 @@ def _propagate_etcd_tls_env_from_work(work_dir: Path | None) -> None:
         os.environ.setdefault('MESH_ETCD_TLS_KEY', str(cc['key_path']))
 
 
+def _cmd_authorize_reentry(args) -> int:
+    """The operator's re-entry after a control store stall (mesh/control/blackout_quorum.py): one record
+    signed with the run's operator key, for the committed head as it stands. No relay is stopped."""
+    from mesh.control import blackout_quorum as _BQ
+    from mesh.control import open_admission_cli as _OAC
+    from mesh.control import production_policy as _PP
+    from mesh.wire.status import DynError as _DynError
+
+    work = Path(args.work_dir).resolve()
+    _propagate_etcd_tls_env_from_work(work)
+    run_dir = work / 'run'
+    ro = _PP.verify_and_enforce_run_object_file(run_dir / 'run-object.cbor', env=os.environ, where='authorize-reentry',
+                                                as_system_exit=True)
+    from mesh.runtime.backbone.tls import set_sealed_transport_security as _set_sealed_tls
+    _set_sealed_tls(ro)
+    root_pub = _PP.resolve_pinned_root_pubkey(run_dir, work_dir=work, env=os.environ)
+    if root_pub is None:
+        raise SystemExit('REFUSED_MISSING_PINNED_ROOT_KEY: authorize-reentry: the root public key pin is needed to read the '
+                         'signed ClusterGenesis (--root-pub, MESH_ROOT_PUBKEY_PATH or MESH_ROOT_PUBKEY_HEX; the PUBLIC key only)')
+    genesis = _PP._verify_cluster_genesis_under_root(root_pub, run_dir)
+    raw = Path(args.operator_key).read_bytes()
+    seed = raw if len(raw) == 32 else bytes.fromhex(raw.decode('ascii').strip())
+    eps = [e.strip() for e in str(args.etcd_endpoints or '').split(',') if e.strip()]
+    store = _OAC.open_etcd_store(work_dir=(None if eps else work), etcd_endpoints=(eps or None))
+    try:
+        out = _BQ.authorize_operator(store, ro, operator_seed=seed, etcd_cluster_id=str(genesis['etcd_cluster_id']))
+    except _DynError as exc:
+        print(f'REFUSED_REENTRY: {exc.status.name}: {exc}', flush=True)
+        return 2
+    finally:
+        store.close()
+    print(f'BLACKOUT_REENTRY_AUTHORIZED {json.dumps(out, sort_keys=True)}', flush=True)
+    return 0
+
+
+def attestation_release_dir_of(work_dir) -> str | None:
+    """The signed releases the operator placed for the trusted roles of this host
+    (``<work>/attestation_releases/<name>/``: the manifest, its signatures, the verify library of THIS
+    host's platform, the golden measurements or code identity, and beside the manifest the release's
+    ``GUARD_SECRET``), or None when the operator placed none: nothing changes then (releases are read from
+    the control store only; no protection-library component can be verified and no library secret is
+    released). ONE rule for the admission signers and for the relays."""
+    if not work_dir:
+        return None
+    path = Path(work_dir).resolve() / 'attestation_releases'
+    return str(path) if path.is_dir() else None
+
+
+def relay_attestation_env(work_dir) -> dict:
+    """What a relay started by this launcher is given so that a protected learner can RENEW with library
+    proofs at it (the relay verifies the proof with the verify library and hands the release's library
+    secret to an admitted hardware-class session): the release directory, by the name the relay's
+    configuration reads. Empty without the directory."""
+    path = attestation_release_dir_of(work_dir)
+    return {'MESH_DYN_ATTEST_RELEASE_DIR': path} if path else {}
+
+
 def _cmd_admission_signer(args) -> int:
     from mesh.control import validator_admission_service as _VAS
 
@@ -7833,6 +8659,13 @@ def _cmd_admission_signer(args) -> int:
     ]
     if args.work_dir:
         argv += ['--work-dir', str(Path(args.work_dir).resolve())]
+        # The signed releases the operator placed for this validator (<work>/attestation_releases/<name>/:
+        # the manifest, its signatures, the verify library of THIS host's platform, the golden measurements
+        # or code identity). Without the directory nothing changes: the signer reads releases from the
+        # control store only and cannot verify a protection-library component.
+        _att_rel = attestation_release_dir_of(args.work_dir)
+        if _att_rel:
+            argv += ['--attestation-release-dir', _att_rel]
     if args.run_object:
         argv += ['--run-object', str(Path(args.run_object).resolve())]
     if args.etcd_endpoints:
@@ -7845,7 +8678,282 @@ def _cmd_admission_signer(args) -> int:
         argv.append('--production')
     if bool(getattr(args, 'allow_legacy_unmarked_run_object', False)):
         argv.append('--allow-legacy-unmarked-run-object')
+    _adm = _admission_tls_from_work(args.work_dir)
+    _own = (_adm.get('signers') or {}).get(str(args.validator_id)) if isinstance(_adm.get('signers'), dict) else None
+    _own = _own if isinstance(_own, dict) else {}
+    for _flag, _val in (
+        ('--tls-ca', getattr(args, 'tls_ca', '') or _adm.get('ca') or ''),
+        ('--tls-cert', getattr(args, 'tls_cert', '') or _own.get('cert_path') or ''),
+        ('--tls-key', getattr(args, 'tls_key', '') or _own.get('key_path') or ''),
+    ):
+        if _val:
+            argv += [_flag, str(Path(str(_val)).resolve())]
     return _VAS.main(argv)
+
+
+def _term_authority_context(args, cmd: str, *, need_store: bool = True):
+    """(verified run object, control store or None) for the term authority commands. The run object is
+    verified under the pinned root key (a role without a pin refuses), TLS comes from the sealed
+    transport security and the control store's client certificate from the work tree."""
+    from mesh.control import production_policy as _PP
+    from mesh.runtime import trunk_term_grant as _TG
+
+    work = Path(args.work_dir).resolve()
+    if not (str(getattr(args, 'root_pub', '') or '').strip() or str(getattr(args, 'trust_root_sha256', '') or '').strip()):
+        raise SystemExit(f'REFUSED_MISSING_PINNED_ROOT_KEY: launch_common:{cmd}: give --root-pub (a file outside the work tree)')
+    ro = _PP.verify_and_enforce_run_object_file(
+        work / 'run' / 'run-object.cbor',
+        root_pub_path=(str(args.root_pub) or None),
+        trust_root_sha256=(str(args.trust_root_sha256) or None),
+        work_dir=work, env=os.environ, where=f'launch_common:{cmd}', as_system_exit=True,
+    )
+    if not _TG.enabled(ro):
+        raise SystemExit(f'REFUSED_POLICY: launch_common:{cmd}: this run does not seal legacy_trunk_home.signed_terms')
+    store = None
+    if need_store:
+        from mesh.control import open_admission_cli as _OAC
+        from mesh.control.client import follow_members_if_sealed
+        from mesh.runtime.backbone.tls import set_sealed_transport_security as _set_sealed_tls
+
+        _propagate_etcd_tls_env_from_work(work)
+        _set_sealed_tls(ro)
+        store = _OAC.open_etcd_store(work_dir=work)
+        follow_members_if_sealed(store, ro)
+    return ro, store
+
+
+def _term_signer_paths(args) -> tuple[Path, Path, Path]:
+    vdir = Path(args.validator_dir).resolve()
+    seed_path = Path(args.seed_file).resolve() if args.seed_file else (
+        (vdir / f'{args.validator_id}.seed') if (vdir / f'{args.validator_id}.seed').is_file()
+        else (vdir / 'validator.seed')
+    )
+    _ensure_single_validator_key_dir(vdir, seed_path)
+    state = Path(args.state_file).resolve() if args.state_file else vdir / 'term_signer' / 'terms.json'
+    return vdir, seed_path, state
+
+
+def _term_signer_seed(ro: dict, args, seed_path: Path) -> bytes:
+    from mesh.control import open_admission as _OA
+
+    seed = seed_path.read_bytes()[:32]
+    vmap, _threshold, _policy = _OA.validator_map(dict(ro))
+    if vmap.get(str(args.validator_id)) != _OA.public_from_seed(seed):
+        raise SystemExit(f'REFUSED_SIGNATURE: {seed_path} is not the key the run seals for validator {args.validator_id}')
+    return seed
+
+
+def _cmd_term_floor(args) -> int:
+    """The operator's step: the term record file of ONE validator. A term signer never makes this file
+    out of nothing (a validator that forgot what it signed could sign a second home for a term)."""
+    from mesh.runtime import trunk_term_grant as _TG
+
+    ro, _store = _term_authority_context(args, 'term-floor', need_store=False)
+    _vdir, seed_path, state = _term_signer_paths(args)
+    _term_signer_seed(ro, args, seed_path)
+    state.parent.mkdir(parents=True, exist_ok=True)
+    if state.exists():
+        raise SystemExit(f'REFUSED_STATE: {state} exists: a term record file is never replaced '
+                         '(a validator that lost it recovers its floors from the others, or is given a NEW file path)')
+    _TG.write_operator_floor(str(state), ro, int(args.term))
+    print(f'TERM_FLOOR_WRITTEN validator={args.validator_id} term={int(args.term)} state={state}', flush=True)
+    return 0
+
+
+def _cmd_term_signer(args) -> int:
+    """One validator's part of the term authority, as a process: its one seed, its durable record, a
+    bounded listener, and its address written to the control store signed with its key (homes are
+    given no validator address). Started without a record file it is RECOVERING: it signs nothing
+    until it holds the signed floors of enough other validators (that is how a signer replaced on
+    another host, without the old host's disk, comes back)."""
+    import signal as _signal
+    import threading as _threading
+
+    from mesh.runtime import trunk_term_grant as _TG
+
+    ro, store = _term_authority_context(args, 'term-signer')
+    _vdir, seed_path, state = _term_signer_paths(args)
+    seed = _term_signer_seed(ro, args, seed_path)
+    state.parent.mkdir(parents=True, exist_ok=True)
+    had_record = state.exists()
+    signer = _TG.TermSigner(ro, validator_id=str(args.validator_id), validator_seed=seed, state_path=str(state), store=store)
+    _srv, url = _TG.start_term_signer_http(signer, host=str(args.bind), port=int(args.port))
+    advertise = str(args.advertise_url or '').strip() or url
+    if '://0.0.0.0' in advertise or '://[::]' in advertise:
+        raise SystemExit('REFUSED_ADDRESS: --bind is a wildcard address: give --advertise-url, the address homes reach this signer at')
+    signer.announce(advertise)
+    print(f'TERM_SIGNER_READY validator={args.validator_id} url={advertise} record_file={"present" if had_record else "ABSENT"} '
+          f'recovering={str(bool(signer.recovering)).lower()} state={state}', flush=True)
+    stop = _threading.Event()
+    for _sig in (_signal.SIGTERM, _signal.SIGINT):
+        _signal.signal(_sig, lambda *_a: stop.set())
+    was = bool(signer.recovering)
+    while not stop.wait(2.0):
+        if was:
+            # a signer that started without its record asks the other validators until it has their floors
+            signer._ready()
+            if not signer.recovering:
+                was = False
+                print(f'TERM_SIGNER_RECOVERED validator={args.validator_id} floors_from_the_other_validators=written state={state}', flush=True)
+    return 0
+
+
+def _cmd_term_status(args) -> int:
+    """What the control store holds of the term authority, each row verified against the sealed keys:
+    the validators' signed listener addresses and, per fragment, the quorum-signed grant."""
+    from mesh.runtime import trunk_term_grant as _TG
+
+    ro, store = _term_authority_context(args, 'term-status')
+    vmap, threshold = _TG._validators(ro)
+    urls = _TG.read_signer_urls(store, ro)
+    n_fragments = int((ro.get('legacy_trunk_home') or {}).get('n_fragments', 24))
+    grants, missing, split = {}, [], []
+    for f in range(n_fragments):
+        cur, _raw, _mod = _TG.read_grant(store, ro, f)
+        if _TG.read_split(store, ro, f) is not None:
+            split.append(f)
+        if cur is None:
+            missing.append(f)
+        else:
+            grants[str(f)] = {'term': int(cur['term']), 'holder_id': int(cur['holder_id']), 'signers': sorted(cur['signers'])}
+    doc = {'validators': sorted(vmap), 'threshold': int(threshold),
+           'signer_addresses': {v: urls[v][0] for v in sorted(urls)},
+           'fragments': n_fragments, 'grants': grants, 'fragments_without_a_grant': missing, 'fragments_stopped_by_a_split': split}
+    if args.json_out:
+        Path(args.json_out).write_text(json.dumps(doc, indent=1, sort_keys=True) + '\n', encoding='utf-8')
+    terms = sorted({g['term'] for g in grants.values()})
+    holders = sorted({g['holder_id'] for g in grants.values()})
+    print(f'TERM_STATUS validators={len(vmap)} threshold={threshold} signer_addresses={len(urls)} fragments={n_fragments} '
+          f'granted={len(grants)} terms={terms} holders={holders} without_grant={missing} split={split}', flush=True)
+    if split or (args.require_all_fragments and missing):
+        return 1
+    return 0
+
+
+def _validator_set_context(args, cmd: str):
+    """(verified run object, control store) for the validator set commands of a run that seals rotation."""
+    from mesh.control import open_admission_cli as _OAC
+    from mesh.control import production_policy as _PP
+    from mesh.control import validator_set as _VS
+    from mesh.runtime.backbone.tls import set_sealed_transport_security as _set_sealed_tls
+
+    work = Path(args.work_dir).resolve()
+    if not (str(getattr(args, 'root_pub', '') or '').strip() or str(getattr(args, 'trust_root_sha256', '') or '').strip()):
+        raise SystemExit(f'REFUSED_MISSING_PINNED_ROOT_KEY: launch_common:{cmd}: give --root-pub (a file outside the work tree)')
+    ro = _PP.verify_and_enforce_run_object_file(
+        work / 'run' / 'run-object.cbor', root_pub_path=(str(args.root_pub) or None),
+        trust_root_sha256=(str(args.trust_root_sha256) or None), work_dir=work, env=os.environ,
+        where=f'launch_common:{cmd}', as_system_exit=True)
+    if not _VS.enabled(ro):
+        raise SystemExit(f'REFUSED_POLICY: launch_common:{cmd}: this run does not seal validator_quorum.rotation: its '
+                         'validator keys are fixed for the run')
+    _propagate_etcd_tls_env_from_work(work)
+    _set_sealed_tls(ro)
+    return ro, _OAC.open_etcd_store(work_dir=work)
+
+
+def _cmd_validator_set(args) -> int:
+    from mesh.control import validator_set as _VS
+
+    ro, store = _validator_set_context(args, 'validator-set')
+    chain = _VS.Chain(ro)
+    chain.extend_many(_VS.read_links(store, ro))
+    cur = chain.current
+    doc = {'seq': int(cur.seq), 'threshold': int(cur.threshold), 'effective_unix_ms': int(cur.effective_unix_ms),
+           'validators': {v: p.hex() for v, p in cur.validators},
+           'sealed_validators': sorted(v for v, _p in chain.sets()[0].validators),
+           'operator_key': (_VS.run_operator_key(ro) or b'').hex()}
+    if args.json_out:
+        Path(args.json_out).write_text(json.dumps(doc, indent=1, sort_keys=True) + '\n', encoding='utf-8')
+    print(f"VALIDATOR_SET seq={doc['seq']} threshold={doc['threshold']} validators={sorted(doc['validators'])} "
+          f"sealed={doc['sealed_validators']}", flush=True)
+    return 0
+
+
+def _cmd_validator_rotate(args) -> int:
+    """One validator key out, one in. This command holds NO validator key: it builds the next link of the
+    validator set, signs the order with the operator key (the run's one operator key; the root key orders
+    nothing), asks the current validators' admission signers for their signatures and commits the link when
+    a quorum signed. Every verifier that follows the control store then holds the new set; learners get the
+    link from their relays."""
+    from mesh.control import validator_set as _VS
+    from mesh.wire.status import DynError as _DynError
+
+    ro, store = _validator_set_context(args, 'validator-rotate')
+    conflict = _VS.operator_key_conflict(ro)
+    if conflict:
+        raise SystemExit(f'REFUSED_POLICY: launch_common:validator-rotate: {conflict}')
+    add = None
+    if args.add_pubkey_json:
+        doc = json.loads(Path(args.add_pubkey_json).read_text(encoding='utf-8'))
+        add = (str(doc['validator_id']), bytes.fromhex(str(doc['pubkey'])))
+    op_seed = None
+    if args.operator_seed_file:
+        op_seed = Path(args.operator_seed_file).read_bytes()[:32]
+    elif not args.dry_run:
+        raise SystemExit("REFUSED_SIGNATURE: launch_common:validator-rotate: a rotation is ordered with the operator's key: "
+                         '--operator-seed-file (the key sealed as legacy_trunk_home.halt_resume_pubkey)')
+    urls = [str(u).rstrip('/') for u in (args.validator_url or ()) if str(u).strip()]
+    # The signers of a run that seals TLS answer over the run's TLS only, and under mutual TLS only a caller
+    # that shows the admission coordinator's client leaf: this command dials them as the coordinator does,
+    # with the leaves the ceremony issued (cluster_info.json, tls_pki.admission). A kit without them: plain HTTP.
+    work = Path(args.work_dir).resolve()
+    adm = _admission_tls_from_work(work)
+    signer_tls = None
+    if adm.get('ca') and any(u.startswith('https://') for u in urls):
+        from mesh.control import validator_admission_service as _VAS
+        cli = adm.get('coordinator_client') if isinstance(adm.get('coordinator_client'), dict) else {}
+        signer_tls = _VAS._SignerTLS.build(ca_path=adm['ca'], cert_path=(cli.get('cert_path') or None),
+                                           key_path=(cli.get('key_path') or None), run_object=ro)
+    try:
+        report = _VS.rotate(store, ro, urls, add=add, remove=(args.remove or None), tls_sha256=None,
+                            dry_run=bool(args.dry_run), operator_seed=op_seed, signer_tls=signer_tls)
+    except _DynError as exc:
+        print(f'VALIDATOR_ROTATE_REFUSED {exc.status.name}: {exc}', flush=True)
+        return 2
+    if add is not None and not args.dry_run:
+        report['admission_signer_leaf'] = _issue_admission_leaf_for_new_validator(work, add[0])
+    print('VALIDATOR_ROTATED ' + json.dumps(report, sort_keys=True), flush=True)
+    return 0
+
+
+def _issue_admission_leaf_for_new_validator(work: Path, validator_id: str) -> str:
+    """A validator put in place by a rotation has no TLS leaf of the ceremony, and its admission signer cannot
+    start in a run that seals TLS. Where the run CA's key is on this host (the kit's work directory: a proof
+    run; in production the CA key is where the ceremony left it) the leaf is issued here, with the names of the
+    other signers' leaves, and written beside them in cluster_info.json. Returns what was done, in one word
+    and a reason."""
+    try:
+        ci_path = work / 'cluster_info.json'
+        ci = json.loads(ci_path.read_text(encoding='utf-8'))
+        pki = ci.get('tls_pki') if isinstance(ci, dict) else None
+        adm = pki.get('admission') if isinstance(pki, dict) else None
+        if not (isinstance(adm, dict) and isinstance(adm.get('signers'), dict) and adm['signers']):
+            return 'not_needed: this kit has no admission TLS leaves'
+        if str(validator_id) in adm['signers']:
+            return 'kept: a leaf of this validator exists'
+        ca_key = Path(str(pki.get('ca_key_path') or ''))
+        if not (pki.get('ca_key_path') and ca_key.is_file()):
+            return ('NOT_ISSUED: the run CA key is not on this host; issue a signer leaf for this validator where it '
+                    'is, or its admission signer refuses to start (REFUSED_TLS_REQUIRED)')
+        from cryptography import x509 as _x509
+        from mesh.control.validator_admission_service import signer_cert_name as _signer_cert_name
+        from mesh.runtime.backbone.tls import ROLE_ADMISSION_SIGNER, issue_run_cert
+        model = next(iter(adm['signers'].values()))
+        san = _x509.load_pem_x509_certificate(Path(str(model['cert_path'])).read_bytes()).extensions.get_extension_for_class(
+            _x509.SubjectAlternativeName).value
+        leaf = issue_run_cert(
+            work / 'pki' / 'admission', run_genesis_id=bytes.fromhex(str(pki['run_genesis_id_hex'])),
+            ca_cert_path=pki['ca_cert_path'], ca_key_path=str(ca_key), name=_signer_cert_name(str(validator_id)),
+            role=ROLE_ADMISSION_SIGNER, san_ips=[str(x) for x in san.get_values_for_type(_x509.IPAddress)],
+            san_dns=list(san.get_values_for_type(_x509.DNSName)), is_server=True, is_client=False)
+        adm['signers'][str(validator_id)] = leaf
+        tmp = ci_path.with_suffix('.json.tmp')
+        tmp.write_text(json.dumps(ci, indent=2) + '\n', encoding='utf-8')
+        os.replace(tmp, ci_path)
+        return 'issued'
+    except Exception as exc:  # noqa: BLE001 - the rotation is committed; the leaf is said, not raised
+        return f'NOT_ISSUED: {type(exc).__name__}: {exc}'[:300]
 
 
 def _cmd_admission_coordinator(args) -> int:
@@ -7854,6 +8962,21 @@ def _cmd_admission_coordinator(args) -> int:
     if args.work_dir:
         _propagate_etcd_tls_env_from_work(Path(args.work_dir))
 
+    _adm = _admission_tls_from_work(args.work_dir)
+    _srv = _adm.get('coordinator') if isinstance(_adm.get('coordinator'), dict) else {}
+    _cli = _adm.get('coordinator_client') if isinstance(_adm.get('coordinator_client'), dict) else {}
+    _tls_args = [
+        (_flag, str(Path(str(_val)).resolve()))
+        for _flag, _val in (
+            ('--tls-ca', getattr(args, 'tls_ca', '') or _adm.get('ca') or ''),
+            ('--tls-cert', getattr(args, 'tls_cert', '') or _srv.get('cert_path') or ''),
+            ('--tls-key', getattr(args, 'tls_key', '') or _srv.get('key_path') or ''),
+            ('--tls-client-cert', getattr(args, 'tls_client_cert', '') or _cli.get('cert_path') or ''),
+            ('--tls-client-key', getattr(args, 'tls_client_key', '') or _cli.get('key_path') or ''),
+        )
+        if _val
+    ]
+    _coord_scheme = 'https' if any(f == '--tls-cert' for f, _ in _tls_args) else 'http'
     argv = [
         'coordinator',
         '--bind', str(args.bind),
@@ -7876,7 +8999,7 @@ def _cmd_admission_coordinator(args) -> int:
             (work_p / 'admission_service.json').write_text(
                 json.dumps(
                     {
-                        'coordinator_url': f'http://{args.bind}:{int(args.port)}',
+                        'coordinator_url': f'{_coord_scheme}://{args.bind}:{int(args.port)}',
                         'validator_urls': [str(u).rstrip('/') for u in args.validator_url],
                     },
                     indent=2,
@@ -7904,6 +9027,8 @@ def _cmd_admission_coordinator(args) -> int:
         argv.append('--production')
     if bool(getattr(args, 'allow_legacy_unmarked_run_object', False)):
         argv.append('--allow-legacy-unmarked-run-object')
+    for _flag, _val in _tls_args:
+        argv += [_flag, _val]
     return _VAS.main(argv)
 
 
@@ -7961,6 +9086,10 @@ def _cmd_relay_validator(args) -> int:
     if args.tls_ca:
         argv += ['--tls-ca', str(Path(args.tls_ca).resolve())]
     if int(getattr(args, 'admission_http_port', 0) or 0) > 0:
+        _rv_adm = _admission_tls_from_work(args.work_dir)
+        _rv_leaf = (_rv_adm.get('signers') or {}).get(str(args.validator_id)) if isinstance(_rv_adm.get('signers'), dict) else None
+        if isinstance(_rv_leaf, dict) and _rv_leaf.get('cert_path') and _rv_leaf.get('key_path'):
+            argv += ['--admission-tls-cert', str(_rv_leaf['cert_path']), '--admission-tls-key', str(_rv_leaf['key_path'])]
         argv += ['--admission-http-bind', str(args.admission_http_bind), '--admission-http-port', str(int(args.admission_http_port))]
     if args.testing:
         argv.append('--testing')
@@ -7972,6 +9101,11 @@ def _cmd_relay_validator(args) -> int:
 
 
 _IN_PROCESS_SCRUB_COMMANDS = frozenset({
+    'validator-rotate',
+    'validator-set',
+    'term-floor',
+    'term-signer',
+    'term-status',
     'admission-signer',
     'admission-coordinator',
     'relay-validator',
@@ -8082,6 +9216,9 @@ def _enforce_subcommand_policy_and_flags(args: argparse.Namespace) -> None:
             where=f'launch_common:{cmd}',
             as_system_exit=True,
         )
+        # the sub-command's own TLS clients (control store, probes) are under the sealed pq_kex
+        from mesh.runtime.backbone import tls as _kex_tls
+        _kex_tls.adopt_sealed_pq_kex(ro)
         if allow_legacy:
             _LEGACY_SWITCH_ACCEPTED_RUN_OBJECTS.add(str(ro_path.resolve()))
         if cmd != 'supervisor':
@@ -8168,6 +9305,8 @@ def main(argv=None) -> int:
         return _cmd_trunk_home(args)
     if args.cmd == 'trunk-rebalance':
         return _cmd_trunk_rebalance(args)
+    if args.cmd == 'authorize-reentry':
+        return _cmd_authorize_reentry(args)
     if args.cmd == 'refresh-peers':
         return _cmd_refresh_peers(args)
     if args.cmd == 'canon-server':
@@ -8205,6 +9344,22 @@ def main(argv=None) -> int:
         return _cmd_admission_signer(args)
     if args.cmd == 'admission-coordinator':
         return _cmd_admission_coordinator(args)
+    if args.cmd == 'validator-rotate':
+        return _cmd_validator_rotate(args)
+    if args.cmd == 'validator-set':
+        return _cmd_validator_set(args)
+    if args.cmd == 'term-floor':
+        return _cmd_term_floor(args)
+    if args.cmd == 'term-signer':
+        return _cmd_term_signer(args)
+    if args.cmd == 'term-status':
+        return _cmd_term_status(args)
+    if args.cmd == 'content-key-deal':
+        from mesh.control import content_key_service as _CKS
+        return _CKS.dealer_main(
+            work_dir=args.work_dir, epoch=int(args.epoch), dealer_seed_file=args.dealer_seed_file,
+            admission_url=str(args.admission_url).rstrip('/'), root_pub=args.root_pub, run_object=args.run_object,
+            ca_file=args.tls_ca)
     return _cmd_supervisor(args)
 
 

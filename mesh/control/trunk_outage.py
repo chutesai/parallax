@@ -53,6 +53,21 @@ every learner alike, how a learner lives through an outage of its trunk homes (T
     against the vectors of the published head instead and commits (mesh/control/heads.py
     ``import_snapshot``). Without it the import is refused with ``previous vectors unavailable`` for
     as long as the bytes are missing, which is for good when that relay's disk does not return.
+``heads_journal_resume`` (bool)
+    Relay side. The heads leader journals the head it is about to commit (``head-pending.cbor``) and a
+    relay that starts again resumes that head from the journal. Two things go wrong after a leader that
+    was killed with a journal on its disk, and this key ends both (mesh/control/heads.py):
+    (1) the journal does not hold the policy objects of the head's inputs; without the key the resumed
+    head is committed and then cannot be signed and delivered (``REFUSED_DIGEST: committed join inputs``
+    from the closure check, on every call), the journal is never resolved and that relay refuses every
+    publication it leads, for good. With the key the restored inputs read their policy objects from the
+    journal's own closure (``_sign_and_publish``).
+    (2) a journaled head that was never committed is submitted again however old it is; after an outage
+    of all relays longer than the staleness bound it is stale at birth, every acceptor refuses it
+    (``HEAD_STALE``), and the blackout re-entry record that names the head before it can never be
+    completed: every relay refuses with ``blackout-reentry does not match current durable head`` until
+    another record is issued. With the key such a head is dropped (``HEAD_JOURNAL_STALE_DROPPED``) and a
+    new head is built for the same sequence number (``publish``).
 ``no_progress_exit_s`` (int, 60..86400)
     A training process whose data stream has started and that has completed no training step for
     this long prints ``LEARNER_NO_PROGRESS_EXIT`` and exits non-zero, so that its supervisor ends and
@@ -100,7 +115,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-_BOOLS = ("replay_earlier_terms", "relay_reuse_staged_exports", "heads_orphan_import",
+_BOOLS = ("replay_earlier_terms", "relay_reuse_staged_exports", "heads_orphan_import", "heads_journal_resume",
           "heads_finish_publication_on_stop", "generation_from_records", "start_relay_majority")
 _INTS = {
     "fetch_budget_pct": (100, 10000),

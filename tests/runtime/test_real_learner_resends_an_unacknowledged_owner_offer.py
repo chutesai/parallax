@@ -316,7 +316,7 @@ def _run(tmp_path: Path, monkeypatch, *, hold: bool) -> dict:
             "named": named,
         }
         (tmp_path / "result.json").write_text(json.dumps(out, indent=1, sort_keys=True, default=str), encoding="utf-8")
-        print("FXMAIN8_OWNER_OFFER " + json.dumps(out, sort_keys=True, default=str), flush=True)
+        print("OWNER_OFFER " + json.dumps(out, sort_keys=True, default=str), flush=True)
         return out
     finally:
         for ad in adapters:

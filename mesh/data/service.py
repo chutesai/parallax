@@ -32,8 +32,11 @@ class DataService(ElectedAuthority):
                  native_execution=None, learner_verifier=None,
                  shard_rank_delay_s: float = 0.0, other_shard_held_fn=None, bootstrap_fn=None,
                  shard_acquire_lock=None, other_shard_defer_s: float = 6.0,
-                 shard_balance=None, shard_id=None):
+                 shard_balance=None, shard_id=None, capacity_poll=None):
         self.election = election
+        # Sealed relay_tier_policy.relay_capacity only (mesh.control.relay_capacity.shard_poll); None: nothing.
+        self._capacity_poll = capacity_poll
+        self._occupied_tick = False
         self.ro, self.manifest, self.throughput = run_object, manifest, throughput
         self.clock, self.retention_guard, self.poll_s = clock, retention_guard, poll_s
         self.retention_election = retention_election
@@ -101,6 +104,7 @@ class DataService(ElectedAuthority):
                 self._wake.clear()
                 self._next_fence_poll = 0
             self._idle_tick=False
+            self._occupied_tick = False
             try:
                 if self._stop.is_set():
                     self.authority = None
@@ -135,6 +139,7 @@ class DataService(ElectedAuthority):
                 self._seen_leader = True
                 self._vacant_since = None
                 self.authority = None
+                self._occupied_tick = True
                 return T.Outcome(D.RETRY_NOT_LEADER, detail='data election is occupied')
             if self._dynamic_fleet:
                 heads_state = self._heads_leader_state()
@@ -482,7 +487,24 @@ class DataService(ElectedAuthority):
             # the original cadence and identity; the next tick rechecks all
             # live candidate/lease/fence inputs after this cancellable wait.
             if not self._stop.is_set():
-                self._wake.wait(self.idle_poll_s if self._idle_tick else self.poll_s)
+                self._wake.wait(self._next_wait_s())
+
+    def _next_wait_s(self):
+        base = self.idle_poll_s if self._idle_tick else self.poll_s
+        poll = self._capacity_poll
+        if poll is None:
+            return base
+        # Sealed relay_capacity only. A shard led by another relay: ask again after the sealed time.
+        if self._occupied_tick and poll[0] is not None:
+            return max(base, poll[0])
+        # The leader with work in hand: sleep until the next gated piece of work is due (the fence scan, the
+        # retention pass), at most the sealed time. Not while a hand-over is draining.
+        if (poll[1] is not None and not self._idle_tick and self.lead is not None and self.authority is not None
+                and self._shed_at is None and self.last_outcome is None):
+            now = monotonic()
+            due = [t - now for t in (self._next_fence_poll, self._next_maintenance) if t > now]
+            return max(base, min([poll[1]] + due))
+        return base
 
     def stop(self):
         from mesh.control.services import stop_elected_service

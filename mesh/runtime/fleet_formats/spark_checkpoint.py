@@ -78,6 +78,9 @@ class CheckpointBundle:
     manifest: bytes
     read_chunk: object = None
     read_small_chunks: object = None
+    # A validated export transport (mesh/backends/spark_gb10/export_transport.py), or None: how a
+    # joiner obtains the chunks the export does not store as they are.  Never set for a local checkpoint.
+    transport: object = None
 
     @property
     def digest(self): return ids.sha256(self.manifest)

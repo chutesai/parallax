@@ -92,6 +92,32 @@ def _sketch_sparse_offer(pos: np.ndarray, vals: np.ndarray, *, numel: int, dim: 
     return out
 
 
+def _sketch_sparse_offer_dims(pos: np.ndarray, vals: np.ndarray, *, numel: int, dims) -> list[np.ndarray]:
+    """``[_sketch_sparse_offer(pos, vals, numel=numel, dim=d) for d in dims]``, the same arrays bit for bit,
+    with the position hash and the signed values computed once: they do not depend on ``dim`` (only the
+    bucket, the hash's low bits, does), and every sketch adds the same single precision values in the
+    same order.  A home sketches every offer of a cohort at two or three sizes."""
+    dims = [int(d) for d in dims]
+    p = np.asarray(pos, dtype=np.int64).reshape(-1)
+    v = np.asarray(vals, dtype=np.float32).reshape(-1)
+    out: list = [None] * len(dims)
+    hashed = [i for i, d in enumerate(dims) if numel > d]
+    for i, d in enumerate(dims):
+        if numel <= d:
+            out[i] = _sketch_sparse_offer(p, v, numel=numel, dim=d)
+    if hashed:
+        u = p.astype(np.uint64)
+        h = (u * np.uint64(0x9E3779B97F4A7C15)) ^ (u >> np.uint64(16))
+        h = (h * np.uint64(0xBF58476D1CE4E5B9)) ^ (h >> np.uint64(31))
+        signed = v * np.where((h >> np.uint64(63)) == 0, np.float32(1.0), np.float32(-1.0))
+        for i in hashed:
+            sk = np.zeros(dims[i], dtype=np.float32)
+            if h.size:
+                np.add.at(sk, (h & np.uint64(dims[i] - 1)).astype(np.int64), signed)
+            out[i] = sk
+    return out
+
+
 def _geometric_median(unit_mat: np.ndarray, *, max_iter: int = 12, eps: float = 1e-6) -> np.ndarray:
     """Weiszfeld geometric median of unit vectors (50% breakdown point, immune to sparsity zeros)."""
     # Initialize with coordinate-wise trimmed mean (or mean) so sparse vectors never start at exact 0

@@ -722,8 +722,10 @@ def relay_majority_clock_status(samples, *, sampled: int, max_skew_ms: int = 500
     were asked. A sample is valid when it is well formed and its own uncertainty (half its round trip)
     is within ``max_skew_ms / 2``: a wider one could never pass the bound by itself. One sample counts
     per signer (its shortest round trip). With valid samples of MORE THAN HALF of the sampled relays the
-    reference is their median offset with the largest uncertainty among them; with fewer the status is
-    unmeasured and its error names the counts. Nothing here loosens the bound the caller applies.
+    reference is their median offset; its uncertainty covers the range of offsets the honest samples
+    allow (see the end of the function; the largest uncertainty among them when the samples contradict
+    each other); with fewer the status is unmeasured and its error names the counts. Nothing here
+    loosens the bound the caller applies.
 
     The median of an even number of samples is the one of the two middle samples that lies farther from
     zero, not their mean: the mean of an honest and a lying sample can be anywhere, while a reference
@@ -769,8 +771,24 @@ def relay_majority_clock_status(samples, *, sampled: int, max_skew_ms: int = 500
     else:
         low, high = usable[count // 2 - 1][0], usable[count // 2][0]
         offset = low if abs(low) > abs(high) else high
-    return RelayMajorityClockStatus(offset, True, RELAY_CLOCK_SOURCE, None, max(u for _o, u in usable),
-                                    count, sampled, needed)
+    uncertainty = max(u for _o, u in usable)
+    # The largest uncertainty among the valid samples is the uncertainty of the slowest relay: one relay
+    # that holds its answer back for just under the bound kept out a learner whose other relays answered
+    # in milliseconds. What the samples say together is narrower. Each sample is an interval that holds
+    # the true offset when its relay is honest (offset - uncertainty .. offset + uncertainty). The relays
+    # that lie or do not answer are together fewer than half of the sampled (the rule's premise), so at
+    # most `count - needed` of the valid samples lie: the true offset is at most the upper end of every
+    # honest sample, hence at most the (liars + 1)-th smallest upper end, and at least the (liars + 1)-th
+    # largest lower end. When those two ends are in order, the uncertainty is what the median offset
+    # needs to cover them: never more than the largest uncertainty (so no learner admitted before is
+    # refused), and the true offset is inside. When they are not in order the samples contradict the
+    # premise and the largest uncertainty stands. The offset is the median as before.
+    liars = count - needed
+    upper = sorted(o + u for o, u in usable)[liars]
+    lower = sorted((o - u for o, u in usable), reverse=True)[liars]
+    if lower <= upper:
+        uncertainty = min(uncertainty, max(1.0, upper - offset, offset - lower))
+    return RelayMajorityClockStatus(offset, True, RELAY_CLOCK_SOURCE, None, uncertainty, count, sampled, needed)
 
 
 def clock_measured_off(status: ClockStatus, max_skew_ms: int) -> bool:

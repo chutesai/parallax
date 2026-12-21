@@ -513,6 +513,11 @@ def head_source_key_included(
         from . import open_admission as _OA_h
         if _OA_h.is_enabled(policy):
             return True
+    if domain == "members" and key.startswith("validator-set-link/"):
+        # the validator set links of a run that seals rotation: every judge of the admission log's
+        # head needs them beside it (absent the sealed key: not a row of any cut, as before)
+        from . import validator_set as _VS_h
+        return _VS_h.cut_exports(policy, domain, key)
     if grant_shard_counters_source_included(policy, domain, key):
         return True
     from . import learner_tier as _LT
@@ -834,12 +839,17 @@ def _range_prefix_excluding(
     page: int,
     keys_only: bool = True,
     batched: bool = False,
+    spans_out: list | None = None,
 ) -> list[Row]:
     """Scan ``prefix`` excluding lexicographically ordered subprefixes in O(1) extra RPCs.
 
     ``batched`` (sealed ``relay_tier_policy.head_sections.batched_inventory``, pinned revision only): the
     ranges between the excluded subprefixes are read in one read-only transaction instead of one request
     each; the rows are the same rows in the same order.
+
+    ``spans_out`` (with ``batched``; sealed ``relay_tier_policy.wide_area.head_reads_together``): the
+    ranges are not read here but appended to this list and nothing is returned: the caller reads the
+    ranges of every partition in one request (``_read_inventory_together``).
     """
     base_b = prefix.encode()
     end_b = prefix_end(base_b)
@@ -861,6 +871,9 @@ def _range_prefix_excluding(
                 cur = ex_end
         if cur < end_b:
             spans.append((cur, end_b))
+        if spans_out is not None:
+            spans_out.extend(spans)
+            return out
         for rows in store.ranges_bounded(spans, revision=revision, page=page, keys_only=keys_only, max_ops=64):
             out.extend(rows)
         return out
@@ -1448,6 +1461,21 @@ def _physical_source_rows(store, run_id, parts, revision):
                 raise
 
 
+def _read_inventory_together(store, inventory, spans, placed, cut):
+    """The key ranges of every partition in one request per 64 ranges at revision ``cut``; each partition's
+    rows go where its own request would have put them."""
+    read = store.ranges_bounded(spans, revision=cut, page=_KEYS_ONLY_PAGE, keys_only=True, max_ops=64)
+    out: list[Row] = []
+    taken = 0
+    for position, first, count in placed:
+        out.extend(inventory[taken:position])
+        taken = position
+        for rows in read[first:first + count]:
+            out.extend(rows)
+    out.extend(inventory[taken:])
+    return out
+
+
 def _physical_source_rows_once(store, run_id, parts, revision):
     root = f"/{run_id}/"
     partitions = {(p.domain, p.partition): p for p in parts}
@@ -1481,7 +1509,19 @@ def _physical_source_rows_once(store, run_id, parts, revision):
             p for p in _LIGHT_HEAD_EXCLUDED_MEMBERS if p not in ("part/", "sess/", "pterm/")
         )
         inventory: list[Row] = []
+        # Sealed relay_tier_policy.wide_area.head_reads_together (with batched_inventory): the key ranges of
+        # ALL partitions are read in one read-only transaction per 64 ranges at the pinned revision, instead
+        # of one per partition. The rows are the same rows; they are put in the inventory in the same
+        # order (partition by partition), after the loop.
+        from . import wide_area as _WAREA
+        together: list | None = (
+            [] if batched_inventory and cut and hasattr(store, "ranges_bounded")
+            and _WAREA.value(policy, "head_reads_together") else None)
+        together_at: list[tuple[int, int, int]] = []        # (position in the inventory, first range, ranges)
         for p in parts:
+            _before = len(together) if together is not None else 0
+            if together is not None:
+                together_at.append((len(inventory), _before, 0))
             if p.domain == "services":
                 excl_s = (
                     ("heads/delivery/", "replay/archive/", *(proj_excl_for_owners if founding_owners else _LIGHT_HEAD_EXCLUDED_PROJ))
@@ -1497,6 +1537,7 @@ def _physical_source_rows_once(store, run_id, parts, revision):
                         page=_KEYS_ONLY_PAGE,
                         keys_only=True,
                         batched=batched_inventory,
+                        spans_out=together,
                     )
                 )
             elif p.domain == "ownership" and light_heads:
@@ -1509,6 +1550,7 @@ def _physical_source_rows_once(store, run_id, parts, revision):
                         page=_KEYS_ONLY_PAGE,
                         keys_only=True,
                         batched=batched_inventory,
+                        spans_out=together,
                     )
                 )
             elif p.domain == "placement" and light_heads:
@@ -1521,6 +1563,7 @@ def _physical_source_rows_once(store, run_id, parts, revision):
                         page=_KEYS_ONLY_PAGE,
                         keys_only=True,
                         batched=batched_inventory,
+                        spans_out=together,
                     )
                 )
             elif p.domain == "grants" and (learner_tier_on or light_heads):
@@ -1538,6 +1581,7 @@ def _physical_source_rows_once(store, run_id, parts, revision):
                         page=_KEYS_ONLY_PAGE,
                         keys_only=True,
                         batched=batched_inventory,
+                        spans_out=together,
                     )
                 )
             elif p.domain == "members" and (learner_tier_on or light_heads):
@@ -1556,6 +1600,7 @@ def _physical_source_rows_once(store, run_id, parts, revision):
                         page=_KEYS_ONLY_PAGE,
                         keys_only=True,
                         batched=batched_inventory,
+                        spans_out=together,
                     )
                 )
             elif p.domain == "grants" and legacy_grants:
@@ -1571,8 +1616,11 @@ def _physical_source_rows_once(store, run_id, parts, revision):
                         page=_KEYS_ONLY_PAGE,
                         keys_only=True,
                         batched=batched_inventory,
+                        spans_out=together,
                     )
                 )
+            elif together is not None:
+                together.append((p.prefix.encode(), prefix_end(p.prefix.encode())))
             else:
                 prows, pactual = store.range_prefix(
                     p.prefix, revision=cut, page=_KEYS_ONLY_PAGE, keys_only=True
@@ -1580,6 +1628,10 @@ def _physical_source_rows_once(store, run_id, parts, revision):
                 if pactual != cut:
                     raise DynError(DynStatus.REFUSED_RECEIPT, "snapshot partition inventory revision differs")
                 inventory.extend(prows)
+            if together is not None:
+                together_at[-1] = (together_at[-1][0], _before, len(together) - _before)
+        if together:
+            inventory = _read_inventory_together(store, inventory, together, together_at, cut)
     else:
         # Header revision of the first page pins this inventory and every value
         # read below. Even an independent re-export at an old revision must go
@@ -2129,6 +2181,35 @@ DOC_SOURCE['canon-manifest']=('services','0')
 PRUNE_BATCH = 4           # bodies per T-43.F/G conjunction (3 rows x (2 compares + delete) each, under max_txn_ops)
 
 
+class _JournalObjects:
+    """Sealed ``legacy_trunk_home.outage.heads_journal_resume`` only: the policy objects of head inputs that
+    were restored from the publisher's journal. The journal keeps the four signed documents of the inputs and
+    the COMPLETE closure of the head (every dependency's bytes, staged before the head was submitted) and not
+    the inputs' ``policy_objects`` map; this reads an object from that closure, then from the sink the closure
+    was staged in. Read-only, by content id: every reader checks the bytes against the id it asked for."""
+
+    def __init__(self, closure: dict, sink):
+        self._closure, self._sink = closure, sink
+
+    def get(self, cid, default=None):
+        raw = self._closure.get(cid)
+        if raw is None:
+            raw = self._sink.get(cid)
+        return default if raw is None or ids.cid(raw) != cid else raw
+
+    def __contains__(self, cid) -> bool:
+        return self.get(cid) is not None
+
+    def __getitem__(self, cid):
+        raw = self.get(cid)
+        if raw is None:
+            raise KeyError(cid)
+        return raw
+
+    def __bool__(self) -> bool:
+        return True
+
+
 @dataclass
 class HeadInputs:
     """Signed documents a head cites (each provided by its owning service)."""
@@ -2192,8 +2273,13 @@ class HeadService:
                  sink: BlobSink, cluster_id: str, identities: dict, lineage_generation: int = 0,
                  live_window: int = 256, max_skew_ms: int = 5_000, state_path: str | os.PathLike | None = None,
                  cluster_genesis: dict, supported_run_versions=(1,), root_pubkey=None, source_router=None,
-                 relay_delivery=False, source_authority=None, head_sections=None):
+                 relay_delivery=False, source_authority=None, head_sections=None, store_recovery=None):
         self.relay_delivery = relay_delivery
+        # The verified run object when it seals relay_tier_policy.store_recovery, else None (then nothing below
+        # is entered). With it, the first head after the operator's store restore statement takes the
+        # sequence the statement leaves free (store_recovery.resume_seq): no sequence the statement declares
+        # lost is ever used again.
+        self.store_recovery = store_recovery
         # Sealed relay_tier_policy.head_sections (head_sections.settings) or None. With it, a head whose
         # predecessor this process delivered carries only what changed since (head_sections.build).
         self.head_sections = head_sections
@@ -2297,6 +2383,11 @@ class HeadService:
             raise T.Refuse(DynStatus.REFUSED_BINDING, "etcd cluster id differs from the VoterList")
         from .quorum import map_members
         try:
+            # sealed relay_tier_policy.store_recovery.standby_peer_urls only (self.store_recovery is the relay's
+            # verified run object when it seals the block, else None): the one non-voting standby member is
+            # set aside (refused if it votes); unsealed the list is unchanged
+            from . import store_recovery as _store_recovery
+            members = _store_recovery.without_sealed_standby(self.store_recovery, members)
             mapping = map_members(self.identities, members)        # exact bijection member <-> identity
         except DynError as e:
             raise T.Refuse(e.status, str(e)) from None
@@ -2594,6 +2685,46 @@ class HeadService:
                 sealed is not None and win["retained_window"] != sealed):
             raise T.Refuse(DynStatus.REFUSED_STATE, "heads floor/window retained_window differs from the sealed RunObject")
 
+    # -- sealed relay_tier_policy.store_recovery: the sequence after an operator's store restore ----------
+    def _store_restore_statement(self, row, cur: dict | None) -> dict | None:
+        """The verified statement in ``row`` when it names exactly the committed head ``cur`` as the restored
+        head and gives sequences up; else None (no statement, another head, nothing lost: the next
+        sequence is the ordinary one)."""
+        if self.store_recovery is None or row is None or cur is None:
+            return None
+        from . import store_recovery as _SR
+        try:
+            p = _SR.verify_statement(self.store_recovery, row.value)
+        except DynError:
+            return None
+        if p["etcd_cluster_id"] != format(self.store.cluster_id or 0, "x"):
+            return None
+        if (p["restored_head_seq"] != cur["seq"] or p["restored_head_body_cid"] != cur["body_cid"]
+                or p["restored_head_body_digest"] != cur["body_digest"]):
+            return None
+        return p if _SR.resume_seq(p) > cur["seq"] + 1 else None
+
+    def store_restore_resume_seq(self, cur_row=None) -> int | None:
+        """For the caller that prepares the inputs (the voter list carries the head's sequence): the sequence
+        the next head must take under a store restore statement, or None for the ordinary next one."""
+        if self.store_recovery is None:
+            return None
+        from . import store_recovery as _SR
+        if cur_row is None:
+            cur_row, _ = self.store.get(self.p.key("heads/current"))
+        if cur_row is None:
+            return None
+        row, _ = self.store.get(self.p.key(_SR.STATEMENT_KEY))
+        p = self._store_restore_statement(row, S.HEADS_CURRENT.decode(cur_row.value))
+        return None if p is None else _SR.resume_seq(p)
+
+    def _declared_lost(self, seq: int) -> bool:
+        """True when ``seq`` is a sequence a logged, verified store restore statement gave up."""
+        if self.store_recovery is None:
+            return False
+        from . import store_recovery as _SR
+        return _SR.declared_lost(self.store, self.p, self.store_recovery, seq)
+
     def _reads(self, seq_hint: int | None) -> list[str]:
         r = ["heads/current", "snapshot/current", "policy", "cluster/membership", "heads/floor", "heads/window",
              "heads/retained", "replay/index/heads", "quorum-active"]
@@ -2617,6 +2748,19 @@ class HeadService:
             raise T.Refuse(DynStatus.REFUSED_STATE, "heads floor/window/policy missing (genesis not installed)")
         self._check_windows(floor, win)
         seq = (c["seq"] + 1) if c else 1
+        if self.store_recovery is not None and c is not None:
+            from . import store_recovery as _SR
+            restore = self._store_restore_statement(r.get(_SR.STATEMENT_KEY), c)
+            if r.get(_SR.PENDING_KEY) is not None:
+                # the restore tool's marker: a restored store publishes nothing until the operator's
+                # statement is in (the statement's own transaction takes the marker out)
+                raise T.Refuse(DynStatus.REFUSED_STATE,
+                               "the control store was restored (store-restore/pending): no head until the operator's "
+                               "store restore statement")
+            if restore is not None:
+                seq = _SR.resume_seq(restore)
+                if self.p.key(f"heads/{seq}") not in r.rows:
+                    raise T.Refuse(DynStatus.REFUSED_PREDECESSOR, "store restore statement moved during the read; rebuild")
         if r.get(f"heads/{seq}") is not None:
             raise T.Refuse(DynStatus.REFUSED_PREDECESSOR, f"heads/{seq} exists without heads/current")
         if seq < floor["seq"]:
@@ -2798,6 +2942,45 @@ class HeadService:
             if self.state_path is not None and self.state_path.exists():
                 self.state_path.unlink()
 
+    def drop_superseded_journal(self) -> int | None:
+        """Sealed ``legacy_trunk_home.outage.heads_journal_resume`` only (the caller reads the key; nothing
+        else calls this). Called by a relay that leads ``services/heads`` before it acts on its journal.
+
+        The journal (``head-pending.cbor``: a head about to be committed, or a committed head not yet
+        acknowledged) is read when this relay first publishes after its start, which can be long after it was
+        written: the relay was killed around the commit of head N, came back, and another relay led and
+        committed N+1 meanwhile. Acting on that journal then means signing and adopting head N under a
+        committed N+1: this relay's own acceptor, which follows the store, refuses it
+        (``SEQ_REGRESSION``: the CRL of N under the CRL of the accepted head; before that head is past the
+        staleness bound nothing acknowledges the journal), once every turn, and the leader publishes nothing.
+
+        One linearizable read of ``heads/current`` (a store that cannot be read: nothing is done, the journal
+        is handled as before). When the committed sequence is ABOVE the journal's, the
+        journal is removed and nothing of it is signed, delivered or proposed: head N, if it was committed,
+        is in the store with its delivery, and the committed head that follows it was built on it. When the
+        committed sequence equals the journal's (the journal's head may be the committed one and is then
+        finished as before) or is below it (the journal's head is the next one to propose), nothing is done.
+        Returns the committed sequence when the journal was dropped, else None."""
+        journal = self._completed if self._completed is not None else self._pending
+        if journal is None:
+            return None
+        try:
+            row, _ = self.store.get(self.p.key("heads/current"))
+        except (StoreUnavailable, StoreError):
+            return None
+        if row is None:
+            return None
+        committed = int(S.HEADS_CURRENT.decode(row.value)["seq"])
+        if committed <= int(journal["seq"]):
+            return None
+        log.warning("HEAD_JOURNAL_SUPERSEDED_DROPPED seq=%d committed_seq=%d kind=%s: the journal's head is below "
+                    "the committed head; nothing of it is signed or proposed, a new head is built",
+                    int(journal["seq"]), committed, "completed" if self._completed is not None else "pending")
+        self._save_pending(None)          # removes the journal file first: if that fails, nothing is forgotten
+        self._completed = None
+        self._delivered = None
+        return committed
+
     def _load_pending(self) -> None:
         if self.state_path is None or not self.state_path.exists():
             return
@@ -2844,7 +3027,7 @@ class HeadService:
             tx.policy(r.get("policy"), supported_versions=self.run_schemas.schemas)
             for k in ("heads/current", "snapshot/current", "cluster/membership", "heads/floor", "heads/window",
                       "heads/retained", "quorum-active",
-                      *[x for x in reads if x.startswith(("cluster/member-added/", "quorum-change/"))]):
+                      *[x for x in reads if x.startswith(("cluster/member-added/", "quorum-change/", "store-restore/"))]):
                 tx.row(k, r.get(k))
             # B3.3.5: HeadsFloor.closure_digest covers the retained body CIDs (+ succession chain: none in
             # Stage 1 without T-54); the retained list rides in heads/retained, both updated atomically.
@@ -3019,6 +3202,18 @@ class HeadService:
                 return self._finish_receipt(rec, now.revision, pend, inputs)
             if any(not self._same_row(now.get(k), pend["r0"].get(k)) for k in pend["reads"]):
                 self._save_pending(None)          # the pinned conjunction can no longer succeed
+            elif self._journal_head_is_stale(pend, now_ms):
+                # Sealed outage.heads_journal_resume only. No receipt: the journaled head was never committed.
+                # Its body carries the time it was built at; committed now it is stale at birth, every
+                # acceptor (this relay's own included) refuses it with HEAD_STALE, and a blackout re-entry
+                # record that names the head before it can then never be completed. A new head is built for
+                # the same sequence number below; its transaction compares the same rows.
+                log.warning("HEAD_JOURNAL_STALE_DROPPED seq=%d: the journaled head was not committed and is past "
+                            "the staleness bound; a new head is built", pend["seq"])
+                self._save_pending(None)
+                # not with THESE inputs: the caller resumed a journal and passed the journal's own
+                return (T.Outcome(DynStatus.RETRY_UNAVAILABLE, detail="stale journaled head dropped; publish again"),
+                        None, None)
             else:
                 return self._submit(guard, pend, inputs)   # identical request; only E is current
         for _ in range(max(1, attempts)):
@@ -3030,6 +3225,12 @@ class HeadService:
                 m = S.CLUSTER_MEMBERSHIP.decode(mrow.value)
                 members = m["voter_ids"] + m["learner_ids"]
             reads = self._reads(hint) + [f"cluster/member-added/{p.hex()}" for p in members]
+            if self.store_recovery is not None:
+                from . import store_recovery as _SR
+                reads += [_SR.STATEMENT_KEY, _SR.PENDING_KEY]     # compared in the head transaction (see _builder)
+                resume = self.store_restore_resume_seq(cur_row)
+                if resume is not None:
+                    reads.append(f"heads/{resume}")
             arow, _ = self.store.get(self.p.key("quorum-active"))
             if arow is not None:
                 reads.append(f"quorum-change/{arow.value.decode()}")
@@ -3053,6 +3254,15 @@ class HeadService:
                 continue
             return res
         return T.Outcome(DynStatus.RETRY_UNAVAILABLE, detail="inputs kept moving"), None, None
+
+    def _journal_head_is_stale(self, pend: dict, now_ms: int) -> bool:
+        """Sealed ``legacy_trunk_home.outage.heads_journal_resume`` only (False without it): the pending
+        head's own time is older than the run's staleness bound less the allowed clock skew."""
+        ro = self.run_schemas.decode(envelope.open_envelope(pend["inputs"].run_object_env)["body"])
+        if not _trunk_outage.sealed_true(ro, "heads_journal_resume"):
+            return False
+        built_ms = int(S.CONTROL_HEAD.decode(pend["h"]["body_bytes"])["time_unix_ms"])
+        return int(now_ms) - built_ms > int(ro["timing"]["T_stale"]) - int(self.max_skew_ms)
 
     def _closure_of(self, pend: dict) -> dict[bytes, bytes]:
         """Every blob of the pending head's closure, read from the sink (import_snapshot stored the export)."""
@@ -3148,6 +3358,14 @@ class HeadService:
             need = [hb[f] for f in S.SNAPSHOT_FIELDS] + [hb["head_bundle_cid"], b["snapshot_cid"],
                                                            b["source_vector_cid"], b["dependency_vector_cid"]]
             ro = self.run_schemas.decode(envelope.open_envelope(inputs.run_object_env)["body"])
+            if (not inputs.policy_objects and pend.get("closure")
+                    and _trunk_outage.sealed_true(ro, "heads_journal_resume")):
+                # Sealed outage.heads_journal_resume only. These inputs were restored from the journal of a
+                # previous incarnation (_load_pending), which does not keep their policy objects: without them
+                # dependencies() cannot read the run's native exports and refuses REFUSED_DIGEST on every
+                # call, after the head has been committed, so the journal is never resolved and this relay
+                # can never publish again. The objects are in the journal's closure.
+                inputs = replace(inputs, policy_objects=_JournalObjects(pend["closure"], self.sink))
             need += [cid for cid, _ in inputs.dependencies()]
             if 'cluster_geneses_cid' in ro:
                 fence_bytes = self.sink.get(hb['fence_snapshot_cid'])
@@ -3209,8 +3427,18 @@ class HeadService:
             tx.policy(r.get("policy"), supported_versions=self.run_schemas.schemas)
             for key in ("heads/current", "heads/floor", "heads/window", "heads/retained"):
                 tx.row(key, r.get(key))
-            for i, s_ in enumerate(pruned):
+            i = -1
+            for s_ in pruned:
                 body = r.get(f"heads/{s_}")
+                if body is None and self._declared_lost(s_):
+                    # sealed relay_tier_policy.store_recovery: a sequence the operator's store restore
+                    # statement gave up was never committed in this store; it holds no place in the
+                    # retained list and nothing is deleted for it
+                    for key in (f"heads/{s_}", f"heads/bundle/{s_}", f"root/head/{s_}"):
+                        tx.absent(key)
+                    k -= 1
+                    continue
+                i += 1
                 if body is None or ids.cid(body.value) != retained[i]:
                     raise T.Refuse(DynStatus.REFUSED_STATE, f"heads/{s_} is not the retained body")
                 for key in (f"heads/{s_}", f"heads/bundle/{s_}", f"root/head/{s_}"):

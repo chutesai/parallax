@@ -68,7 +68,7 @@ def test_without_the_rule_the_replay_is_the_four_bit_publication_as_before():
 
 
 def test_the_replay_follows_the_bounded_remainder_parameters():
-    """lane-bw3: outliers published exactly and the remainder cap, in the checker's own arithmetic, against the
+    """an internal lane: outliers published exactly and the remainder cap, in the checker's own arithmetic, against the
     home's ``build`` and ``cap_remainder``. A version with no admitted offer has a zero step: the remainder
     may then keep at most the sealed share of its norm (keep 128/256 here), version after version."""
     from mesh.runtime.trunk_syncer.merge import f64_norm

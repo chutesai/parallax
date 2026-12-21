@@ -13,8 +13,14 @@ from mesh.wire import cbor, ids
 from mesh.wire.status import DynStatus as D
 
 
+# The one join transport feature that applies to the Mac export: an expert row's int8 codes are not
+# stored, they are its pair stream decoded (mesh/runtime/fleet_formats/ternary_chunk.py).
+MLX_CODES_FEATURE = 'bank-copy-derived'
+MLX_CODES_RULE = 'expert-codes-from-pair8-v1'
+
+
 def spark(writer, *, bindings, checkpoint, authority, run, recipe, documents, rates, bookkeeping,
-          common_recipe=None, owner_state=None):
+          common_recipe=None, owner_state=None, join_transport=()):
     from mesh.backends.spark_gb10 import LearnerBindings, CheckpointAuthority
     from mesh.backends.spark_gb10.checkpoint import CheckpointBundle, LogicalBankCheckpoint, REF
     from mesh.backends.spark_gb10.tensors import snapshot_tree
@@ -60,7 +66,18 @@ def spark(writer, *, bindings, checkpoint, authority, run, recipe, documents, ra
                 for child in value.values():chunks(child)
         elif type(value) in (list,tuple,set):
             for child in value:chunks(child)
-    chunks(unpack(checkpoint.manifest))
+    transport = None
+    if join_transport:
+        # Sealed model.join_transport: derived tensors are not stored, bank chunks are stored encoded.
+        from mesh.backends.spark_gb10 import checkpoint as _ckpt, export_transport as _transport
+        import json as _json
+        transport, _counts = _transport.publish(unpack(checkpoint.manifest)['state'], tuple(join_transport),
+            get_chunk=checkpoint.get, add_payload=lambda raw: writer.add(raw)[len(ids.CID_PREFIX):].hex(),
+            tree=_ckpt._tree, decode=_ckpt._decode)
+        print('EXPORT_JOIN_TRANSPORT ' + _json.dumps(dict(_counts, features='+'.join(join_transport)),
+                                                    sort_keys=True), flush=True)
+    else:
+        chunks(unpack(checkpoint.manifest))
     initializer = dict(v=1,run=S.binding_of(run),composer_id=coordinator.composer_id,
         membership_epoch=bindings.numerics.bridge.membership_epoch,accumulation=bindings.accumulation,
         model_specs={n:(s.dtype,s.shape,s.axes) for n,s in authority.model_specs.items()},
@@ -72,14 +89,37 @@ def spark(writer, *, bindings, checkpoint, authority, run, recipe, documents, ra
     descriptor = dict(kind='spark-main-v1',initializer=writer.value(initializer),recipe=writer.value(recipe),
         checkpoint=writer.add(checkpoint.manifest),documents=writer.value(documents),
         rates=writer.value(rates),bookkeeping=writer.value(bookkeeping))
+    if transport is not None:
+        descriptor['transport'] = writer.value(transport)
     if owner_state is not None:
         from mesh.runtime.fleet_native_initial import export_owner
         descriptor.update(kind='spark-main-v2',owner_state=export_owner(writer,owner_state,run=run))
     return descriptor
 
 
+def _codes_reference(writer, tensor, pair_stream):
+    """The reference a stored tensor would have (same chunking, same content ids) without storing it.
+
+    Sealed model.join_transport with bank-copy-derived: the int8 codes of an expert row are the
+    row's own pair stream decoded, so the export keeps their content ids and not their bytes.  The
+    reference is written only after decoding the pair stream here and finding it equal.
+    """
+    from mesh.runtime.fleet_formats import ternary_chunk
+    from mesh.runtime.fleet_formats.tensors import TensorBytes, pack
+    require(type(tensor) is TensorBytes and tensor.dtype == 'int8' and type(pair_stream) is bytes,
+        D.REFUSED_DIGEST, 'expert codes are not the decoded pair stream')
+    try:
+        decoded = ternary_chunk.pair_stream_to_int8(pair_stream, len(tensor.data))
+    except ternary_chunk.TernaryChunkError:
+        decoded = None
+    require(decoded == bytes(tensor.data), D.REFUSED_DIGEST, 'expert codes are not the decoded pair stream')
+    chunks = tuple(ids.cid(pack(TensorBytes('int8', (len(part),), part)))
+        for i in range(0, len(tensor.data), 4 << 20) for part in (tensor.data[i:i+(4 << 20)],))
+    return {'__native_tensor_v1__': dict(dtype=tensor.dtype, shape=tensor.shape, chunks=chunks)}
+
+
 def mlx(writer, *, export, documents, rates, bookkeeping, capture_array,common_recipe=None,
-        owner_state=None,run=None):
+        owner_state=None,run=None,join_transport=()):
     from mesh.participant.backends.mlx_model import CanonicalExport
     from mesh.participant.backends.mlx_native import frozen
     from mesh.runtime.fleet_formats.tensors import TensorBytes
@@ -108,10 +148,20 @@ def mlx(writer, *, export, documents, rates, bookkeeping, capture_array,common_r
         for key in sorted(export.identities):
             row = export.read_expert(*key)
             require(row.identity == export.identities[key] and row.checksum == export.checksums[key],D.REFUSED_DIGEST)
+            if derive_codes:
+                require(set(row.codes) == set(row.pair8) == {'up', 'down'}, D.REFUSED_BINDING)
+                codes = {direction: _codes_reference(writer, row.codes[direction], row.pair8[direction])
+                    for direction in row.codes}
+                derived_codes[0] += sum(len(t.data) for t in row.codes.values())
+                metadata = writer.tree(dict(identity=asdict(row.identity),checksum=row.checksum,
+                    pair8=row.pair8,scales=row.scales,factors=row.factors,carry=row.carry),inline_bytes=1024)
+                yield key, dict(metadata, codes=codes)
+                continue
             yield key, writer.tree(dict(identity=asdict(row.identity),checksum=row.checksum,
                 codes=row.codes,pair8=row.pair8,scales=row.scales,factors=row.factors,carry=row.carry),
                 inline_bytes=1024)
 
+    derive_codes, derived_codes = MLX_CODES_FEATURE in tuple(join_transport), [0]
     experts = publish(writer, expert_rows())
     def warm_tree(value):
         if type(value) is dict:return {k:warm_tree(v) for k,v in value.items()}
@@ -126,6 +176,10 @@ def mlx(writer, *, export, documents, rates, bookkeeping, capture_array,common_r
         tensors=writer.value(tensors),experts=experts,
         optimizer=writer.value(writer.tree(warm_tree(optimizer))),documents=writer.value(documents),
         rates=writer.value(rates),bookkeeping=writer.value(bookkeeping))
+    if derive_codes:
+        descriptor['transport'] = writer.value(dict(v=1, features=(MLX_CODES_FEATURE,),
+            derived=(dict(rule=MLX_CODES_RULE),), encoded={}))
+        print(f'EXPORT_JOIN_TRANSPORT mlx derived_code_bytes={derived_codes[0]} rule={MLX_CODES_RULE}', flush=True)
     if owner_state is not None:
         from mesh.runtime.fleet_native_initial import export_owner
         descriptor.update(kind='mlx-main-v2',owner_state=export_owner(writer,owner_state,run=run))

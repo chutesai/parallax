@@ -32,6 +32,7 @@ from pathlib import Path
 
 from mesh.control import schema as S
 from mesh.discovery import DiscoveryClient
+from mesh.discovery.admitted import AdmittedPusher
 from mesh.discovery.bootstrap import (
     BootstrapError, DEFAULT_DEADLINE_MS, DocCheck, PeerCache,
     sidecar_flags, validate_source_doc,
@@ -933,8 +934,15 @@ def _spawn_darwin(command, stream, cwd, env):
         )
         os.close(writer)
         writer = -1
-        readable, _, _ = select.select([reader], [], [], 10.0)
-        if not readable or os.read(reader, 1) != b"1":
+        # The helper is an interpreter start: ten seconds of wall clock were not enough on a busy
+        # host. Liveness only: a helper that has exited closes the pipe and ends the wait at once.
+        end = time.monotonic() + SIDECAR_READY_WAIT_S
+        readable = []
+        while not readable and time.monotonic() < end:
+            readable, _, _ = select.select([reader], [], [], 0.5)
+        if not readable:
+            raise DynError(D.RETRY_UNAVAILABLE, "pxp2p session setup: no answer from the helper")
+        if os.read(reader, 1) != b"1":
             raise DynError(D.REFUSED_STATE, "pxp2p session setup failed")
         return proc
     except BaseException:
@@ -973,6 +981,14 @@ def _alive(pid):
     except PermissionError:
         return True
     return True
+
+
+# How long a started sidecar may take to write its ready file, and then to serve its first checked
+# head. Liveness bounds only: a child that exits is seen at once (its own named status is raised),
+# and cancellation ends the wait. They were 20 s and 25 s of wall clock, which a busy host exceeds
+# while the sidecar's schema adapter is still starting; they now match that adapter's own bound.
+SIDECAR_READY_WAIT_S = 300.0
+SIDECAR_SERVING_WAIT_S = 300.0
 
 
 class _VolumeHead:
@@ -1025,6 +1041,12 @@ class RelaySidecar:
         self.behind_since_mono = None
         self.behind_waits = 0
         self._behind_logged_mono = None
+        # Sealed relay_tier_policy.sidecar_admission_gate only: the child is started with
+        # `--admission-gate on` and this relay pushes it the verified admitted node keys
+        # (`admitted_source`, set by launch_relay). Key absent: no flag, no push, base behaviour.
+        self.admission_gate = False
+        self.admitted_source = None
+        self.admitted_pusher = None
 
     @property
     def pid(self):
@@ -1177,6 +1199,7 @@ class RelaySidecar:
             RUST_LOG="off",
         )
         max_conns = None
+        admission_gate = False
         ro_path = self.spec.run_dir / "run-object.cbor"
         if ro_path.is_file():
             try:
@@ -1187,8 +1210,10 @@ class RelaySidecar:
                         max_conns = int(pol["sidecar_max_connections"])
                     elif pol.get("classed_admission") is True:
                         max_conns = 4096
+                    admission_gate = pol.get("sidecar_admission_gate") is True
             except Exception:
                 max_conns = None
+        self.admission_gate = admission_gate
         if max_conns is not None:
             env["PARALLAX_P2P_MAX_CONNECTIONS"] = str(max_conns)
             try:
@@ -1226,6 +1251,8 @@ class RelaySidecar:
                 str(self.state_dir / "ready.json"),
                 *flags,
                 "--bootstrap-run-id", self.binding["run_id"],
+                # Only from the sealed run object, never from the environment.
+                *(("--admission-gate", "on") if admission_gate else ()),
             ],
             log=self.state_dir / "process.log",
             cwd=REPO,
@@ -1234,7 +1261,7 @@ class RelaySidecar:
         self.proc.attachment_log = self.state_dir / "process.log"
         self._write_pid()
         try:
-            ready = self._wait_file(self._ready, 20)
+            ready = self._wait_file(self._ready, SIDECAR_READY_WAIT_S)
             api = str(ready.get("api", ""))
             if (ready.get("listen") != self.bind_listen
                     or ready.get("peer_id") != _b58(self.peer_id)):
@@ -1249,7 +1276,7 @@ class RelaySidecar:
             self.api = api
             # One relay is serving before other operators exist. Diversity adoption
             # can stay false until those relays dial; the signed head is still published.
-            served = self._wait_file(self._serving, 25)
+            served = self._wait_file(self._serving, SIDECAR_SERVING_WAIT_S)
             self._published_pointer = served.pointer
             body = S.CONTROL_HEAD.decode(envelope.open_envelope(served.head)["body"])
             self._commit_floor(body["seq"], ids.cid(served.head))
@@ -1257,6 +1284,10 @@ class RelaySidecar:
                 target=self._publish_loop, name="relay-sidecar-publisher", daemon=True
             )
             self._thread.start()
+            if self.admission_gate and callable(self.admitted_source):
+                # Without a source nothing is pushed and the child serves only first contact.
+                self.admitted_pusher = AdmittedPusher(
+                    DiscoveryClient(api, timeout=2), self.admitted_source, stop=self._stop_event).start()
         except BaseException:
             self._note_crash_if_exited()
             raise
@@ -1549,6 +1580,8 @@ class RelaySidecar:
             self._thread.join(timeout=max(0, min(1, end - time.monotonic())))
         else:
             self.publication_stopped_mono = time.monotonic()
+        if self.admitted_pusher is not None:
+            self.admitted_pusher.join(timeout=max(0, min(1, end - time.monotonic())))
         killed = []
         with self._lock:
             if self.closed:
@@ -1603,6 +1636,7 @@ def launch_relay(
     propagate_cancel_on_error: bool = True,
     behind_floor_retry: bool = False,
     on_behind=None,
+    admitted_source=None,
 ):
     """Start one child, using the run's signed source when present.
 
@@ -1623,6 +1657,9 @@ def launch_relay(
         sidecar.on_peer_sync = on_peer_sync
         sidecar.behind_floor_retry = bool(behind_floor_retry)
         sidecar.on_behind = on_behind
+        # Read only when the run seals relay_tier_policy.sidecar_admission_gate: a callable
+        # returning the verified admitted rows `(node_pubkey, expires_unix_ms)`.
+        sidecar.admitted_source = admitted_source
         sidecar._volume_lock = lock
         sidecar._start()
     except BaseException:

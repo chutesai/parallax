@@ -102,7 +102,7 @@ _k_dw_2s = mx.fast.metal_kernel(
 )
 
 # Step-scoped weight quantization cache: cleared before AdamW each update.
-_DENSE_I8_CACHE: dict[tuple[int, tuple[int, int]], tuple[mx.array, mx.array, mx.array, mx.array, mx.array]] = {}
+_DENSE_I8_CACHE: dict[tuple[int, tuple[int, int]], tuple[mx.array, mx.array, mx.array]] = {}
 _DENSE_SR_CTR = [1]
 _DW_I8_MODE = [True]
 
@@ -117,22 +117,54 @@ def reset_dense_sr_counter():
 
 def clear_dense_i8_cache():
     _DENSE_I8_CACHE.clear()
+    _DENSE_I8_COL_CACHE.clear()
 
 
-def _quant_w_cached(w: mx.array):
+def clear_dense_row_planes():
+    """Drop the forward's planes only (a later forward product rebuilds its own)."""
+    _DENSE_I8_CACHE.clear()
+
+
+# The two quantized planes of a weight are built separately, each when it is first used: the
+# forward reads the row plane, the backward the column plane, and the two usually see the weight
+# through different array objects.  Built together (as before) the plane that was not used stayed
+# an unevaluated node that kept the weight's BF16 copy alive: six bytes per weight element held
+# across the step instead of two (5.7 GiB instead of 1.6 at the launch shape).  The planes
+# themselves are the same kernels on the same input, so the values are unchanged.
+_DENSE_I8_COL_CACHE: dict[tuple[int, tuple[int, int]], tuple[mx.array, mx.array, mx.array]] = {}
+
+
+def _quant_w_row(w: mx.array):
     key = (id(w), (int(w.shape[0]), int(w.shape[1])))
     hit = _DENSE_I8_CACHE.get(key)
     if hit is not None and hit[0] is w:
-        return hit[1], hit[2], hit[3], hit[4]
-    N, K = int(w.shape[0]), int(w.shape[1])
+        return hit[1], hit[2]
     w_bf = mx.contiguous(w if w.dtype == mx.bfloat16 else w.astype(mx.bfloat16))
     w_rq, w_rs = quant_i8_row(w_bf, sr=False)
+    _DENSE_I8_CACHE[key] = (w, w_rq, w_rs)
+    return w_rq, w_rs
+
+
+def _quant_w_col(w: mx.array):
+    key = (id(w), (int(w.shape[0]), int(w.shape[1])))
+    hit = _DENSE_I8_COL_CACHE.get(key)
+    if hit is not None and hit[0] is w:
+        return hit[1], hit[2]
+    N, K = int(w.shape[0]), int(w.shape[1])
+    w_bf = mx.contiguous(w if w.dtype == mx.bfloat16 else w.astype(mx.bfloat16))
     w_cq, w_cs = _k_qcol(
         inputs=[w_bf], template=[("R_DIM", N), ("C_DIM", K)],
         grid=(K * 256, 1, 1), threadgroup=(256, 1, 1),
         output_shapes=[(N, K), (K,)], output_dtypes=[mx.int8, mx.float32],
     )
-    _DENSE_I8_CACHE[key] = (w, w_rq, w_rs, w_cq, w_cs)
+    _DENSE_I8_COL_CACHE[key] = (w, w_cq, w_cs)
+    return w_cq, w_cs
+
+
+def _quant_w_cached(w: mx.array):
+    """Both planes of one weight (kept for callers that want the pair)."""
+    w_rq, w_rs = _quant_w_row(w)
+    w_cq, w_cs = _quant_w_col(w)
     return w_rq, w_rs, w_cq, w_cs
 
 
@@ -148,7 +180,7 @@ def _nax_i8_matmul(x: mx.array, w: mx.array) -> mx.array:
     N = int(w.shape[0])
     x_bf = mx.contiguous(x if x.dtype == mx.bfloat16 else x.astype(mx.bfloat16))
     x_q, x_s = quant_i8_row(x_bf, sr=False)
-    w_rq, w_rs, _, _ = _quant_w_cached(w)
+    w_rq, w_rs = _quant_w_row(w)
     bm, bn, sg = _tile_cfg(M, N)
     return _k_fwd(
         inputs=[x_q, w_rq, x_s, w_rs],
@@ -166,7 +198,7 @@ def _nax_i8_matmul_vjp(primals, cotangent, outputs):
     N = int(w.shape[0])
     dy_bf = mx.contiguous(dy if dy.dtype == mx.bfloat16 else dy.astype(mx.bfloat16))
     x_bf = mx.contiguous(x if x.dtype == mx.bfloat16 else x.astype(mx.bfloat16))
-    _, _, w_cq, w_cs = _quant_w_cached(w)
+    w_cq, w_cs = _quant_w_col(w)
 
     call_idx = _DENSE_SR_CTR[0]
     _DENSE_SR_CTR[0] = (call_idx + 1) & 0x7FFFFFFF

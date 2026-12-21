@@ -41,6 +41,21 @@ from mesh.sim.report import (
 )
 
 
+def _attestation_checker_view(cluster: Any) -> dict[str, Any] | None:
+    """For a run that seals attestation: the sealed ceilings and each admitted node's class, read from the
+    committed admission records, for the independent oracle."""
+    from mesh.control import attestation as _ATT
+    if not _ATT.is_enabled(cluster.run_object):
+        return None
+    from mesh.control.attestation_guard import checker_view
+    from mesh.control.client import EtcdControlStore
+    store = EtcdControlStore(list(cluster.etcd_endpoints), timeout=10.0)
+    try:
+        return checker_view(cluster.run_object, store)
+    finally:
+        store.close()
+
+
 def parse_mix(mix_str: str) -> list[tuple[str, float]]:
     out: list[tuple[str, float]] = []
     for part in str(mix_str).split(","):
@@ -53,6 +68,19 @@ def parse_mix(mix_str: str) -> list[tuple[str, float]]:
     if total <= 0:
         return [("spark", 0.7), ("m5", 0.3)]
     return [(k, w / total) for k, w in out]
+
+
+def _term_grant_check_args(run_object) -> dict:
+    """For the independent checker, only where the run seals ``legacy_trunk_home.signed_terms``: the sealed
+    validator set (who may grant a term) and the run's binding. Nothing otherwise."""
+    lth = run_object.get("legacy_trunk_home") if isinstance(run_object, dict) else None
+    if not (isinstance(lth, dict) and lth.get("signed_terms") is True):
+        return {}
+    from mesh.control import open_admission as _OA
+
+    vmap, threshold, _policy = _OA.validator_map(dict(run_object))
+    return {"validator_sets": [(dict(vmap), int(threshold))],
+            "run_binding": {k: str(run_object[k]) for k in ("run_id", "run_genesis_id", "lineage_id")}}
 
 
 def parse_faults(faults_str: str) -> dict[str, float]:
@@ -352,6 +380,11 @@ def run_scenario(
     inventory_path: Path | None = None,
     replay_fragments: Sequence[int] | None = None,
     update_guards: dict[str, Any] | None = None,
+    attestation: dict[str, Any] | None = None,
+    attestation_release_dir: Any = None,
+    attestation_owner_config: dict[str, Any] | None = None,
+    release_pins: dict[str, Any] | None = None,
+    learner_protection: dict[str, Any] | None = None,
     seed: int = 1337,
     learner_tier: dict[str, Any] | None = None,
     blocks_per_member: int = 0,
@@ -375,6 +408,7 @@ def run_scenario(
     host_plan: dict[str, Sequence[str]] | None = None,
     trunk_relay_ids: bool = False,
     cluster_factory: Any = None,
+    wan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run one complete simulation scenario and return the final report dictionary.
 
@@ -468,6 +502,10 @@ def run_scenario(
         relay_max_bytes=relay_max_bytes,
         grant_shards=max(1, int(grant_shards)),
         update_guards=update_guards,
+        **({"attestation": attestation, "attestation_release_dir": attestation_release_dir,
+            "attestation_owner_config": attestation_owner_config} if attestation is not None else {}),
+        **({"release_pins": release_pins} if release_pins is not None else {}),
+        **({"learner_protection": learner_protection} if learner_protection is not None else {}),
         scale_profile=scale_profile,
         native_kernels=native_kernels,
         control_store_fixture=control_store_fixture,
@@ -475,6 +513,7 @@ def run_scenario(
         host_plan=host_plan,
         trunk_relay_ids=trunk_relay_ids,
         seed=seed,
+        **({"wan": wan} if wan else {}),
     )
     if cluster.scale_profile is not None:
         config_summary["scale_profile"] = dict(cluster.scale_profile)
@@ -536,7 +575,10 @@ def run_scenario(
             "canon_signed_manifest_path": str(cluster._canon_man_path),
             "owner_composers": list(cluster.owner_composers),
             "genesis_dir": str(cluster.genesis_dir),
-            "trunk_relays": list(cluster.relay_backbone_eps[:1] if bench_single_relay else cluster.relay_backbone_eps),
+            "trunk_relays": list(cluster.relay_backbone_eps[:1] if bench_single_relay
+                                 else cluster.relay_backbone_eps[int(getattr(cluster, "control_relays", 0)):]),
+            # sealed dedicated control relay placement: a learner's session uses the relays above only
+            "learner_relays_only": bool(getattr(cluster, "control_relays", 0)),
             "bench_relay": str(cluster.relay_backbone_eps[0]) if bench_single_relay else "",
             "home_pubkeys": {str(relay_b): hv.hex() for relay_b, hv in cluster.home_pubkeys.items()},
             "canon_urls": list(cluster.canon_urls),
@@ -784,11 +826,35 @@ def run_scenario(
             for b in (w.get("expert_payloads_b64") or [])
         ]
 
+        # A run whose sealed guards judge grant scope is checked WITH the data authority's completed-grant
+        # records, each with its position on the fleet clock (mesh/guards/checker_grants.py): without them
+        # the checker cannot judge a grant refusal at all, and without the position not the two about a
+        # grant's age. {} for a run that seals no grant scope (the call is then what it was).
+        grant_kwargs: dict[str, Any] = {}
+        try:
+            from mesh.guards import checker_grants as _CG
+
+            if _CG.grant_scope_is_sealed(cluster.run_object.get("update_guards")):
+                from mesh.control.client import EtcdControlStore as _Store
+
+                grant_kwargs = _CG.grant_inputs_for_checkers(
+                    update_guards=cluster.run_object.get("update_guards"),
+                    store=_Store(list(cluster.etcd_endpoints), timeout=10.0), run_id=str(cluster.binding["run_id"]),
+                    participant_by_node={int(s["node_id"]): str(s["participant_id"]) for s in all_subs
+                                         if "node_id" in s and s.get("participant_id")})
+                print(f"[sim] grant records handed to the checker: {len(grant_kwargs['grant_records'])} "
+                      f"(identities {len(grant_kwargs['grant_identities'])})", flush=True)
+        except Exception as exc:  # noqa: BLE001 - the checker then reports the run as not judged, by name
+            print(f"[sim] grant records could not be read for the checker: {type(exc).__name__}: {exc}", flush=True)
+            grant_kwargs = {}
+
         oracle_report = verify_fleet_independent(
+            **grant_kwargs,
             genesis_dir=cluster.genesis_dir,
             sealed_policy=cluster.run_object.get("legacy_trunk_home"),
             records_by_fragment=records_by_frag,
             record_proofs=all_record_proofs,
+            **_term_grant_check_args(cluster.run_object),
             submissions=all_subs,
             learner_receipts=all_receipts,
             install_journals=all_journals,
@@ -799,6 +865,7 @@ def run_scenario(
             require_all_fragments_advancing=False,
             seed=seed,
             update_guards=cluster.run_object.get("update_guards"),
+            attestation=_attestation_checker_view(cluster),      # None unless the run seals attestation
         )
 
         # Per trunk identity: what the homes' committed records did with its offers.
@@ -910,5 +977,12 @@ def run_scenario(
         )
         return final_report
     finally:
+        _hold = str((control_store_fixture or {}).get("stop_hold_file") or "")
+        if _hold:
+            # A driver that audits the control store after the learners have gone (--stop-hold-file) makes this
+            # file when it has read what it needs; the store is not stopped under it. At most 90 s.
+            _until = time.monotonic() + 90.0
+            while time.monotonic() < _until and not os.path.exists(_hold):
+                time.sleep(0.25)
         print(f"[sim] stopping cluster at_unix={time.time():.3f}", flush=True)  # a driver counts error lines only up to here
         cluster.stop()

@@ -40,7 +40,7 @@ from nacl.exceptions import BadSignatureError
 from nacl.signing import SigningKey, VerifyKey
 
 from mesh.control import schema as S
-from mesh.control.client import Cmp, EtcdControlStore, Put, StoreError, StoreUnavailable
+from mesh.control.client import AmbiguousCommit, Cmp, EtcdControlStore, Put, StoreError, StoreUnavailable
 from mesh.wire import cbor, ids
 from mesh.wire.status import DynError, DynStatus as D
 
@@ -304,6 +304,18 @@ def _current(store, binding, voter, op_pub) -> tuple[int, list[str], list[str]]:
     return 0, [str(u) for u in voter["peer_urls"]], [str(u) for u in voter["client_urls"]]
 
 
+def _answers_as(store, member) -> bool:
+    """Does a store process answer on one of this member's client URLs AS this member?"""
+    for url in member.client_urls:
+        try:
+            got = store.status(url)
+        except Exception:  # noqa: BLE001 - nothing answers there
+            continue
+        if str((got.get("header") or {}).get("member_id", "")) == str(member.id):
+            return True
+    return False
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m mesh.control.voter_urls", description=__doc__.split("\n\n")[0])
     ap.add_argument("action", choices=("prepare", "promote", "show"))
@@ -348,10 +360,23 @@ def main(argv=None) -> int:
         raw = sign_record(binding, peer_id=peer, seq=seq + 1, peer_urls=both, client_urls=[args.new_client_url],
                           issued_unix_ms=now_ms, operator_seed=seed)
         out["record_seq"] = publish(store, binding, raw, peer_id=peer, operator_pubkey=op_pub)
+        same = args.old_peer_url == args.new_peer_url
         while True:                                     # the store refuses a change until it has settled
             members = store.member_list()
-            old = next((m for m in members if args.old_peer_url in m.peer_urls), None)
-            new = next((m for m in members if args.new_peer_url in m.peer_urls), None)
+            if same:
+                # The lost member comes back at its OWN address (the addresses were attached to a new machine):
+                # one peer URL names both. The replacement is the member this command adds as a learner; the lost
+                # one is a full member at that URL. A full member there that ANSWERS as itself is not lost (the
+                # replacement after its promotion, or a host that is not gone): nothing is removed.
+                at = [m for m in members if args.new_peer_url in m.peer_urls]
+                new = next((m for m in at if m.is_learner), None)
+                old = next((m for m in at if not m.is_learner), None) if new is None else None
+                if old is not None and _answers_as(store, old):
+                    raise SystemExit(f"REFUSED: member {format(old.id, 'x')} at {args.old_peer_url} answers as a full member: "
+                                     "it is not lost (or its replacement is already promoted); nothing was removed")
+            else:
+                old = next((m for m in members if args.old_peer_url in m.peer_urls), None)
+                new = next((m for m in members if args.new_peer_url in m.peer_urls), None)
             try:
                 if old is not None:
                     store.member_remove(old.id)
@@ -362,7 +387,9 @@ def main(argv=None) -> int:
                     out["added_member"] = format(new.id, "x")
                     continue
                 break
-            except (StoreError, StoreUnavailable) as exc:
+            except (StoreError, StoreUnavailable, AmbiguousCommit) as exc:
+                # (AmbiguousCommit: the store answers "unhealthy cluster" to a member change made right after
+                #  another one; the member list is read again at the top of the loop, which is the readback)
                 if time.monotonic() >= deadline:
                     raise SystemExit(f"prepare did not finish: {exc}")
                 time.sleep(0.5)
@@ -382,7 +409,7 @@ def main(argv=None) -> int:
                 break
             try:
                 store.member_promote(new.id)
-            except (StoreError, StoreUnavailable) as exc:      # not caught up yet
+            except (StoreError, StoreUnavailable, AmbiguousCommit) as exc:      # not caught up yet
                 if time.monotonic() >= deadline:
                     raise SystemExit(f"promote did not finish: {exc}")
                 time.sleep(0.5)

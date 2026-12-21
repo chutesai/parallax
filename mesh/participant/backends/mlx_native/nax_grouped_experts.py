@@ -736,24 +736,19 @@ def clear_adapter_bf16_cache():
 
 
 def _get_cached_adapters_bf16(layer, params) -> tuple[mx.array, mx.array, mx.array, mx.array]:
-    p_ua, p_ub, p_da, p_db = (
-        params["experts.up_A"], params["experts.up_B"],
-        params["experts.dn_A"], params["experts.dn_B"],
+    """The four adapter factors of one layer as BF16 execution copies.
+
+    Not kept: a layer casts its factors for its forward and again for its backward.  Kept across
+    the step (as before), the casts of every layer stood on the device from the first forward to
+    the last backward: 2.1 GiB at the launch shape exactly when the retained activations peak.
+    The cast is exact and deterministic, so both casts are the same bytes.
+    """
+    return (
+        params["experts.up_A"].astype(mx.bfloat16),
+        params["experts.up_B"].astype(mx.bfloat16),
+        params["experts.dn_A"].astype(mx.bfloat16),
+        params["experts.dn_B"].astype(mx.bfloat16),
     )
-    key = id(layer)
-    pids = (id(p_ua), id(p_ub), id(p_da), id(p_db))
-    hit = _ADAPTER_BF16_CACHE.get(key)
-    if hit is not None and hit[0] == pids and hit[1][0] is p_ua:
-        return hit[2]
-    bf = (
-        p_ua.astype(mx.bfloat16),
-        p_ub.astype(mx.bfloat16),
-        p_da.astype(mx.bfloat16),
-        p_db.astype(mx.bfloat16),
-    )
-    mx.async_eval(*bf)
-    _ADAPTER_BF16_CACHE[key] = (pids, (p_ua, p_ub, p_da, p_db), bf)
-    return bf
 
 
 class SavedNAXGroupedExpertLayer:

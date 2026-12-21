@@ -169,6 +169,159 @@ def store_blob(directory, cid, raw) -> bool:
         return False
 
 
+class BoundedBlobCache:
+    """The write-through cache directory with a size bound and a floor of free disk space.
+
+    Every file is named by its CID and is checked against it by the reader on every use, so this
+    class decides only WHAT IS KEPT, never what is trusted.  A blob is "used" when it is written
+    or served; the time of its last use is the file's modification time.
+
+    * Over the bound (or under the floor of free space), blobs that this process has not used go,
+      least recently used first.  If that does not make room, the new blob is simply not kept.
+    * ``note_export_root``: the cache remembers which export it last served and since when.  When
+      a later process reads the SAME export again, whatever was not used since that export was
+      first seen belonged only to an older one and is removed.
+
+    A wrong decision here costs a download, nothing else.
+    """
+
+    STATE_NAME = '.export_root.json'
+
+    def __init__(self, directory, *, max_bytes=0, min_free_bytes=0):
+        self.directory = Path(directory)
+        self.max_bytes = int(max_bytes)
+        self.min_free_bytes = int(min_free_bytes)
+        self._lock = threading.Lock()
+        self._started = time.time()
+        self._files = {}       # name -> [size, last use]
+        self._used = set()     # names written or served by this process
+        self._bytes = 0
+        self.evicted = 0
+        self.evicted_bytes = 0
+        self.not_kept = 0
+        self.not_kept_low_disk = 0            # of not_kept: refused by the floor of free disk
+        self.free_bytes_at_last_refusal = None
+        self.superseded = 0
+        self.superseded_bytes = 0
+        try:
+            for entry in os.scandir(self.directory):
+                if is_blob_name(entry.name):
+                    st = entry.stat()
+                    self._files[entry.name] = [st.st_size, st.st_mtime]
+                    self._bytes += st.st_size
+        except OSError:
+            pass
+
+    @property
+    def bytes(self) -> int:
+        return self._bytes
+
+    def _free_bytes(self) -> int:
+        try:
+            st = os.statvfs(self.directory)
+            return st.f_bavail * st.f_frsize
+        except OSError:
+            return 1 << 62
+
+    def _remove(self, name) -> int:
+        size = self._files.pop(name, [0, 0])[0]
+        try:
+            os.unlink(self.directory / name)
+        except OSError:
+            pass
+        self._bytes -= size
+        return size
+
+    def used(self, cid) -> None:
+        """A verified blob was served from the cache: remember it is in use."""
+        name = cid.hex()
+        now = time.time()
+        with self._lock:
+            row = self._files.get(name)
+            if row is None:
+                return
+            first = name not in self._used
+            self._used.add(name)
+            row[1] = now
+        if first:
+            try:
+                os.utime(self.directory / name, (now, now))
+            except OSError:
+                pass
+
+    def _make_room(self, need) -> bool:
+        def short():
+            over = self._bytes + need - self.max_bytes if self.max_bytes else 0
+            low = self.min_free_bytes + need - self._free_bytes() if self.min_free_bytes else 0
+            return max(over, low)
+        if short() <= 0:
+            return True
+        for name in sorted((n for n in self._files if n not in self._used), key=lambda n: self._files[n][1]):
+            if short() <= 0:
+                break
+            self.evicted += 1
+            self.evicted_bytes += self._remove(name)
+        return short() <= 0
+
+    def store(self, cid, raw) -> bool:
+        name = cid.hex()
+        with self._lock:
+            known = name in self._files
+            if not known and not self._make_room(len(raw)):
+                self.not_kept += 1
+                free = self._free_bytes()
+                if self.min_free_bytes and free < self.min_free_bytes + len(raw):
+                    self.not_kept_low_disk += 1
+                    self.free_bytes_at_last_refusal = free
+                    if self.not_kept_low_disk == 1:
+                        # said once: a cache that keeps nothing makes every restart a full download
+                        print(f'BLOB_CACHE_NOT_KEEPING free_gib={free / (1 << 30):.2f} '
+                              f'floor_gib={self.min_free_bytes / (1 << 30):.2f} dir={self.directory}', flush=True)
+                return False
+        written = store_blob(self.directory, cid, raw)
+        with self._lock:
+            if written or known:
+                if name not in self._files:
+                    self._bytes += len(raw)
+                self._files[name] = [len(raw), time.time()]
+                self._used.add(name)
+        return written
+
+    def note_export_root(self, root_cid) -> None:
+        """Called when a process learns which export it reads; see the class comment."""
+        import json
+        root = root_cid.hex() if isinstance(root_cid, (bytes, bytearray)) else str(root_cid)
+        path = self.directory / self.STATE_NAME
+        with self._lock:
+            if getattr(self, '_root_noted', None) == root:
+                return
+            self._root_noted = root
+            try:
+                state = json.loads(path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                state = {}
+            if state.get('root') == root and type(state.get('since')) in (int, float):
+                since = float(state['since'])
+                for name in [n for n, row in self._files.items() if row[1] < since and n not in self._used]:
+                    self.superseded += 1
+                    self.superseded_bytes += self._remove(name)
+                return
+            tmp = path.with_name(path.name + f'.{os.getpid()}.tmp')
+            try:
+                tmp.write_text(json.dumps({'root': root, 'since': self._started}) + '\n', encoding='utf-8')
+                os.replace(tmp, path)
+            except OSError:
+                pass
+
+    def stats(self) -> dict:
+        with self._lock:
+            return dict(files=len(self._files), bytes=self._bytes, max_bytes=self.max_bytes,
+                        evicted=self.evicted, evicted_bytes=self.evicted_bytes, not_kept=self.not_kept,
+                        not_kept_low_disk=self.not_kept_low_disk, min_free_bytes=self.min_free_bytes,
+                        free_bytes_at_last_refusal=self.free_bytes_at_last_refusal,
+                        superseded=self.superseded, superseded_bytes=self.superseded_bytes)
+
+
 def make_handler(directory):
     root = Path(directory)
 

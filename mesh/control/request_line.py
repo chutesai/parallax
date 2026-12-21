@@ -30,9 +30,14 @@ cycle of 47 s passes the 60 s of the ladder's window. The mirrors' reads of the 
   The service loop tries again exactly as it does without the key. Any other ``AmbiguousCommit`` or
   ``StoreUnavailable`` in a turn (a head, a grant or a projection row whose outcome is unknown) stays the
   error with its traceback, which the ladder's check f counts.
+* a warning line of this key is for a refusal while the store serves others. When the failures of a relay
+  component go on for more than ``SUSTAINED_S`` (10 s) with no answer of the store in between, every
+  further line is the error with its traceback again until the store answers (``StoreTrouble``): a
+  control store that is down is never hidden behind warning lines.
 """
 from __future__ import annotations
 
+import time
 from collections.abc import Mapping
 
 from mesh.wire.status import DynError, DynStatus as D
@@ -55,3 +60,40 @@ def settings(run_object) -> dict | None:
     pol = run_object.get("relay_tier_policy") if isinstance(run_object, Mapping) else None
     block = pol.get(KEY) if isinstance(pol, Mapping) else None
     return None if block is None else validate(block)
+
+
+#: A run of control-store failures that lasts longer than this is an outage, not a refusal under load: its
+#: lines are errors with their traceback again, as without the key.
+SUSTAINED_S = 10.0
+
+
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+class StoreTrouble:
+    """When the present run of control-store failures of one relay component began.
+
+    The warning line of the sealed request line was made for a request that is refused under load while
+    the store goes on serving others. It also swallowed the lines of a store that does not answer at all:
+    a whole outage logged no error. ``sustained`` is told of every failure that would be a warning line
+    and says whether the run it belongs to has lasted over ``SUSTAINED_S``; the caller then logs the
+    error. A run ends when the store client answers a request after the run began (the client's
+    ``last_reply_monotonic``); for a store object that does not say, when no failure was seen for
+    ``SUSTAINED_S``."""
+
+    def __init__(self) -> None:
+        self.since: float | None = None
+        self.last: float | None = None
+
+    def sustained(self, store=None) -> bool:
+        now = _monotonic()
+        last_reply = getattr(store, "last_reply_monotonic", None)
+        if type(last_reply) not in (int, float):
+            last_reply = None
+        if (self.since is None
+                or (last_reply is not None and last_reply > self.since)
+                or (last_reply is None and self.last is not None and now - self.last > SUSTAINED_S)):
+            self.since = now
+        self.last = now
+        return now - self.since > SUSTAINED_S

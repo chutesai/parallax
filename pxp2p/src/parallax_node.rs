@@ -36,6 +36,7 @@ use pxp2p::parallax_trust::{
     EquivocationTracker, HeadFloor, HeadValidation, LineageChain, PackagePolicy, PeerValidation,
     ValidatedHead, ValidatedRelaySet,
 };
+use pxp2p::parallax_admission::{self as admission, Decision, GuestBudget, PeerClass, Served};
 use pxp2p::parallax_bootstrap::{self as bootstrap, DocCheck, PeerCache, Source};
 use pxp2p::parallax_sybil::{scaled_add_address, BucketLimits, GossipParameters, InvalidHistory, RoutePlan};
 use serde::{Deserialize, Serialize};
@@ -70,16 +71,205 @@ struct Px {
     // A later denial otherwise leaves ghost request-response connections.
     dial_guard: DialGuard,
     limits: libp2p::connection_limits::Behaviour,
-    kad: kad::Behaviour<MemoryStore>,
+    kad: RelayOnly<kad::Behaviour<MemoryStore>>,
     identify: identify::Behaviour,
     peer_rr: request_response::cbor::Behaviour<CborBstr, CborBstr>,
     stock_rr: request_response::cbor::Behaviour<CborBstr, CborBstr>,
     bootstrap_rr: request_response::cbor::Behaviour<CborBstr, CborBstr>,
     head_rr: request_response::cbor::Behaviour<CborBstr, CborBstr>,
     blob_rr: request_response::cbor::Behaviour<CborBstr, CborBstr>,
-    gossip: gossipsub::Behaviour,
+    gossip: RelayOnly<gossipsub::Behaviour>,
     ping: ping::Behaviour,
     autonat: libp2p::swarm::behaviour::toggle::Toggle<autonat::Behaviour>,
+}
+
+/// What the admission gate shares between the node and its behaviours.
+/// With `on` false nothing reads `trusted` and every path is the base one.
+struct GateShared {
+    on: bool,
+    /// Members of the relay set the node currently validates.
+    trusted: Mutex<BTreeSet<Vec<u8>>>,
+}
+impl GateShared {
+    fn new(on: bool) -> Arc<Self> {
+        Arc::new(Self { on, trusted: Mutex::new(BTreeSet::new()) })
+    }
+    fn trusts(&self, peer: &PeerId) -> bool {
+        self.trusted.lock().expect("gate").contains(&peer.to_bytes())
+    }
+}
+
+/// Routing and gossip streams are relay-to-relay. With the admission gate on,
+/// an inbound connection from a peer outside the validated relay set gets no
+/// handler for the wrapped behaviour and the behaviour never learns of that
+/// connection. With the gate off this wrapper forwards every call unchanged.
+struct RelayOnly<B> {
+    inner: B,
+    gate: Arc<GateShared>,
+    /// Connections withheld from `inner`.
+    hidden: BTreeSet<libp2p::swarm::ConnectionId>,
+    /// Established connections `inner` knows, per peer.
+    shown: HashMap<PeerId, Vec<libp2p::swarm::ConnectionId>>,
+}
+impl<B> RelayOnly<B> {
+    fn new(inner: B, gate: Arc<GateShared>) -> Self {
+        Self { inner, gate, hidden: BTreeSet::new(), shown: HashMap::new() }
+    }
+    fn forget(&mut self, peer: Option<PeerId>, connection: libp2p::swarm::ConnectionId) {
+        self.hidden.remove(&connection);
+        if let Some(peer) = peer {
+            if let Some(rows) = self.shown.get_mut(&peer) {
+                rows.retain(|c| *c != connection);
+                if rows.is_empty() {
+                    self.shown.remove(&peer);
+                }
+            }
+        }
+    }
+}
+impl<B> std::ops::Deref for RelayOnly<B> {
+    type Target = B;
+    fn deref(&self) -> &B { &self.inner }
+}
+impl<B> std::ops::DerefMut for RelayOnly<B> {
+    fn deref_mut(&mut self) -> &mut B { &mut self.inner }
+}
+impl<B: NetworkBehaviour> NetworkBehaviour for RelayOnly<B> {
+    type ConnectionHandler =
+        libp2p::swarm::derive_prelude::Either<libp2p::swarm::THandler<B>, libp2p::swarm::dummy::ConnectionHandler>;
+    type ToSwarm = B::ToSwarm;
+    fn handle_pending_inbound_connection(
+        &mut self,
+        connection: libp2p::swarm::ConnectionId,
+        local: &Multiaddr,
+        remote: &Multiaddr,
+    ) -> Result<(), libp2p::swarm::ConnectionDenied> {
+        self.inner.handle_pending_inbound_connection(connection, local, remote)
+    }
+    fn handle_established_inbound_connection(
+        &mut self,
+        connection: libp2p::swarm::ConnectionId,
+        peer: PeerId,
+        local: &Multiaddr,
+        remote: &Multiaddr,
+    ) -> Result<Self::ConnectionHandler, libp2p::swarm::ConnectionDenied> {
+        use libp2p::swarm::derive_prelude::Either;
+        if self.gate.on && !self.gate.trusts(&peer) {
+            self.hidden.insert(connection);
+            return Ok(Either::Right(libp2p::swarm::dummy::ConnectionHandler));
+        }
+        self.inner
+            .handle_established_inbound_connection(connection, peer, local, remote)
+            .map(Either::Left)
+    }
+    fn handle_pending_outbound_connection(
+        &mut self,
+        connection: libp2p::swarm::ConnectionId,
+        peer: Option<PeerId>,
+        addresses: &[Multiaddr],
+        endpoint: libp2p::core::Endpoint,
+    ) -> Result<Vec<Multiaddr>, libp2p::swarm::ConnectionDenied> {
+        self.inner.handle_pending_outbound_connection(connection, peer, addresses, endpoint)
+    }
+    fn handle_established_outbound_connection(
+        &mut self,
+        connection: libp2p::swarm::ConnectionId,
+        peer: PeerId,
+        addr: &Multiaddr,
+        endpoint: libp2p::core::Endpoint,
+        port_use: libp2p::core::transport::PortUse,
+    ) -> Result<Self::ConnectionHandler, libp2p::swarm::ConnectionDenied> {
+        // Every outbound dial already passed the dial guard.
+        self.inner
+            .handle_established_outbound_connection(connection, peer, addr, endpoint, port_use)
+            .map(libp2p::swarm::derive_prelude::Either::Left)
+    }
+    fn on_swarm_event(&mut self, event: libp2p::swarm::FromSwarm) {
+        use libp2p::swarm::FromSwarm;
+        if !self.gate.on {
+            return self.inner.on_swarm_event(event);
+        }
+        match event {
+            FromSwarm::ConnectionEstablished(e) => {
+                if self.hidden.contains(&e.connection_id) {
+                    return;
+                }
+                let rows = self.shown.entry(e.peer_id).or_default();
+                let other_established = rows.len();
+                rows.push(e.connection_id);
+                self.inner.on_swarm_event(FromSwarm::ConnectionEstablished(
+                    libp2p::swarm::behaviour::ConnectionEstablished { other_established, ..e },
+                ));
+            }
+            FromSwarm::ConnectionClosed(e) => {
+                if self.hidden.remove(&e.connection_id) {
+                    return;
+                }
+                self.forget(Some(e.peer_id), e.connection_id);
+                let remaining_established = self.shown.get(&e.peer_id).map_or(0, Vec::len);
+                self.inner.on_swarm_event(FromSwarm::ConnectionClosed(
+                    libp2p::swarm::ConnectionClosed { remaining_established, ..e },
+                ));
+            }
+            FromSwarm::AddressChange(e) => {
+                if !self.hidden.contains(&e.connection_id) {
+                    self.inner.on_swarm_event(FromSwarm::AddressChange(e));
+                }
+            }
+            FromSwarm::ListenFailure(e) => {
+                // A later behaviour denied the connection: it was never established.
+                self.hidden.remove(&e.connection_id);
+                self.inner.on_swarm_event(FromSwarm::ListenFailure(e));
+            }
+            other => self.inner.on_swarm_event(other),
+        }
+    }
+    fn on_connection_handler_event(
+        &mut self,
+        peer: PeerId,
+        connection: libp2p::swarm::ConnectionId,
+        event: libp2p::swarm::THandlerOutEvent<Self>,
+    ) {
+        match event {
+            libp2p::swarm::derive_prelude::Either::Left(event) => {
+                self.inner.on_connection_handler_event(peer, connection, event)
+            }
+            libp2p::swarm::derive_prelude::Either::Right(never) => match never {},
+        }
+    }
+    fn poll(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<libp2p::swarm::ToSwarm<Self::ToSwarm, libp2p::swarm::THandlerInEvent<Self>>> {
+        use libp2p::swarm::{derive_prelude::Either, NotifyHandler, ToSwarm};
+        loop {
+            let event = match self.inner.poll(cx) {
+                std::task::Poll::Ready(event) => event,
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            };
+            if !self.gate.on {
+                return std::task::Poll::Ready(event.map_in(Either::Left));
+            }
+            // A message for "any" connection of a peer must reach one that
+            // carries this behaviour's handler, never a withheld one.
+            let event = match event {
+                ToSwarm::NotifyHandler { peer_id, handler: NotifyHandler::Any, event } => {
+                    match self.shown.get(&peer_id).and_then(|rows| rows.first()) {
+                        Some(connection) => ToSwarm::NotifyHandler {
+                            peer_id,
+                            handler: NotifyHandler::One(*connection),
+                            event,
+                        },
+                        None => continue,
+                    }
+                }
+                ToSwarm::NotifyHandler { handler: NotifyHandler::One(connection), .. }
+                    if self.hidden.contains(&connection) => continue,
+                other => other,
+            };
+            return std::task::Poll::Ready(event.map_in(Either::Left));
+        }
+    }
 }
 
 /// B4.3: every application and behaviour-generated outbound dial passes here.
@@ -301,6 +491,30 @@ struct PreparedSchema<'a> {
     raw: Vec<u8>,
     key: SchemaKey,
 }
+/// How long one exchange with the Python schema adapter may stay unanswered: the start-up
+/// self-check, one record, or one batch (the wait for the single worker included).
+///
+/// The adapter alone decides whether bytes are valid. This bound decides nothing about them: it
+/// only ends an exchange with a worker that does not answer. It used to be three seconds of wall
+/// clock, which a busy host exceeds while it is still starting the interpreter, so a correct
+/// closure was refused and the process left with RETRY_UNAVAILABLE. It is local to this process
+/// (`--schema-deadline-ms`), never a protocol value, and its expiry stays RETRY_UNAVAILABLE,
+/// with one `schema_adapter_deadline` line that names the stage.
+static SCHEMA_DEADLINE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(SCHEMA_DEADLINE_DEFAULT_MS);
+const SCHEMA_DEADLINE_DEFAULT_MS: u64 = 300_000;
+
+fn schema_deadline() -> Duration {
+    Duration::from_millis(SCHEMA_DEADLINE_MS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The one line that tells a liveness expiry apart from a refusal by the adapter.
+fn schema_deadline_expired(stage: &str, started: Instant) -> St {
+    eprintln!("{}", json!({"event":"schema_adapter_deadline", "stage":stage,
+        "deadline_ms":schema_deadline().as_millis() as u64, "elapsed_ms":started.elapsed().as_millis() as u64,
+        "status":St::RETRY_UNAVAILABLE.to_string()}));
+    St::RETRY_UNAVAILABLE
+}
+
 fn schema_flight(page_worker: bool) -> &'static Mutex<()> {
     static FLIGHTS: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
     &FLIGHTS[usize::from(page_worker)]
@@ -816,11 +1030,11 @@ impl Stage1Schemas {
         // while the metadata owner checks the snapshot. Each worker receives
         // the full original sealed context and keeps its own bounded IPC slot.
         // Relay publication and other validation use the ordinary worker.
-        let deadline = Instant::now()+Duration::from_secs(3);
+        let deadline = Instant::now()+schema_deadline();
         let page_worker = self.participant_fetch && entries.iter().all(|entry| entry.record == "block-state-page");
         let flight = schema_flight(page_worker);
         let _flight = loop {
-            if Instant::now() >= deadline { return Err(St::RETRY_UNAVAILABLE); }
+            if Instant::now() >= deadline { return Err(schema_deadline_expired("batch queue", timing)); }
             match flight.try_lock() {
                 Ok(guard) => break guard,
                 Err(std::sync::TryLockError::Poisoned(_)) => return Err(St::REFUSED_STATE),
@@ -832,12 +1046,14 @@ impl Stage1Schemas {
             entries.iter().all(|entry| cache.contains(&entry.key))
         };
         let remaining = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
-            .ok_or(St::RETRY_UNAVAILABLE)?;
+            .ok_or_else(|| schema_deadline_expired("batch queue", timing))?;
         if cached { return Ok(()); }
         let queued = timing.elapsed();
         let frame_bytes = request_bytes.len();
-        let status = python_batch_status(request_bytes, remaining, page_worker)?;
-        if Instant::now() >= deadline { return Err(St::RETRY_UNAVAILABLE); }
+        let status = python_batch_status(request_bytes, remaining, page_worker).map_err(|status| {
+            if status == St::RETRY_UNAVAILABLE { schema_deadline_expired("batch", timing) } else { status }
+        })?;
+        if Instant::now() >= deadline { return Err(schema_deadline_expired("batch", timing)); }
         if std::env::var_os("PARALLAX_SCHEMA_TIMING").is_some() {
             eprintln!("{}", json!({"event":"schema_batch_time", "entries":entries.len(), "elapsed_ms":timing.elapsed().as_millis(),
                 "frame_bytes":frame_bytes, "prepare_ms":prepared.as_millis(),
@@ -850,7 +1066,7 @@ impl Stage1Schemas {
                 && self.historical_roots.get(record).is_some_and(|cs| cs.contains(&key.4));
             self.remember_key(record, entry.value, historical_root, key.clone())?;
         }
-        if Instant::now() >= deadline { return Err(St::RETRY_UNAVAILABLE); }
+        if Instant::now() >= deadline { return Err(schema_deadline_expired("batch", timing)); }
         Ok(())
     }
 
@@ -879,6 +1095,7 @@ impl Stage1Schemas {
         }
         let historical_root = self.current_roots.get(record).is_some_and(|c| c != &key.4)
             && self.historical_roots.get(record).is_some_and(|cs| cs.contains(&key.4));
+        let asked = Instant::now();
         let status = python_status(
             json!({"record": record, "value": hex::encode(&bytes), "keys": self.keys,
                    "run_object": self.run_object, "control_key": self.control_key,
@@ -890,8 +1107,10 @@ impl Stage1Schemas {
                    "checkpoint_parts": if needs_checkpoint_context(record) { self.checkpoint_parts.as_ref() } else { None },
                    "root_key": hex::encode(self.root), "historical_context": self.historical_context,
                    "historical_root": historical_root}),
-            Duration::from_secs(3),
-        )?;
+            schema_deadline(),
+        ).map_err(|status| {
+            if status == St::RETRY_UNAVAILABLE { schema_deadline_expired("record", asked) } else { status }
+        })?;
         if status != St::OK {
             return Err(status);
         }
@@ -1695,6 +1914,10 @@ struct Cfg {
     /// A live participant whose held head has no valid relay peer record left (every relay was
     /// away longer than the records live) asks its contact targets again instead of nobody.
     recontact_relays: bool,
+    /// `--admission-gate on`, relay only: serve peers outside the relay set by
+    /// the admitted set the relay process pushes. Absent: every peer is served
+    /// as before.
+    admission_gate: bool,
 }
 
 fn parse_cfg() -> Cfg {
@@ -1718,6 +1941,7 @@ fn parse_cfg() -> Cfg {
     let mut root_hex = None;
     let mut supervised_identity = false;
     let mut recontact_relays = false;
+    let mut admission_gate = None;
     let mut i = 1;
     while i < args.len() {
         let a = args[i].as_str();
@@ -1766,6 +1990,13 @@ fn parse_cfg() -> Cfg {
                     .parse()
                     .unwrap_or_else(|_| fail(St::RECORD_REJECTED, "deadline"))
             }
+            "--schema-deadline-ms" => {
+                // Local to this process: how long the Python schema adapter may stay unanswered.
+                let ms: u64 = need(&mut i, a).parse()
+                    .unwrap_or_else(|_| fail(St::RECORD_REJECTED, "schema deadline"));
+                if ms == 0 { fail(St::RECORD_REJECTED, "zero schema deadline"); }
+                SCHEMA_DEADLINE_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+            }
             "--withhold" => withhold = true,
             "--uncertified" => uncertified = true,
             "--test-probe" => test_probe = true,
@@ -1773,6 +2004,12 @@ fn parse_cfg() -> Cfg {
             "--seed-hex" => seed_hex = Some(need(&mut i, a)),
             "--root-pub" => root_hex = Some(need(&mut i, a)),
             "--recontact-relays" => recontact_relays = true,
+            "--admission-gate" => {
+                if admission_gate.is_some() { fail(St::CERT_INVALID, "admission gate flag repeated"); }
+                // The flag is passed only to turn the gate on; no other value exists.
+                if need(&mut i, a) != "on" { fail(St::CERT_INVALID, "admission-gate takes only: on"); }
+                admission_gate = Some(true);
+            }
             "--supervised-identity" => {
                 if supervised_identity { fail(St::REFUSED_STATE, "supervised identity flag repeated"); }
                 supervised_identity = true;
@@ -1797,6 +2034,9 @@ fn parse_cfg() -> Cfg {
     if recontact_relays && role != Role::Participant {
         fail(St::ROLE_DENIED, "recontact-relays is a participant flag");
     }
+    if admission_gate.is_some() && role != Role::Relay {
+        fail(St::ROLE_DENIED, "admission-gate is a relay flag");
+    }
     if supervised_identity && (role != Role::Participant || seed_hex.is_some()) {
         fail(St::REFUSED_STATE, "supervised identity requires a provisioned participant");
     }
@@ -1820,6 +2060,7 @@ fn parse_cfg() -> Cfg {
         seed_hex,
         root_hex,
         recontact_relays,
+        admission_gate: admission_gate.unwrap_or(false),
     }
 }
 
@@ -3014,6 +3255,33 @@ fn build_trust(w: &World, root: &[u8; 32], now: u64) -> cbor::Result<TrustParts>
     })
 }
 
+/// `legacy_trunk_home.outage.relay_loss_wait_s` (a positive integer) in a run object's body: the sealed
+/// parameter that selects the recontact of relays after a long outage.
+fn run_object_seals_relay_loss_wait(run: &Value) -> bool {
+    run.get("legacy_trunk_home")
+        .and_then(|home| home.get("outage"))
+        .and_then(|outage| outage.get("relay_loss_wait_s"))
+        .and_then(|v| v.uint())
+        .is_ok_and(|n| n > 0)
+}
+
+/// The same question for the run object of the accepted head (its bytes are in the accepted closure,
+/// named by the head's `run_object_cid`). Anything missing or unreadable: false.
+fn world_seals_relay_loss_wait(w: &World) -> bool {
+    let Ok(head) = open_body(&w.head) else {
+        return false;
+    };
+    let Some(raw) = head
+        .get("run_object_cid")
+        .and_then(|v| v.bytes())
+        .ok()
+        .and_then(|cid| w.blobs.get(cid))
+    else {
+        return false;
+    };
+    open_body(raw).is_ok_and(|run| run_object_seals_relay_loss_wait(&run))
+}
+
 fn open_body(envelope: &[u8]) -> cbor::Result<Value> {
     let env = open_envelope(envelope)?;
     decode(env.get("body")?.bytes()?)
@@ -3197,6 +3465,70 @@ struct Node {
     recontact_since: Option<Instant>,
     /// When a recontacted relay first answered with a head other than the held one.
     recontact_news_at: Option<Instant>,
+    gate: Gate,
+}
+
+/// Node side of the admission gate. Empty and unread unless the gate is on.
+struct Gate {
+    shared: Arc<GateShared>,
+    /// Inbound connections: the peer and whether it was in the relay set when
+    /// the connection was established (the routing and gossip grant).
+    inbound: HashMap<libp2p::swarm::ConnectionId, (PeerId, bool)>,
+    /// Budgets of connections that have been treated as a guest's.
+    guests: HashMap<libp2p::swarm::ConnectionId, GuestBudget>,
+    /// Connections to close once a refusal already queued has had time to leave.
+    closing: HashMap<libp2p::swarm::ConnectionId, Instant>,
+    door: admission::GuestDoor,
+    refreshed: Instant,
+}
+impl Gate {
+    fn new(shared: Arc<GateShared>) -> Self {
+        Self {
+            shared,
+            inbound: HashMap::new(),
+            guests: HashMap::new(),
+            closing: HashMap::new(),
+            door: admission::GuestDoor::default(),
+            refreshed: Instant::now(),
+        }
+    }
+}
+
+/// The refusal a gated relay sends in place of a response.
+fn gate_refusal(reason: &str) -> Vec<u8> {
+    encode(&cbor::map(&[
+        ("status", Value::Text(St::REFUSED_AUTH.to_string())),
+        ("code", Value::Uint(St::REFUSED_AUTH as u64)),
+        ("detail", Value::Text(admission::refusal_detail(reason))),
+    ]))
+    .unwrap_or_default()
+}
+
+/// The detail of a relay's admission refusal, if `bytes` is exactly one.
+fn gate_refusal_detail(bytes: &[u8]) -> Option<String> {
+    if bytes.len() > 256 {
+        return None;
+    }
+    let doc = decode(bytes).ok()?;
+    let Value::Map(fields) = &doc else { return None };
+    if fields.len() != 3
+        || doc.get("status").and_then(|v| v.text()).ok()? != St::REFUSED_AUTH.to_string()
+        || doc.get("code").and_then(|v| v.uint()).ok()? != St::REFUSED_AUTH as u64
+    {
+        return None;
+    }
+    let detail = doc.get("detail").and_then(|v| v.text()).ok()?;
+    detail.starts_with(admission::REFUSED_NOT_ADMITTED).then(|| detail.to_string())
+}
+
+/// Content ids of the bodies a served bundle leaves out.
+fn bundle_omitted_bodies(bundle: &[u8]) -> Vec<Vec<u8>> {
+    let Ok(doc) = decode_limited(bundle, BUNDLE_CAP) else { return Vec::new() };
+    let Ok(rows) = doc.get("dependencies").and_then(|v| v.array()) else { return Vec::new() };
+    rows.iter()
+        .filter(|row| !row.has("bytes"))
+        .filter_map(|row| row.get("cid").and_then(|v| v.bytes()).ok().map(|c| c.to_vec()))
+        .collect()
 }
 
 fn rr(
@@ -3221,12 +3553,24 @@ fn kad_record(key: &str, value: Vec<u8>) -> kad::Record {
     kad::Record::new(kad::RecordKey::new(&key), value)
 }
 
+#[cfg(test)]
 fn build_swarm(
     kp: identity::Keypair,
     server: bool,
     root: [u8; 32],
     capacity: String,
     bootstrap: Option<(PeerId, Multiaddr)>,
+) -> libp2p::Swarm<Px> {
+    build_gated_swarm(kp, server, root, capacity, bootstrap, GateShared::new(false))
+}
+
+fn build_gated_swarm(
+    kp: identity::Keypair,
+    server: bool,
+    root: [u8; 32],
+    capacity: String,
+    bootstrap: Option<(PeerId, Multiaddr)>,
+    gate: Arc<GateShared>,
 ) -> libp2p::Swarm<Px> {
     let swarm = SwarmBuilder::with_existing_identity(kp)
         .with_tokio()
@@ -3283,14 +3627,14 @@ fn build_swarm(
                 fail(St::REFUSED_STATE, &format!("peer score: {e}"));
             }
             Px {
-                kad,
+                kad: RelayOnly::new(kad, gate.clone()),
                 identify,
                 peer_rr: rr(PROTO_PEER, 1024, 16 * 1024),
                 stock_rr: rr(PROTO_STOCK, 1024, 16 * 1024),
                 bootstrap_rr: rr(PROTO_BOOT, 1024, BUNDLE_CAP as u64),
                 head_rr: rr(PROTO_HEAD, 4096, 64 * 1024),
                 blob_rr: rr(PROTO_BLOB, 128, BUNDLE_CAP as u64),
-                gossip,
+                gossip: RelayOnly::new(gossip, gate.clone()),
                 ping: ping::Behaviour::new(
                     ping::Config::new().with_interval(Duration::from_secs(30)),
                 ),
@@ -4294,6 +4638,7 @@ impl Node {
     }
 
     fn sync_shared(&self) {
+        self.gate_refresh_trusted();
         let live_roles = self
             .world
             .as_ref()
@@ -5555,7 +5900,7 @@ impl Node {
                 | St::HEAD_SKEW
                 | St::HEAD_BELOW_FLOOR
                 | St::REFUSED_STATE
-        );
+        ) && !e.detail.starts_with(admission::REFUSED_NOT_ADMITTED);
         let peer_key = peer
             .map(|p| hex::encode(p.to_bytes()))
             .unwrap_or_else(|| "local".to_string());
@@ -6083,7 +6428,15 @@ impl Node {
     /// control-signed relay set at their signed discovery endpoints. An answer is head news only:
     /// the fetch that follows reads the server's current peer record and runs every adoption check.
     fn recontact_relays(&mut self) {
-        if !self.cfg.recontact_relays
+        // The flag `--recontact-relays` is given by a supervisor that could read a run object BEFORE its
+        // session existed (a join bundle beside its trust directory). A learner that joined through open
+        // admission has no such file: its sidecar never got the flag, and after an outage longer than the
+        // peer records live (600 s) it asked nobody for the rest of its life (the first production run on
+        // hardware, 2026-12-18: the accepted head stood at 931 for 38 minutes; kit run g1). The same
+        // sealed parameter is in the run object of the head this process has ACCEPTED (verified at
+        // adoption): that is asked here, and the flag is no longer needed for it.
+        if (!self.cfg.recontact_relays
+            && !self.world.as_ref().is_some_and(world_seals_relay_loss_wait))
             || self.cfg.role != Role::Participant
             || !matches!(self.phase, Phase::Live)
         {
@@ -6256,6 +6609,7 @@ impl Node {
             .connected_peers()
             .copied()
             .filter(|pid| !known.contains(&pid.to_bytes()))
+            .filter(|pid| !self.gate.shared.on || self.gate_class(pid) != PeerClass::Guest)
             .collect();
         let _ = self
             .swarm
@@ -7179,9 +7533,10 @@ pub async fn run() {
         .ok();
     let mut cfg = parse_cfg();
     let contact_started = Instant::now();
-    match python_status(json!({"operation":"self-check"}), Duration::from_secs(3)) {
+    match python_status(json!({"operation":"self-check"}), schema_deadline()) {
         Ok(St::OK) => {}
         Ok(s) => fail(s, "schema adapter self-check"),
+        Err(St::RETRY_UNAVAILABLE) => fail(schema_deadline_expired("self-check", contact_started), "schema adapter self-check"),
         Err(s) => fail(s, "schema adapter self-check"),
     }
     if cfg.api.starts_with("unix:") {
@@ -7233,7 +7588,8 @@ pub async fn run() {
     let (plan, contact_run) = contact_plan(&cfg, &root, now_ms()).unwrap_or_else(|s| fail(s, "bootstrap inputs"));
     let contact_sources: BTreeMap<_, _> = plan.sources.iter().cloned().map(|s| (s.peer_id.clone(), s)).collect();
     let server = cfg.role == Role::Relay;
-    let mut swarm = build_swarm(
+    let gate = GateShared::new(cfg.admission_gate);
+    let mut swarm = build_gated_swarm(
         kp,
         server,
         root,
@@ -7241,6 +7597,7 @@ pub async fn run() {
         cfg.bootstrap
             .as_ref()
             .map(|b| parse_pinned(b).unwrap_or_else(|e| fail_f(e))),
+        gate.clone(),
     );
     if server {
         let listen = cfg
@@ -7263,6 +7620,7 @@ pub async fn run() {
         peer_id: local.to_string(),
         peer_seq: seq,
         peer_record_hex: peer_env.as_ref().map(hex::encode).unwrap_or_default(),
+        admission_gate: cfg.admission_gate,
         ..Shared::default()
     }));
     let (tx, mut rx) = mpsc::channel(64);
@@ -7405,6 +7763,7 @@ pub async fn run() {
         last_tick: Instant::now(),
         recontact_since: None,
         recontact_news_at: None,
+        gate: Gate::new(gate),
     };
     node.deadline = contact_started + node.cfg.deadline;
     if let Some(w) = &node.previous {
@@ -7436,6 +7795,7 @@ pub async fn run() {
             );
         }
         node.retry_fetches();
+        node.gate_tick();
         if matches!(node.phase, Phase::Contact) && !node.tried_dial && !node.targets.is_empty() {
             let due = node.redial_at.is_none_or(|t| Instant::now() >= t);
             if due {
@@ -7523,6 +7883,9 @@ impl Node {
                 }
             }
             SwarmEvent::ConnectionClosed { peer_id, connection_id, .. } => {
+                self.gate.inbound.remove(&connection_id);
+                self.gate.guests.remove(&connection_id);
+                self.gate.closing.remove(&connection_id);
                 self.peer_connections.remove(&connection_id);
                 let ips: BTreeSet<_> = self.peer_connections.values().filter(|(peer, _)| *peer == peer_id)
                     .flat_map(|(_, ips)| ips.iter().copied()).collect();
@@ -7535,6 +7898,9 @@ impl Node {
                     _ => None,
                 }).collect();
                 self.peer_connections.insert(connection_id, (peer_id, ips.clone()));
+                if self.gate.shared.on && endpoint.is_listener() {
+                    self.gate_opened(peer_id, connection_id, &ips);
+                }
                 self.peer_ips.entry(peer_id).or_default().extend(ips);
                 // Connection establishment is not a routing insert.
                 if matches!(self.phase, Phase::Contact)
@@ -7558,15 +7924,29 @@ impl Node {
             SwarmEvent::Behaviour(PxEvent::PeerRr(request_response::Event::Message {
                 message,
                 peer,
-                ..
+                connection_id,
             })) => {
-                self.on_rr(Rr::Peer, peer, message);
+                self.on_rr_from(Rr::Peer, peer, connection_id, message);
             }
             SwarmEvent::Behaviour(PxEvent::StockRr(request_response::Event::Message {
                 message,
-                ..
+                peer,
+                connection_id,
             })) => {
                 if let request_response::Message::Request { channel, .. } = message {
+                    match self.gate_decide(peer, connection_id, Served::StockRecord, None) {
+                        Decision::Serve => {}
+                        Decision::Refuse(reason) | Decision::RefuseAndClose(reason) => {
+                            if let Some(bytes) = self.gate_refused(peer, connection_id, reason) {
+                                let _ = self
+                                    .swarm
+                                    .behaviour_mut()
+                                    .stock_rr
+                                    .send_response(channel, CborBstr(bytes));
+                            }
+                            return;
+                        }
+                    }
                     if let Ok(bytes) = std::fs::read(self.cfg.volume.join("stock-peer-record.pb")) {
                         let _ = self
                             .swarm
@@ -7579,23 +7959,35 @@ impl Node {
             SwarmEvent::Behaviour(PxEvent::BootstrapRr(request_response::Event::Message {
                 message,
                 peer,
-                ..
+                connection_id,
             })) => {
-                self.on_rr(Rr::Boot, peer, message);
+                self.on_rr_from(Rr::Boot, peer, connection_id, message);
             }
             SwarmEvent::Behaviour(PxEvent::HeadRr(request_response::Event::Message {
                 message,
                 peer,
-                ..
+                connection_id,
             })) => {
-                self.on_rr(Rr::Head, peer, message);
+                self.on_rr_from(Rr::Head, peer, connection_id, message);
             }
             SwarmEvent::Behaviour(PxEvent::BlobRr(request_response::Event::Message {
                 message,
                 peer,
-                ..
+                connection_id,
             })) => {
-                self.on_rr(Rr::Blob, peer, message);
+                self.on_rr_from(Rr::Blob, peer, connection_id, message);
+            }
+            SwarmEvent::Behaviour(
+                PxEvent::PeerRr(request_response::Event::ResponseSent { connection_id, .. })
+                | PxEvent::StockRr(request_response::Event::ResponseSent { connection_id, .. })
+                | PxEvent::BootstrapRr(request_response::Event::ResponseSent { connection_id, .. })
+                | PxEvent::HeadRr(request_response::Event::ResponseSent { connection_id, .. })
+                | PxEvent::BlobRr(request_response::Event::ResponseSent { connection_id, .. }),
+            ) => {
+                // The closing refusal has left: close now instead of at the fallback time.
+                if self.gate.closing.remove(&connection_id).is_some() {
+                    let _ = self.swarm.close_connection(connection_id);
+                }
             }
             SwarmEvent::Behaviour(PxEvent::PeerRr(request_response::Event::OutboundFailure {
                 request_id,
@@ -7727,6 +8119,190 @@ impl Node {
         }
     }
 
+    /// Class of a peer under the admission gate.
+    fn gate_class(&self, peer: &PeerId) -> PeerClass {
+        let trusted = self.gate.shared.trusts(peer);
+        let g = self.shared.lock().expect("shared");
+        admission::classify(trusted, &g.admitted, &peer.to_bytes(), now_ms())
+    }
+
+    /// An inbound connection was established while the gate is on.
+    fn gate_opened(
+        &mut self,
+        peer: PeerId,
+        connection: libp2p::swarm::ConnectionId,
+        addresses: &BTreeSet<std::net::IpAddr>,
+    ) {
+        let class = self.gate_class(&peer);
+        self.gate.inbound.insert(connection, (peer, class == PeerClass::Trusted));
+        if class != PeerClass::Guest {
+            return;
+        }
+        let now = now_ms();
+        // Every address is counted; a connection with none cannot be bounded and is not kept.
+        let mut by_address = !addresses.is_empty();
+        for address in addresses {
+            by_address &= self.gate.door.admit(*address, now);
+        }
+        let reason = if !by_address {
+            Some("guest connections from this address")
+        } else if self.gate.guests.len() >= admission::GUEST_CONNECTIONS {
+            // Guests never take the connection slots of admitted peers.
+            Some("guest connection limit")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            let first = {
+                let mut g = self.shared.lock().expect("shared");
+                g.gate_closed += 1;
+                g.gate_turned_away += 1;
+                g.gate_turned_away == 1 || g.gate_turned_away % 1024 == 0
+            };
+            if first {
+                // A peer turned away at the door can come back at once: log sparsely.
+                self.gate_log(&peer, reason, true);
+            }
+            let _ = self.swarm.close_connection(connection);
+            return;
+        }
+        self.gate.guests.insert(connection, GuestBudget::new(now_ms()));
+    }
+
+    /// Decide one inbound request. With the gate off this is always `Serve`.
+    fn gate_decide(
+        &mut self,
+        peer: PeerId,
+        connection: libp2p::swarm::ConnectionId,
+        what: Served,
+        body: Option<&[u8]>,
+    ) -> Decision {
+        if !self.gate.shared.on {
+            return Decision::Serve;
+        }
+        if self.gate.closing.contains_key(&connection) {
+            return Decision::RefuseAndClose("connection closing");
+        }
+        let class = self.gate_class(&peer);
+        if class != PeerClass::Guest {
+            // Admitted since it connected: it no longer holds a guest slot.
+            self.gate.guests.remove(&connection);
+            return Decision::Serve;
+        }
+        let now = now_ms();
+        // A peer that stopped being trusted or admitted is a guest from its next request.
+        let budget = self.gate.guests.entry(connection).or_insert_with(|| GuestBudget::new(now));
+        let decision = admission::decide(class, what, Some(budget), body, now);
+        if matches!(decision, Decision::Serve) {
+            self.shared.lock().expect("shared").gate_guest_served += 1;
+        }
+        decision
+    }
+
+    /// Account one refusal. Returns the refusal to send, or None when the
+    /// connection is already closing and nothing more is sent on it.
+    fn gate_refused(
+        &mut self,
+        peer: PeerId,
+        connection: libp2p::swarm::ConnectionId,
+        reason: &'static str,
+    ) -> Option<Vec<u8>> {
+        if self.gate.closing.contains_key(&connection) {
+            return None;
+        }
+        let refusals = self.gate.guests.get(&connection).map_or(0, GuestBudget::refusals);
+        let close = refusals >= admission::GUEST_REFUSALS_BEFORE_CLOSE
+            || self.gate.guests.get(&connection).is_none_or(|b| b.expired(now_ms()));
+        {
+            let mut g = self.shared.lock().expect("shared");
+            g.gate_refused += 1;
+            if close {
+                g.gate_closed += 1;
+            }
+        }
+        if refusals <= 1 || close {
+            // One line for a connection's first refusal and one for its close:
+            // a refused peer cannot grow this log by asking again.
+            self.gate_log(&peer, reason, close);
+        }
+        if close {
+            // The refusal just queued is sent first; the connection closes after.
+            self.gate.closing.insert(connection, Instant::now() + Duration::from_millis(500));
+        }
+        Some(gate_refusal(reason))
+    }
+
+    fn gate_log(&self, peer: &PeerId, reason: &str, close: bool) {
+        eprintln!(
+            "{}",
+            json!({
+                "event": "admission_refused",
+                "status": St::REFUSED_AUTH.to_string(),
+                "code": St::REFUSED_AUTH as u32,
+                "detail": admission::refusal_detail(reason),
+                "peer_id": peer.to_string(),
+                "closed": close,
+            })
+        );
+    }
+
+    /// The relay set the node validates now: accepted head and serving candidate.
+    fn gate_refresh_trusted(&self) {
+        if !self.gate.shared.on {
+            return;
+        }
+        let mut trusted = BTreeSet::new();
+        for w in [self.world.as_ref(), self.serving_world()].into_iter().flatten() {
+            if let Ok(trust) = build_trust(w, &self.root, now_ms()) {
+                trusted.extend(trust.set.peers().cloned());
+            }
+        }
+        *self.gate.shared.trusted.lock().expect("gate") = trusted;
+    }
+
+    /// Periodic gate work: due closes, aged guests, and connections whose
+    /// routing grant no longer matches the peer's place in the relay set.
+    fn gate_tick(&mut self) {
+        if !self.gate.shared.on {
+            return;
+        }
+        let now = Instant::now();
+        let due: Vec<_> = self.gate.closing.iter().filter(|(_, at)| now >= **at).map(|(c, _)| *c).collect();
+        for connection in due {
+            self.gate.closing.remove(&connection);
+            let _ = self.swarm.close_connection(connection);
+        }
+        if now.duration_since(self.gate.refreshed) < Duration::from_secs(1) {
+            return;
+        }
+        self.gate.refreshed = now;
+        self.gate_refresh_trusted();
+        let wall = now_ms();
+        let mut close = Vec::new();
+        for (connection, (peer, granted)) in &self.gate.inbound {
+            if self.gate.closing.contains_key(connection) {
+                continue;
+            }
+            let class = self.gate_class(peer);
+            if class != PeerClass::Guest {
+                self.gate.guests.remove(connection);
+            }
+            if (class == PeerClass::Trusted) != *granted {
+                // It reconnects and is then given, or not given, the relay streams.
+                close.push((*connection, *peer, "relay set membership changed"));
+            } else if class == PeerClass::Guest
+                && self.gate.guests.get(connection).is_some_and(|b| b.expired(wall))
+            {
+                close.push((*connection, *peer, "guest connection age"));
+            }
+        }
+        for (connection, peer, reason) in close {
+            self.shared.lock().expect("shared").gate_closed += 1;
+            self.gate_log(&peer, reason, true);
+            let _ = self.swarm.close_connection(connection);
+        }
+    }
+
     fn rr_fail(&mut self, mine: bool) {
         if !mine {
             return;
@@ -7734,10 +8310,17 @@ impl Node {
         self.fetch_failed(ferr(St::RETRY_UNAVAILABLE, "HANDSHAKE_FAILED"));
     }
 
-    fn on_rr(
+    /// Unit tests drive requests and responses without a connection; the gate is off there.
+    #[cfg(test)]
+    fn on_rr(&mut self, which: Rr, peer: PeerId, message: request_response::Message<CborBstr, CborBstr>) {
+        self.on_rr_from(which, peer, libp2p::swarm::ConnectionId::new_unchecked(0), message);
+    }
+
+    fn on_rr_from(
         &mut self,
         which: Rr,
         peer: PeerId,
+        connection: libp2p::swarm::ConnectionId,
         message: request_response::Message<CborBstr, CborBstr>,
     ) {
         use request_response::Message;
@@ -7747,6 +8330,29 @@ impl Node {
             } => {
                 if matches!(which, Rr::Head) && !request.0.is_empty() {
                     self.observe_direct_head_announcement(&peer, &request.0);
+                }
+                let served = match which {
+                    Rr::Peer => Served::PeerRecord,
+                    Rr::Boot => Served::Bundle,
+                    Rr::Head => Served::Head,
+                    Rr::Blob => Served::Blob,
+                };
+                let body = matches!(which, Rr::Blob).then_some(request.0.as_slice());
+                match self.gate_decide(peer, connection, served, body) {
+                    Decision::Serve => {}
+                    Decision::Refuse(reason) | Decision::RefuseAndClose(reason) => {
+                        let Some(bytes) = self.gate_refused(peer, connection, reason) else {
+                            return; // Already closing: nothing more is sent.
+                        };
+                        let b = self.swarm.behaviour_mut();
+                        let _ = match which {
+                            Rr::Peer => b.peer_rr.send_response(channel, CborBstr(bytes)),
+                            Rr::Boot => b.bootstrap_rr.send_response(channel, CborBstr(bytes)),
+                            Rr::Head => b.head_rr.send_response(channel, CborBstr(bytes)),
+                            Rr::Blob => b.blob_rr.send_response(channel, CborBstr(bytes)),
+                        };
+                        return;
+                    }
                 }
                 let bytes = match which {
                     Rr::Peer => self.serve_peer(),
@@ -7769,7 +8375,12 @@ impl Node {
                 if bytes.is_empty() && !matches!(which, Rr::Peer) {
                     return;
                 }
-                let _ = peer;
+                if matches!(which, Rr::Boot) {
+                    // A guest may then fetch exactly the bodies this bundle left out.
+                    if let Some(budget) = self.gate.guests.get_mut(&connection) {
+                        budget.grant_bodies(bundle_omitted_bodies(&bytes));
+                    }
+                }
                 let send = |node: &mut Node| match which {
                     Rr::Peer => {
                         let _ = node
@@ -7806,6 +8417,31 @@ impl Node {
                 request_id,
                 response,
             } => {
+                if let Some(detail) = gate_refusal_detail(&response.0) {
+                    let ours = match which {
+                        Rr::Peer => self.live.wait_peer == Some(request_id),
+                        Rr::Boot => self.live.wait_bundle == Some(request_id),
+                        Rr::Blob => self.live.wait_blob.contains_key(&request_id),
+                        Rr::Head => false,
+                    };
+                    if ours && Some(peer) == self.live.server {
+                        // The relay named its refusal: report that, not a content failure.
+                        self.fetch_failed(ferr(St::REFUSED_AUTH, detail));
+                        return;
+                    }
+                    if matches!(which, Rr::Head)
+                        && (self.head_sessions.contains_key(&request_id)
+                            || self.completed_head_sessions.contains_key(&request_id))
+                    {
+                        // Recorded only; the head session below ends as for any reply
+                        // that carries no head.
+                        self.record_trust_rejection(&ferr(St::REFUSED_AUTH, detail.clone()), Some(peer));
+                        eprintln!(
+                            "{}",
+                            json!({"event":"fetch_rejected", "status":St::REFUSED_AUTH.to_string(), "detail":detail})
+                        );
+                    }
+                }
                 if matches!(which, Rr::Head) {
                     self.shared.lock().expect("shared").head_fetch_bytes += response.0.len() as u64;
                     let active_peer = self.head_sessions.remove(&request_id);
@@ -9087,6 +9723,7 @@ print(cbor.encode(cbor.sorted_iarray(rows, ('domain','partition','k'))).hex())"#
                 seed_hex: None,
                 root_hex: None,
                 recontact_relays: false,
+                admission_gate: false,
             },
             seed,
             seq: 1,
@@ -9138,6 +9775,7 @@ print(cbor.encode(cbor.sorted_iarray(rows, ('domain','partition','k'))).hex())"#
             last_tick: Instant::now(),
             recontact_since: None,
             recontact_news_at: None,
+            gate: Gate::new(GateShared::new(false)),
         };
         node.finish_adopt(world);
         node
@@ -11661,7 +12299,8 @@ print(cbor.encode(cbor.sorted_iarray(rows, ('domain','partition','k'))).hex())"#
             volume: volume.into(), listen: None, api: "127.0.0.1:0".into(), bootstrap: None,
             bootstrap_source: None, bootstrap_cache: None, bootstrap_run_id: None,
             ready: None, deadline: Duration::from_secs(1), withhold: false, uncertified: false,
-            test_probe: false, evil_gossip: None, seed_hex: None, root_hex: None, recontact_relays: false }
+            test_probe: false, evil_gossip: None, seed_hex: None, root_hex: None, recontact_relays: false,
+            admission_gate: false }
     }
 
     fn python_identity(volume: &Path) {
@@ -12277,6 +12916,34 @@ print(cbor.encode(cbor.sorted_iarray(rows, ('domain','partition','k'))).hex())"#
         atomic_write(&volume.0.join("launch_generation"), b"0").unwrap();
         assert!(supervised_identity(&volume.0).is_err());
         assert!(!volume.0.join("peer.seq").exists());
+    }
+
+    #[test]
+    fn blackout_recontact_is_selected_by_the_accepted_run_object() {
+        let sealed = cbor::map(&[(
+            "legacy_trunk_home",
+            cbor::map(&[("outage", cbor::map(&[("relay_loss_wait_s", Value::Uint(3600))]))]),
+        )]);
+        assert!(run_object_seals_relay_loss_wait(&sealed));
+        for other in [
+            cbor::map(&[]),
+            cbor::map(&[("legacy_trunk_home", cbor::map(&[]))]),
+            cbor::map(&[("legacy_trunk_home", cbor::map(&[("outage", cbor::map(&[]))]))]),
+            cbor::map(&[(
+                "legacy_trunk_home",
+                cbor::map(&[("outage", cbor::map(&[("relay_loss_wait_s", Value::Uint(0))]))]),
+            )]),
+            cbor::map(&[(
+                "legacy_trunk_home",
+                cbor::map(&[("outage", cbor::map(&[("relay_loss_wait_s", Value::Text("3600".into()))]))]),
+            )]),
+        ] {
+            assert!(!run_object_seals_relay_loss_wait(&other));
+        }
+        // the accepted world of the test fixture seals no outage block: no recontact without the flag
+        let volume = TestVolume::new();
+        let node = authority_node(&volume.0);
+        assert!(!world_seals_relay_loss_wait(node.world.as_ref().unwrap()));
     }
 
     #[tokio::test]

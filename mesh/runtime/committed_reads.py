@@ -71,6 +71,12 @@ class CidCache:
         self._lock = threading.Lock()
         self._closure_cache = OrderedDict()
         self._closure_lock = threading.Lock()
+        # Off: two threads that miss the same CID both fetch it (the behaviour of every release so
+        # far).  On (a learner's own choice, mesh/participant/local_options.py): the second thread
+        # waits, inside its own budget, for the first one's verified bytes.
+        self.single_flight = False
+        self._inflight = {}
+        self.single_flight_waits = 0
 
     def get_verified_closure(self, key):
         with self._closure_lock:
@@ -94,24 +100,47 @@ class CidCache:
     def get(self, cid, fetch, budget, *, limit=H.MAX_SNAPSHOT_BYTES):
         budget.check()
         require(ids.is_cid(cid), D.REFUSED_DIGEST, "invalid CID")
-        with budget.locked(self._lock):
-            raw = self._items.get(cid)
-            if raw is not None:
-                require(len(raw) <= limit, D.REFUSED_LIMIT, "read object too large")
-                self._items.move_to_end(cid)
-                return raw
-        raw = fetch(cid)
-        budget.check()
-        require(raw is not None, D.RETRY_UNAVAILABLE, "closure bytes unavailable")
-        require(type(raw) is bytes and ids.cid(raw) == cid, D.REFUSED_DIGEST, "closure CID mismatch")
-        require(len(raw) <= limit, D.REFUSED_LIMIT, "read object too large")
-        with budget.locked(self._lock):
-            if cid not in self._items and len(raw) <= self.max_bytes:
-                while self._items and self._size + len(raw) > self.max_bytes:
-                    _, old = self._items.popitem(last=False)
-                    self._size -= len(old)
-                self._items[cid] = raw
-                self._size += len(raw)
+        mine = None
+        while True:
+            with budget.locked(self._lock):
+                raw = self._items.get(cid)
+                if raw is not None:
+                    require(len(raw) <= limit, D.REFUSED_LIMIT, "read object too large")
+                    self._items.move_to_end(cid)
+                    return raw
+                if not self.single_flight:
+                    break
+                other = self._inflight.get(cid)
+                if other is None:
+                    mine = self._inflight[cid] = threading.Event()
+                    break
+                self.single_flight_waits += 1
+            # Another thread is fetching this CID.  Wait for it within this caller's own deadline
+            # and cancellation; then look again.  If it failed, or its bytes were too large to
+            # keep, this caller fetches for itself: nothing is taken on another caller's word
+            # beyond what a cache hit already is (bytes whose CID was checked on arrival).
+            while not other.wait(0.01):
+                budget.check()
+            budget.check()
+        try:
+            raw = fetch(cid)
+            budget.check()
+            require(raw is not None, D.RETRY_UNAVAILABLE, "closure bytes unavailable")
+            require(type(raw) is bytes and ids.cid(raw) == cid, D.REFUSED_DIGEST, "closure CID mismatch")
+            require(len(raw) <= limit, D.REFUSED_LIMIT, "read object too large")
+            with budget.locked(self._lock):
+                if cid not in self._items and len(raw) <= self.max_bytes:
+                    while self._items and self._size + len(raw) > self.max_bytes:
+                        _, old = self._items.popitem(last=False)
+                        self._size -= len(old)
+                    self._items[cid] = raw
+                    self._size += len(raw)
+        finally:
+            if mine is not None:
+                with self._lock:
+                    if self._inflight.get(cid) is mine:
+                        del self._inflight[cid]
+                mine.set()
         budget.check()
         return raw
 

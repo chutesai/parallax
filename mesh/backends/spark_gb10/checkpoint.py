@@ -39,6 +39,67 @@ def _reuse_verified_banks_enabled() -> bool:
     return local_options.get('reuse_verified_expert_banks') is True
 
 
+def _link_unchanged_banks_enabled() -> bool:
+    """Learner-local option (never an environment variable); see mesh/participant/local_options.py."""
+    from mesh.participant import local_options
+    return local_options.get('ckpt_link_unchanged_banks') is True
+
+
+def _reuse_audit_every() -> int:
+    """Every N-th capture with ``ckpt_link_unchanged_banks`` derives every bank and compares."""
+    from mesh.participant import local_options
+    return int(local_options.get('ckpt_reuse_audit_every')) or 8
+
+
+def _deferred_hash_budget_bytes() -> int:
+    """Learner-local ``ckpt_deferred_hash_mib`` (0: off, the base behaviour): bytes of copied state that
+    may wait in memory to be packed and hashed after the capturing thread has gone on."""
+    from mesh.participant import local_options
+    return int(local_options.get('ckpt_deferred_hash_mib') or 0) << 20
+
+
+def _packed_chunk_size(dtype_name, n_elems) -> int:
+    """Exact length of the canonical packed chunk of ``n_elems`` elements (what ``_pack_chunk_hash`` writes)."""
+    nbytes = int(n_elems) * F.ITEMSIZE[dtype_name]
+    return (len(_cbor._head(4, 4)) + len(_cbor.encode('tensor')) + len(_cbor.encode(dtype_name))
+            + len(_cbor.encode([int(n_elems)])) + len(_cbor._head(2, nbytes)) + nbytes)
+
+
+def _ref_chunk_sizes(value):
+    """(digest, exact file size) of every chunk a manifest subtree references, in order."""
+    if type(value) is dict and set(value) == {REF}:
+        dtype, shape, digests = value[REF]
+        total, per_chunk = math.prod(shape), max(1, CHUNK // F.ITEMSIZE[dtype])
+        F.require(len(digests) == (total + per_chunk - 1) // per_chunk, 'reference chunk count differs')
+        for index, digest in enumerate(digests):
+            yield digest, _packed_chunk_size(dtype, min(per_chunk, total - index * per_chunk))
+    elif type(value) is dict:
+        for item in value.values():
+            yield from _ref_chunk_sizes(item)
+    elif type(value) in (tuple, list, set):
+        for item in value:
+            yield from _ref_chunk_sizes(item)
+
+
+def _link_reference_chunks(subtree, directories, linker) -> bool:
+    """Have the writer place every chunk of ``subtree`` from the files of an earlier local checkpoint.
+
+    Nothing is queued unless every chunk has a file of its exact size; False means "derive the bank".
+    The files are trusted as the hard-link option trusts them (name and size, written by this
+    learner); the bytes themselves are not passed through memory or hashed again here.
+    """
+    try:
+        chunks = list(dict(_ref_chunk_sizes(subtree)).items())
+        sources = linker.plan_links(chunks, directories)
+    except Exception as exc:
+        print(f'CHECKPOINT_BANK_REUSE_UNAVAILABLE link error={type(exc).__name__}: {exc}', flush=True)
+        return False
+    if sources is None:
+        return False
+    linker.enqueue_links(chunks, sources)
+    return True
+
+
 def _resident_tree_equals(obj, expected_tree) -> bool:
     """True when the object's resident state already hashes to ``expected_tree`` (chunk for chunk)."""
     import torch
@@ -666,6 +727,131 @@ class _ChunkPipeline:
             node[REF] = (dtype_name, shape, tuple(slot_list))
 
 
+class _DeferredPipeline:
+    """The chunk pipeline of a capture whose packing and hashing go on after the capturing thread.
+
+    The capturing (training) thread only COPIES each chunk out of the live tensor and hands it to the
+    pool; it waits only while more than ``max_bytes`` of copies are in flight. A thread of this object
+    takes the results in traversal order, hands each packed chunk to ``put`` (the writer's bounded queue)
+    and fills the digest slots; ``close()`` waits for it and completes the tree nodes. An error of any
+    chunk is raised by ``close()``.
+    """
+
+    copies_cpu_parts = True
+
+    def __init__(self, pool, put, *, max_bytes: int):
+        import threading
+        self._pool = pool
+        self._put = put
+        self._max_bytes = max(1, int(max_bytes))
+        self._cond = threading.Condition()
+        self._pending = deque()
+        self._in_flight_bytes = 0
+        self._nodes = []
+        self._done = False
+        self._error = None
+        self.peak_in_flight_bytes = 0
+        self.waited_s = 0.0
+        self.chunks = 0
+        self._thread = threading.Thread(target=self._drain, name='ckpt-deferred-hash', daemon=True)
+        self._thread.start()
+
+    def submit(self, cpu_part, dtype_name, slot_list, idx, nbytes):
+        import time as _time
+        with self._cond:
+            started = None
+            while self._error is None and self._in_flight_bytes > 0 and self._in_flight_bytes + nbytes > self._max_bytes:
+                if started is None:
+                    started = _time.monotonic()
+                self._cond.wait(timeout=0.5)
+            if started is not None:
+                self.waited_s += _time.monotonic() - started
+            if self._error is not None:
+                raise self._error
+            fut = self._pool.submit(_pack_chunk_hash, cpu_part, dtype_name)
+            self._pending.append((fut, slot_list, idx, nbytes))
+            self._in_flight_bytes += nbytes
+            self.peak_in_flight_bytes = max(self.peak_in_flight_bytes, self._in_flight_bytes)
+            self.chunks += 1
+            self._cond.notify_all()
+
+    def register_node(self, node, dtype_name, shape, slot_list):
+        self._nodes.append((node, dtype_name, shape, slot_list))
+
+    def _drain(self):
+        while True:
+            with self._cond:
+                while not self._pending and not self._done:
+                    self._cond.wait(timeout=0.5)
+                if not self._pending:
+                    return
+                fut, slot_list, idx, nbytes = self._pending.popleft()
+            try:
+                digest, payload = fut.result()
+                self._put(digest, payload)
+                slot_list[idx] = digest
+            except BaseException as exc:  # noqa: BLE001 - raised by close() on the completing thread
+                with self._cond:
+                    self._error = self._error or exc
+                    while self._pending:
+                        self._pending.popleft()[0].cancel()
+                    self._in_flight_bytes = 0
+                    self._cond.notify_all()
+                return
+            finally:
+                del fut
+            with self._cond:
+                self._in_flight_bytes = max(0, self._in_flight_bytes - nbytes)
+                self._cond.notify_all()
+
+    def close(self):
+        with self._cond:
+            self._done = True
+            self._cond.notify_all()
+        self._thread.join()
+        if self._error is not None:
+            raise self._error
+        for node, dtype_name, shape, slot_list in self._nodes:
+            node[REF] = (dtype_name, shape, tuple(slot_list))
+
+
+class PendingBundle:
+    """A capture whose chunks are still being packed and hashed (learner-local ``ckpt_deferred_hash_mib``).
+
+    ``resolve()`` waits for them, builds the manifest and returns the CheckpointBundle (once; an error of
+    the background work is raised there). ``manifest`` and ``digest`` resolve first, so a caller that knows
+    nothing of this object is held as before."""
+
+    def __init__(self, directory, complete):
+        self.directory = Path(directory)
+        self._complete = complete
+        self._lock = Lock()
+        self._bundle = None
+        self._error = None
+
+    def resolve(self):
+        with self._lock:
+            if self._error is not None:
+                raise self._error
+            if self._bundle is None:
+                try:
+                    self._bundle = self._complete()
+                except BaseException as exc:  # noqa: BLE001
+                    self._error = exc
+                    raise
+                finally:
+                    self._complete = None
+            return self._bundle
+
+    @property
+    def manifest(self):
+        return self.resolve().manifest
+
+    @property
+    def digest(self):
+        return self.resolve().digest
+
+
 def _tree(value, put, cache=None, *, pool=None, _pipeline=None):
     import torch
     from .streaming import Deferred
@@ -707,7 +893,12 @@ def _tree_walk(value, put, cache, pipeline):
             pipeline.register_node(node, dtype_name, shape, slot_list)
             for idx, start in enumerate(range(0, flat.numel(), per_chunk)):
                 part = flat[start:start+per_chunk]
-                cpu_part = part.to(device='cpu', copy=True) if part.is_cuda else part
+                if part.is_cuda:
+                    cpu_part = part.to(device='cpu', copy=True)
+                elif getattr(pipeline, 'copies_cpu_parts', False):
+                    cpu_part = part.clone()     # hashed after the capturing thread has gone on: its own copy
+                else:
+                    cpu_part = part
                 nbytes = int(part.numel() * value.element_size())
                 pipeline.submit(cpu_part, dtype_name, slot_list, idx, nbytes)
             if key is not None:
@@ -905,7 +1096,8 @@ def _validate(value, bundle, metadata=None):
     validate_chunk_inventory(value, metadata)
 
 
-def save(bindings, *, context, directory, steps=0, tokens=0, elapsed_ns=0, put_chunk=None, write_manifest=True, prev_directory=None):
+def save(bindings, *, context, directory, steps=0, tokens=0, elapsed_ns=0, put_chunk=None, write_manifest=True, prev_directory=None,
+         chunk_linker=None):
     import torch
     from .recipes import require_binding
     require_binding(bindings, context)
@@ -964,8 +1156,20 @@ def save(bindings, *, context, directory, steps=0, tokens=0, elapsed_ns=0, put_c
         ),
         flush=True,
     )
-    reuse_banks = _reuse_verified_banks_enabled()
-    reference = getattr(bindings.state_objects.get('coordinator'), '_bank_reference', None) if reuse_banks else None
+    link_banks = _link_unchanged_banks_enabled()
+    reuse_banks = _reuse_verified_banks_enabled() or link_banks
+    _coord_obj = bindings.state_objects.get('coordinator')
+    reference = getattr(_coord_obj, '_bank_reference', None) if reuse_banks else None
+    # Learner-local ckpt_link_unchanged_banks: every N-th capture that could reuse a bank derives
+    # all of them instead and compares (see _audit_reused below).  A difference ends the reuse for
+    # this process: the identity the reuse rests on was wrong once.
+    audit = False
+    if link_banks and getattr(_coord_obj, '_bank_reuse_refused', None) is not None:
+        reference = None
+    elif link_banks and reference is not None:
+        _since = int(getattr(_coord_obj, '_bank_reuse_captures', 0)) + 1
+        audit = _since >= _reuse_audit_every()
+        _coord_obj._bank_reuse_captures = 0 if audit else _since
 
     def _save_all(pool):
         """One pass over the state objects in their fixed order.
@@ -976,7 +1180,7 @@ def save(bindings, *, context, directory, steps=0, tokens=0, elapsed_ns=0, put_c
         coordinator's second encoding of it is taken from the reference (its chunks are read back
         from the local checkpoint and checked) instead of being unpacked, copied and repacked again.
         """
-        early, reused = {}, []
+        early, reused, audited = {}, [], []
         coord = bindings.state_objects.get('coordinator')
         if reference is not None and callable(getattr(coord, 'bank_fingerprint', None)):
             for key, subtree in reference.offnode.items():
@@ -993,34 +1197,116 @@ def save(bindings, *, context, directory, steps=0, tokens=0, elapsed_ns=0, put_c
                 except Exception as exc:
                     print(f'CHECKPOINT_BANK_REUSE_UNAVAILABLE key={key} error={type(exc).__name__}: {exc}', flush=True)
                     unchanged = False
-                if unchanged and _reemit_reference_chunks(subtree, reference.directories, put, pool):
+                if unchanged and audit:
+                    audited.append(key)
+                elif unchanged and link_banks and chunk_linker is not None:
+                    if _link_reference_chunks(subtree, reference.directories, chunk_linker):
+                        reused.append(key)
+                elif unchanged and _reemit_reference_chunks(subtree, reference.directories, put, pool):
                     reused.append(key)
         for name, obj in bindings.state_objects.items():
             started = time.monotonic()
             if name in early:
                 state[name], started, ended = early[name]
             elif name == 'coordinator' and reused:
-                tree = _tree(obj.checkpoint_state(skip_banks=reused), put, cache, pool=pool)
+                tree = _tree(obj.checkpoint_state(skip_banks=reused), put, cache, pool=pool,
+                             _pipeline=deferred_pipeline[0] if deferred_pipeline else None)
                 derived = tree.get('offnode_code_banks') or {}
                 order = list(reference.offnode) + [k for k in derived if k not in reference.offnode]
                 state[name] = dict(tree, offnode_code_banks={
                     k: (reference.offnode[k] if k in reused else derived[k]) for k in order if k in reused or k in derived})
                 ended = time.monotonic()
             else:
-                state[name] = _tree(getattr(obj, 'checkpoint_state', obj.state_dict)(), put, cache, pool=pool)
+                state[name] = _tree(getattr(obj, 'checkpoint_state', obj.state_dict)(), put, cache, pool=pool,
+                                    _pipeline=deferred_pipeline[0] if deferred_pipeline else None)
                 ended = time.monotonic()
-            print(json.dumps(dict(event='checkpoint_object_saved', name=name, seconds=ended-started)), flush=True)
+            print(json.dumps(dict(event='checkpoint_object_saved', name=name, seconds=ended-started,
+                                  **(dict(deferred_hash=True) if deferred_pipeline and name not in early else {}))), flush=True)
+        return reused, audited
+
+    def _after_all(reused, audited):
+        if audited:
+            _audit_reused(audited)
         if reuse_banks:
             total = len(reference.offnode) if reference is not None else None
             print('CHECKPOINT_CAPTURE_BANKS ' + json.dumps(dict(
                 reused_from_reference=len(reused),
-                derived_again=(total - len(reused)) if total is not None else None), sort_keys=True), flush=True)
+                derived_again=(total - len(reused)) if total is not None else None,
+                **(dict(linked_not_read=bool(chunk_linker is not None), audit=bool(audit),
+                        audited_equal=len(audited) - len(audit_differs)) if link_banks else {})),
+                sort_keys=True), flush=True)
 
+    audit_differs = []
+
+    def _audit_reused(keys):
+        """Full derivation against the reference, for the banks a capture would have reused.
+
+        ``state['coordinator']`` was derived from the resident state just now.  Each bank in ``keys``
+        passed the reuse test (same resident hash tree, same fingerprint), so its derived subtree
+        must be the reference's, chunk for chunk.  If it is not, the checkpoint being written is the
+        derived (right) one, the difference is reported as a checkpoint alert, and this process
+        never reuses a bank again.
+        """
+        derived = state['coordinator'].get('offnode_code_banks') or {}
+        for key in keys:
+            if key not in derived or F.pack(derived[key]) != F.pack(reference.offnode[key]):
+                audit_differs.append(key)
+        if audit_differs:
+            _coord_obj._bank_reuse_refused = 'reuse_audit_differs'
+            print('LEGACY_TRUNK_CHECKPOINT_ALERT ' + json.dumps(dict(
+                reason='checkpoint_reuse_audit_differs', step=int(steps), banks=sorted(str(k) for k in audit_differs),
+                effect='this checkpoint is fully derived; bank reuse is off for the rest of this process; '
+                       'checkpoints since the last audit may not restore'), sort_keys=True), flush=True)
+
+    deferred_pipeline = []
+    deferred_budget = _deferred_hash_budget_bytes() if (put_chunk is not None and not write_manifest) else 0
+    if deferred_budget > 0:
+        # Learner-local ckpt_deferred_hash_mib: the capturing thread copies; packing, hashing, the manifest
+        # and the bank reference follow on other threads (PendingBundle). The banks that are hashed to decide
+        # their reuse are hashed here as before (the decision needs their digests).
+        save_pool = ThreadPoolExecutor(max_workers=max(1, save_workers), thread_name_prefix='ckpt-hash')
+        try:
+            deferred_pipeline.append(_DeferredPipeline(save_pool, put, max_bytes=deferred_budget))
+            copy_started = time.monotonic()
+            done = _save_all(save_pool)
+            rng = dict(cpu=snapshot_tree(torch.get_rng_state()))
+            if bindings.device.startswith('cuda'): rng['cuda'] = snapshot_tree(torch.cuda.get_rng_state(bindings.device))
+            copied_s = time.monotonic() - copy_started
+        except BaseException:
+            try:
+                if deferred_pipeline:
+                    deferred_pipeline[0].close()
+            except BaseException:  # noqa: BLE001 - the first error is the one raised
+                pass
+            save_pool.shutdown(wait=False)
+            raise
+
+        def _complete():
+            from mesh.runtime.fleet_formats.spark_checkpoint import context_as_dict
+            pipeline = deferred_pipeline[0]
+            try:
+                hash_started = time.monotonic()
+                pipeline.close()
+                _after_all(*done)
+                if reuse_banks:
+                    establish_bank_reference(bindings, state, directory, previous=reference)
+                cache.clear()
+                manifest = F.pack(dict(format='spark-local-chunks-v1', context=context_as_dict(context), state=state,
+                                       rng=rng, steps=steps, tokens=tokens, elapsed_ns=elapsed_ns))
+                print('CHECKPOINT_DEFERRED_HASH ' + json.dumps(dict(
+                    step=int(steps), capture_thread_s=round(copied_s, 3), waited_for_budget_s=round(pipeline.waited_s, 3),
+                    background_s=round(time.monotonic() - hash_started, 3), chunks=int(pipeline.chunks),
+                    peak_in_flight_bytes=int(pipeline.peak_in_flight_bytes), budget_bytes=int(deferred_budget)),
+                    sort_keys=True), flush=True)
+                return CheckpointBundle(directory, manifest)
+            finally:
+                save_pool.shutdown(wait=False)
+        return PendingBundle(directory, _complete)
     if save_workers <= 1:
-        _save_all(None)
+        _after_all(*_save_all(None))
     else:
         with ThreadPoolExecutor(max_workers=save_workers, thread_name_prefix='ckpt-hash') as save_pool:
-            _save_all(save_pool)
+            _after_all(*_save_all(save_pool))
     if reuse_banks:
         establish_bank_reference(bindings, state, directory, previous=reference)
     del cache
@@ -1094,7 +1380,8 @@ def restore(backend, bundle, authority, *, progress_interval_s=30.0):
     fast_restore = _fast_restore_enabled()
     # Learner-local join options (off by default: the source is then the bundle itself).
     from . import join_diet as _join_diet
-    source = _join_diet.source_for(bundle, row['state'], tree=_tree, decode=_decode)
+    source = _join_diet.source_for(bundle, row['state'], tree=_tree, decode=_decode,
+                                   heartbeat=getattr(backend, 'permission', None))
     reader = RestoreReader(
         source,
         refcounts=refcounts,
@@ -1275,7 +1562,7 @@ def restore(backend, bundle, authority, *, progress_interval_s=30.0):
         torch.cuda.set_rng_state(materialize_tree(row['rng']['cuda']), backend.bindings.device)
         F.require(snapshot_tree(torch.cuda.get_rng_state(backend.bindings.device)) == row['rng']['cuda'], 'CUDA RNG readback differs')
     backend._steps, backend._tokens, backend._elapsed_ns = row['steps'], row['tokens'], row['elapsed_ns']
-    if _reuse_verified_banks_enabled():
+    if _reuse_verified_banks_enabled() or _link_unchanged_banks_enabled():
         # The whole resident state has just been compared with this manifest.
         establish_bank_reference(backend.bindings, row['state'], bundle.directory)
 

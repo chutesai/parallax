@@ -13,7 +13,9 @@ for heterogeneous Apple Mac (MLX/CPU) vs NVIDIA Spark (CUDA) numerics.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import re
 import hmac
 import math
 from dataclasses import dataclass, field
@@ -188,6 +190,32 @@ class ReferenceAttributionResult:
     reason: str = ""
 
 
+_WINDOW_KEY = re.compile(r"^win:[0-9a-f]+:f(\d+):.*:v(\d+)$")
+_SKETCH_B64 = "f32le:"
+
+
+def _window_key_parts(key: str) -> tuple[int, int] | None:
+    """(fragment, version) of a block-window key (``UpdateGuardsEngine._redundant_window_key``), or None."""
+    m = _WINDOW_KEY.match(str(key))
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _sketch_floats(sketch: np.ndarray) -> list[float]:
+    return [float(x) for x in sketch.tolist()]
+
+
+def _pack_sketch(sketch: np.ndarray) -> str:
+    """A sketch as the base64 of its little-endian float32 bytes (exact; a third of the decimal text)."""
+    return _SKETCH_B64 + base64.b64encode(np.asarray(sketch, dtype="<f4").tobytes()).decode("ascii")
+
+
+def _unpack_sketch(value) -> np.ndarray:
+    """Either form of a saved sketch: the packed text or the list of numbers."""
+    if isinstance(value, str) and value.startswith(_SKETCH_B64):
+        return np.frombuffer(base64.b64decode(value[len(_SKETCH_B64):]), dtype="<f4").astype(np.float32)
+    return np.asarray(value, dtype=np.float32)
+
+
 class RedundantAssignmentValidator:
     """Secretly samples grants for 2-learner redundant execution, compares on CPU, and attributes disputes via reference recomputation."""
 
@@ -207,7 +235,48 @@ class RedundantAssignmentValidator:
     def pending_disputes(self) -> list[DisputedPairRecord]:
         return list(self._disputed.values())
 
-    def to_state_dict(self) -> dict[str, Any]:
+    def forget_committed_windows(self, fragment_id: int, version: int) -> int:
+        """Drop the pending first submissions of block windows of ``fragment_id`` at or below ``version``.
+
+        A window key names its fragment, class and VERSION (``win:<blocks>:f<fragment>:<class>:v<version>``):
+        its pair can only be an offer merged into that same version, and every offer of a version is
+        observed when the version commits. Once the fragment has committed ``version`` no later offer can
+        carry such a key, so the entry can never be compared: it is not state a successor needs. Keys of any
+        other form (a plain grant id, when grant scope is off) are never dropped here. Returns the number
+        dropped."""
+        # the keys are taken in one step: another fragment's commit may add a window while this loop runs
+        # (record_commit enters windows without the guard's lock; two fragments close side by side under
+        # parallel_fragment_close), and a dict that grows under a loop over it ends the loop with an error
+        dead = [key for key in list(self._pending)
+                if (parsed := _window_key_parts(key)) is not None and parsed[0] == int(fragment_id) and parsed[1] <= int(version)]
+        for key in dead:
+            self._pending.pop(key, None)
+        return len(dead)
+
+    def to_state_dict(self, *, fragment_id: int | None = None, committed_version: int | None = None,
+                      live_only: bool = False) -> dict[str, Any]:
+        """The validator's durable state. With ``live_only`` (a fragment's checkpoint under the sealed
+        ``guard_windows_live_only``): of the pending and disputed windows only those of ``fragment_id``
+        (each window then stands in ONE fragment's checkpoint, not in every one), of the pending ones only
+        those above ``committed_version`` (see ``forget_committed_windows``), and every sketch as its
+        float32 bytes (base64) instead of a list of decimal numbers. Keys that name no fragment are kept
+        whole, as before. Without ``live_only``: everything, as before."""
+        if live_only:
+            def mine(key: str, *, pending: bool) -> bool:
+                parsed = _window_key_parts(key)
+                if parsed is None:
+                    return True
+                if fragment_id is not None and parsed[0] != int(fragment_id):
+                    return False
+                return not (pending and committed_version is not None and parsed[1] <= int(committed_version))
+            # both lists are taken in one step before they are filtered (see forget_committed_windows)
+            pending_items = [(g, v) for g, v in list(self._pending.items()) if mine(g, pending=True)][-1024:]
+            disputed_items = [(g, r) for g, r in list(self._disputed.items()) if mine(g, pending=False)][-512:]
+            pack = _pack_sketch
+        else:
+            pending_items = list(self._pending.items())[-1024:]
+            disputed_items = list(self._disputed.items())[-512:]
+            pack = _sketch_floats
         return {
             "secret_hex": self._secret.hex(),
             "agreements": {str(k): int(v) for k, v in sorted(self.agreements.items())},
@@ -215,8 +284,8 @@ class RedundantAssignmentValidator:
             "confirmed_cheats": {str(k): int(v) for k, v in sorted(self.confirmed_cheats.items())},
             "reference_checks": int(self.reference_checks),
             "pending": {
-                str(gid): [str(ident), [float(x) for x in sk.tolist()]]
-                for gid, (ident, sk) in list(self._pending.items())[-1024:]
+                str(gid): [str(ident), pack(sk)]
+                for gid, (ident, sk) in pending_items
             },
             "disputed": {
                 str(gid): {
@@ -227,10 +296,10 @@ class RedundantAssignmentValidator:
                     "rel_l2": float(rec.rel_l2),
                     "reason": rec.reason,
                     "round_id": int(rec.round_id),
-                    "sketch_a": [float(x) for x in rec.sketch_a.tolist()],
-                    "sketch_b": [float(x) for x in rec.sketch_b.tolist()],
+                    "sketch_a": pack(rec.sketch_a),
+                    "sketch_b": pack(rec.sketch_b),
                 }
-                for gid, rec in list(self._disputed.items())[-512:]
+                for gid, rec in disputed_items
             },
         }
 
@@ -259,7 +328,7 @@ class RedundantAssignmentValidator:
         self.reference_checks = max(self.reference_checks, int(data.get("reference_checks", 0))) if merge else int(data.get("reference_checks", 0))
         for gid, pair in (data.get("pending") or {}).items():
             if isinstance(pair, list) and len(pair) == 2:
-                self._pending[str(gid)] = (str(pair[0]), np.asarray(pair[1], dtype=np.float32))
+                self._pending[str(gid)] = (str(pair[0]), _unpack_sketch(pair[1]))
         for gid, d in (data.get("disputed") or {}).items():
             if isinstance(d, dict):
                 self._disputed[str(gid)] = DisputedPairRecord(
@@ -270,8 +339,8 @@ class RedundantAssignmentValidator:
                     rel_l2=float(d["rel_l2"]),
                     reason=str(d.get("reason", "")),
                     round_id=int(d.get("round_id", 0)),
-                    sketch_a=np.asarray(d["sketch_a"], dtype=np.float32),
-                    sketch_b=np.asarray(d["sketch_b"], dtype=np.float32),
+                    sketch_a=_unpack_sketch(d["sketch_a"]),
+                    sketch_b=_unpack_sketch(d["sketch_b"]),
                 )
 
     def should_duplicate_grant(self, grant_id: str) -> bool:

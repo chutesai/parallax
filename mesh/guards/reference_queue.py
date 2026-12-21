@@ -57,28 +57,59 @@ class ReferenceSpool:
             _atomic_write(path, json.dumps(doc, sort_keys=True).encode("utf-8"))
         return rid
 
-    def take_results(self, *, prefix: str = "") -> Iterator[tuple[dict[str, Any], bytes | None]]:
+    def _consume_result_path(self, path: Path) -> tuple[dict[str, Any], bytes | None] | None:
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        payload = None
+        if doc.get("payload_sha256"):
+            bin_path = path.with_suffix(".bin")
+            if not bin_path.is_file():
+                return None  # the worker writes the payload first; a result without it is not complete
+            payload = bin_path.read_bytes()
+            if hashlib.sha256(payload).hexdigest() != doc["payload_sha256"]:
+                doc = dict(doc, ok=False, error="payload digest mismatch")
+                payload = None
+        for p in (path, path.with_suffix(".bin")):
+            try:
+                p.unlink()
+            except FileNotFoundError:
+                pass
+        return doc, payload
+
+    def take_result(self, request_id: str) -> tuple[dict[str, Any], bytes | None] | None:
+        """Consume the result for one specific request id if ready, else None."""
+        path = self.root / "res" / f"{_safe_id(request_id)}.json"
+        if not path.is_file():
+            return None
+        return self._consume_result_path(path)
+
+    def wait_result(
+        self, request_id: str, *, timeout_s: float = 15.0, poll_s: float = 0.01
+    ) -> tuple[dict[str, Any], bytes | None] | None:
+        """Wait up to `timeout_s` for one specific request id's result, consuming only that id."""
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        step = max(0.002, float(poll_s))
+        while True:
+            got = self.take_result(request_id)
+            if got is not None:
+                return got
+            left = deadline - time.monotonic()
+            if left <= 0.0:
+                return None
+            time.sleep(min(step, left))
+
+    def take_results(
+        self, *, prefix: str = "", exclude_prefixes: tuple[str, ...] = ()
+    ) -> Iterator[tuple[dict[str, Any], bytes | None]]:
         """Results not yet consumed (each is yielded once, then its files are removed)."""
         for path in sorted((self.root / "res").glob(f"{prefix}*.json")):
-            try:
-                doc = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
+            if exclude_prefixes and any(path.name.startswith(ex) for ex in exclude_prefixes):
                 continue
-            payload = None
-            if doc.get("payload_sha256"):
-                bin_path = path.with_suffix(".bin")
-                if not bin_path.is_file():
-                    continue  # the worker writes the payload first; a result without it is not complete
-                payload = bin_path.read_bytes()
-                if hashlib.sha256(payload).hexdigest() != doc["payload_sha256"]:
-                    doc = dict(doc, ok=False, error="payload digest mismatch")
-                    payload = None
-            yield doc, payload
-            for p in (path, path.with_suffix(".bin")):
-                try:
-                    p.unlink()
-                except FileNotFoundError:
-                    pass
+            got = self._consume_result_path(path)
+            if got is not None:
+                yield got
 
     # ---- worker side ---------------------------------------------------------------------------
     def pending(self) -> list[dict[str, Any]]:

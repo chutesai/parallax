@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import logging
 import socket
 import threading
 import codecs
@@ -32,6 +33,8 @@ from urllib.parse import urlsplit
 
 
 WATCH_FRAME_MAX_BYTES = 4 << 20
+
+log = logging.getLogger(__name__)
 
 
 class StoreUnavailable(RuntimeError):
@@ -219,18 +222,33 @@ class Member:
 class EtcdControlStore:
     """One etcd cluster. Thread-safe: one HTTP connection per (thread, endpoint)."""
 
+    # What builds the object that closes a socket at a deadline: (delay seconds, function) -> something with
+    # daemon, start() and cancel(). A thread per deadline in the base; the sealed
+    # relay_tier_policy.relay_capacity.store_deadline_watch replaces it in a relay process
+    # (mesh/control/deadline_watch.py: one thread for all of them).
+    _deadline_timer = staticmethod(lambda delay, fn: threading.Timer(delay, fn))    # the module's Timer, looked up per call
+
     def __init__(self, endpoints: Sequence[str], *, timeout: float = 5.0, member_api_timeout: float = 60.0,
                  expected_cluster_id: int | None = None, ssl_context: Any | None = None):
         if not endpoints:
             raise ValueError("no etcd endpoints")
         self.endpoints = list(endpoints)
         self.timeout = timeout
+        # Sealed relay_tier_policy.wide_area.store_attempt_ms (set by the relay runtime; None: as before): the
+        # longest ONE endpoint may take to connect, and to answer a READ, before the next endpoint is tried.
+        # Without it a voter that answers nothing takes the call's whole deadline (or ``timeout``) alone.
+        self.attempt_timeout: float | None = None
         self.member_api_timeout = member_api_timeout
         from mesh.runtime.backbone.tls import enforce_etcd_tls_endpoints, make_etcd_ssl_context
         enforce_etcd_tls_endpoints(self.endpoints)
         self._ssl_context = ssl_context
         if self._ssl_context is None and any(str(ep).startswith("https://") for ep in self.endpoints):
             self._ssl_context = make_etcd_ssl_context()
+        elif self._ssl_context is not None:
+            # a context the caller built: it is put under the sealed transport_security.pq_kex here
+            # too (a no-op without the key, and for a context that is already under it)
+            from mesh.runtime.backbone import pq_kex
+            pq_kex.apply_to_context(self._ssl_context, what="control store client")
         self._local = threading.local()
         self._lock = threading.Lock()
         self.stats: dict[str, int] = {}
@@ -239,6 +257,8 @@ class EtcdControlStore:
         self._verified_at: dict[str, float] = {}
         self._quarantined: set[str] = set()
         self._active_sockets = {}
+        # The endpoint the last watch of this store was opened on (None: none yet, the first of the list).
+        self._watch_endpoint: str | None = None
 
     @property
     def request_context(self):
@@ -442,16 +462,21 @@ class EtcdControlStore:
                         if timeout <= 0:
                             errors.append(f"{ep}: deadline reached before connect")
                             break
+                    _connect_s = timeout or self.timeout
+                    if self.attempt_timeout is not None:
+                        _connect_s = min(_connect_s, self.attempt_timeout)
                     if url.scheme == "https":
                         conn = http.client.HTTPSConnection(
-                            url.hostname, url.port, timeout=timeout or self.timeout, context=self._ssl_context
+                            url.hostname, url.port, timeout=_connect_s, context=self._ssl_context
                         )
                     else:
-                        conn = http.client.HTTPConnection(url.hostname, url.port, timeout=timeout or self.timeout)
+                        conn = http.client.HTTPConnection(url.hostname, url.port, timeout=_connect_s)
                     conn.connect()   # failure here: provably not sent
                     conns[ep] = conn
                 # Every request runs under its own deadline, also on a pooled connection.
                 conn.timeout = timeout or self.timeout
+                if self.attempt_timeout is not None and not mutating:
+                    conn.timeout = min(conn.timeout, self.attempt_timeout)     # a read: the next endpoint can answer it
                 if conn.sock is not None:
                     conn.sock.settimeout(conn.timeout)
             except OSError as exc:
@@ -471,14 +496,15 @@ class EtcdControlStore:
                 if remaining <= 0:
                     errors.append(f"{ep}: deadline reached before reconnect")
                     break
-                conn.timeout = remaining
+                conn.timeout = remaining if self.attempt_timeout is None else min(remaining, self.attempt_timeout)
                 try:
                     conn.connect()
                 except OSError as exc:
                     conns.pop(ep, None)
                     errors.append(f"{ep}: reconnect {exc}")
                     continue
-                conn.sock.settimeout(max(0.001, deadline - time.monotonic()))
+                _left = max(0.001, deadline - time.monotonic())
+                conn.sock.settimeout(_left if self.attempt_timeout is None or mutating else min(_left, self.attempt_timeout))
             if deadline is not None:
                 # One absolute deadline across send, headers and body: a timer closes the socket at the
                 # deadline, so the call fails (AmbiguousCommit for mutations) instead of overrunning.
@@ -490,7 +516,7 @@ class EtcdControlStore:
                             sk.shutdown(socket.SHUT_RDWR)
                     except OSError:
                         pass
-                watchdog = threading.Timer(max(0.0, deadline - time.monotonic()), _expire)
+                watchdog = self._deadline_timer(max(0.0, deadline - time.monotonic()), _expire)
                 watchdog.daemon = True
                 watchdog.start()
             try:
@@ -569,6 +595,7 @@ class EtcdControlStore:
                     raise AmbiguousCommit(f'{ep}{path}: malformed reply: {exc}') from None
                 errors.append(f'{ep}: malformed reply')
                 continue
+            self.last_reply_monotonic = time.monotonic()    # read by request_line.StoreTrouble
             return result
         raise mark_read_deadline(StoreUnavailable("; ".join(errors) or "no endpoints"),
                                  mutating=mutating, errors=errors)
@@ -842,10 +869,39 @@ class EtcdControlStore:
     # -- watch -------------------------------------------------------------
     def watch(self, prefix: str, start_revision: int, *, prev_kv: bool = False,
               endpoint: str | None = None) -> "Watch":
-        endpoint = endpoint or self.endpoints[0]
-        if endpoint not in self.endpoints or endpoint in self._quarantined:
+        """A watch stream. With ``endpoint`` named: that endpoint alone, as ever.
+
+        Without: the stream is opened on the endpoint this store's last watch was opened on (the first of
+        the list until one had to move); an endpoint that refuses the connection, or accepts it and gives
+        no first frame within ``timeout`` (a dead peer that looks alive), is passed over for the next of
+        the list, before anything is given to the caller. While the first endpoint answers nothing differs
+        from a watch on the first endpoint. A stream that ends later ends as ever (``error`` set): the
+        caller opens the watch again from the revision after the last one it was given, and that opening
+        finds a live endpoint the same way. The watch does not go back to an earlier endpoint by itself.
+        """
+        if endpoint is not None:
+            if endpoint not in self.endpoints or endpoint in self._quarantined:
+                raise StoreUnavailable('watch endpoint outside pinned cluster hints')
+            return Watch(self, prefix, start_revision, prev_kv=prev_kv, endpoint=endpoint)
+        with self._lock:
+            usable = [e for e in self.endpoints if e not in self._quarantined]
+            last = getattr(self, "_watch_endpoint", None)
+        if not usable:
             raise StoreUnavailable('watch endpoint outside pinned cluster hints')
-        return Watch(self, prefix, start_revision, prev_kv=prev_kv, endpoint=endpoint)
+        at = usable.index(last) if last in usable else 0
+        order = usable[at:] + usable[:at]
+        return Watch(self, prefix, start_revision, prev_kv=prev_kv, endpoint=order[0], candidates=order)
+
+    def _watch_opened(self, endpoint: str, prefix: str, passed_over: Sequence[str]) -> None:
+        """A watch's first frame arrived from ``endpoint``: the next watch starts there."""
+        with self._lock:
+            moved = getattr(self, "_watch_endpoint", None) not in (None, endpoint) or bool(passed_over)
+            self._watch_endpoint = endpoint
+            if moved:
+                self.stats["watch_moved"] = self.stats.get("watch_moved", 0) + 1
+        if moved:
+            log.warning("control store watch %s opened on %s; did not open on: %s", prefix, endpoint,
+                        "; ".join(passed_over) or "(the endpoint of the watch before it)")
 
     # -- cluster membership ---------------------------------------------------
     def member_list(self, *, linearizable: bool = True, deadline: float | None = None) -> list[Member]:
@@ -904,14 +960,20 @@ class Watch:
     Iterating yields ``WatchBatch`` per revision. Raises ``Compacted`` when the start
     revision was compacted; the caller then re-snapshots (A7-03). A broken stream ends
     the iterator with ``self.error`` set; the caller treats the cache as unready.
+
+    ``candidates`` (given by ``EtcdControlStore.watch`` when the caller named no endpoint): the endpoints to
+    try in order. One that does not give a first frame is passed over; ``endpoint`` is then the one the
+    stream is on. Once a frame has arrived the stream is on that endpoint until it ends.
     """
 
-    def __init__(self, store: EtcdControlStore, prefix: str, start_revision: int, *, prev_kv: bool, endpoint: str):
+    def __init__(self, store: EtcdControlStore, prefix: str, start_revision: int, *, prev_kv: bool, endpoint: str,
+                 candidates: Sequence[str] | None = None):
         self.store = store
         self.prefix = prefix
         self.start_revision = start_revision
         self.prev_kv = prev_kv
         self.endpoint = endpoint
+        self.candidates = list(candidates) if candidates else [endpoint]
         self.error: BaseException | None = None
         self._conn: http.client.HTTPConnection | None = None
         self._closed = False
@@ -919,6 +981,9 @@ class Watch:
 
     def close(self) -> None:
         self._closed = True
+        self._close_stream()
+
+    def _close_stream(self) -> None:
         if self._conn is not None:
             try:
                 if self._sock is not None:
@@ -928,104 +993,127 @@ class Watch:
             self._conn.close()
 
     def __iter__(self) -> Iterator[WatchBatch]:
-        url = urlsplit(self.endpoint)
         req = {"create_request": {"key": _b64(self.prefix), "range_end": _b64(prefix_end(self.prefix.encode())),
                                   "start_revision": str(self.start_revision), "prev_kv": self.prev_kv,
                                   "progress_notify": True}}
+        passed_over: list[str] = []
         try:
-            if url.scheme == 'https':
-                self._conn = http.client.HTTPSConnection(
-                    url.hostname, url.port, timeout=self.store.timeout, context=self.store._ssl_context
-                )
-            else:
-                self._conn = http.client.HTTPConnection(url.hostname, url.port, timeout=self.store.timeout)
-            # Refresh identity for this connection, independently of all prior
-            # streams and KV requests. Each frame must also identify itself.
-            self.store._verified.discard(self.endpoint)
-            self._conn.connect()
-            self._sock = self._conn.sock
-            def expire():
-                try:
-                    if self._sock is not None:
-                        self._sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-            watchdog = threading.Timer(self.store.timeout, expire)
-            watchdog.daemon = True
-            watchdog.start()
-            self._conn.request("POST", url.path.rstrip("/") + "/v3/watch", json.dumps(req).encode(),
-                               {"Content-Type": "application/json"})
-            resp = self._conn.getresponse()
-            if resp.status != 200:
-                raise StoreError('watch HTTP status '+str(resp.status))
-            decoder = json.JSONDecoder()
-            utf8 = codecs.getincrementaldecoder('utf-8')()
-            buf = ""
-            while not self._closed:
-                # Read at most one byte beyond the cap to distinguish a full
-                # bounded frame from an oversized one, including split UTF-8.
-                # A 1 MiB head_delivery txn base64-encodes to ~1.4 MiB in etcd JSON.
-                remaining = WATCH_FRAME_MAX_BYTES - len(buf.encode()) - len(utf8.getstate()[0])
-                chunk = resp.read1(min(65536, remaining+1)) if hasattr(resp, "read1") else resp.read(1)
-                if not chunk:
-                    if not self._closed:
-                        self.error = StoreUnavailable('watch stream ended before cancellation')
+            for attempt, endpoint in enumerate(self.candidates):
+                if self._closed:
                     break
-                buf += utf8.decode(chunk)
-                if len(buf.encode()) + len(utf8.getstate()[0]) > WATCH_FRAME_MAX_BYTES:
-                    raise StoreError('watch frame exceeds 4 MiB')
-                while True:
-                    buf = buf.lstrip()
-                    if not buf:
-                        break
-                    try:
-                        obj, end = decoder.raw_decode(buf)
-                    except ValueError:
-                        break
-                    buf = buf[end:]
-                    if not isinstance(obj, dict) or not isinstance(obj.get('result', obj), dict):
-                        self.store._accept_cluster(self.endpoint, None)
-                        raise StoreError('watch frame must be a result map')
-                    res = obj.get("result", obj)
-                    if not self.store._accept_cluster(self.endpoint, self.store._cluster_of(res)):
-                        raise StoreUnavailable('watch reply from a foreign or unidentified cluster')
-                    watchdog.cancel()
-                    watchdog = threading.Timer(self.store.timeout, expire)
+                self.endpoint = endpoint
+                url = urlsplit(self.endpoint)
+                frames = 0
+                watchdog = None
+                try:
+                    if url.scheme == 'https':
+                        self._conn = http.client.HTTPSConnection(
+                            url.hostname, url.port, timeout=self.store.timeout, context=self.store._ssl_context
+                        )
+                    else:
+                        self._conn = http.client.HTTPConnection(url.hostname, url.port, timeout=self.store.timeout)
+                    # Refresh identity for this connection, independently of all prior
+                    # streams and KV requests. Each frame must also identify itself.
+                    self.store._verified.discard(self.endpoint)
+                    self._conn.connect()
+                    self._sock = self._conn.sock
+                    def expire(sock=self._sock):
+                        try:
+                            if sock is not None:
+                                sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                    watchdog = self.store._deadline_timer(self.store.timeout, expire)
                     watchdog.daemon = True
                     watchdog.start()
-                    if "error" in obj:
-                        raise StoreError(str(obj["error"]))
-                    if int(res.get("compact_revision", 0) or 0):
-                        raise Compacted(int(res["compact_revision"]))
-                    if res.get("canceled"):
-                        raise StoreError(f"watch canceled: {res.get('cancel_reason', '')}")
-                    events = res.get("events") or []
-                    if not events:
-                        continue
-                    by_rev: dict[int, list[WatchEvent]] = {}
-                    for ev in events:
-                        row = _row(ev["kv"])
-                        prev = _row(ev["prev_kv"]) if ev.get("prev_kv") else None
-                        by_rev.setdefault(row.mod_revision, []).append(
-                            WatchEvent(ev.get("type", "PUT"), row, prev))
-                    for rev in sorted(by_rev):
-                        # Idle/partial-frame deadlines bound network reads,
-                        # without charging time spent in the watch consumer.
+                    self._conn.request("POST", url.path.rstrip("/") + "/v3/watch", json.dumps(req).encode(),
+                                       {"Content-Type": "application/json"})
+                    resp = self._conn.getresponse()
+                    if resp.status != 200:
+                        raise StoreError('watch HTTP status '+str(resp.status))
+                    decoder = json.JSONDecoder()
+                    utf8 = codecs.getincrementaldecoder('utf-8')()
+                    buf = ""
+                    while not self._closed:
+                        # Read at most one byte beyond the cap to distinguish a full
+                        # bounded frame from an oversized one, including split UTF-8.
+                        # A 1 MiB head_delivery txn base64-encodes to ~1.4 MiB in etcd JSON.
+                        remaining = WATCH_FRAME_MAX_BYTES - len(buf.encode()) - len(utf8.getstate()[0])
+                        chunk = resp.read1(min(65536, remaining+1)) if hasattr(resp, "read1") else resp.read(1)
+                        if not chunk:
+                            if not self._closed:
+                                raise _WatchStreamEnded('watch stream ended before cancellation')
+                            break
+                        buf += utf8.decode(chunk)
+                        if len(buf.encode()) + len(utf8.getstate()[0]) > WATCH_FRAME_MAX_BYTES:
+                            raise StoreError('watch frame exceeds 4 MiB')
+                        while True:
+                            buf = buf.lstrip()
+                            if not buf:
+                                break
+                            try:
+                                obj, end = decoder.raw_decode(buf)
+                            except ValueError:
+                                break
+                            buf = buf[end:]
+                            if not isinstance(obj, dict) or not isinstance(obj.get('result', obj), dict):
+                                self.store._accept_cluster(self.endpoint, None)
+                                raise StoreError('watch frame must be a result map')
+                            res = obj.get("result", obj)
+                            if not self.store._accept_cluster(self.endpoint, self.store._cluster_of(res)):
+                                raise StoreUnavailable('watch reply from a foreign or unidentified cluster')
+                            frames += 1
+                            if frames == 1 and len(self.candidates) > 1:
+                                self.store._watch_opened(self.endpoint, self.prefix, passed_over)
+                            watchdog.cancel()
+                            watchdog = self.store._deadline_timer(self.store.timeout, expire)
+                            watchdog.daemon = True
+                            watchdog.start()
+                            if "error" in obj:
+                                raise StoreError(str(obj["error"]))
+                            if int(res.get("compact_revision", 0) or 0):
+                                raise Compacted(int(res["compact_revision"]))
+                            if res.get("canceled"):
+                                raise StoreError(f"watch canceled: {res.get('cancel_reason', '')}")
+                            events = res.get("events") or []
+                            if not events:
+                                continue
+                            by_rev: dict[int, list[WatchEvent]] = {}
+                            for ev in events:
+                                row = _row(ev["kv"])
+                                prev = _row(ev["prev_kv"]) if ev.get("prev_kv") else None
+                                by_rev.setdefault(row.mod_revision, []).append(
+                                    WatchEvent(ev.get("type", "PUT"), row, prev))
+                            for rev in sorted(by_rev):
+                                # Idle/partial-frame deadlines bound network reads,
+                                # without charging time spent in the watch consumer.
+                                watchdog.cancel()
+                                yield WatchBatch(rev, by_rev[rev])
+                                watchdog = self.store._deadline_timer(self.store.timeout, expire)
+                                watchdog.daemon = True
+                                watchdog.start()
+                except (Compacted, StoreError):
+                    raise
+                except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError, KeyError) as exc:
+                    # AttributeError: http.client after a concurrent close() of the connection.
+                    if not self._closed:
+                        if frames == 0 and attempt + 1 < len(self.candidates):
+                            # This endpoint gave no frame at all (connection refused, or accepted and silent for
+                            # the whole bound): nothing was given to the caller, the next endpoint is asked.
+                            passed_over.append(f"{self.endpoint} ({type(exc).__name__}: {exc})")
+                            continue
+                        self.error = (StoreUnavailable(str(exc)) if isinstance(exc, _WatchStreamEnded) else exc)
+                finally:
+                    if watchdog is not None:
                         watchdog.cancel()
-                        yield WatchBatch(rev, by_rev[rev])
-                        watchdog = threading.Timer(self.store.timeout, expire)
-                        watchdog.daemon = True
-                        watchdog.start()
-        except (Compacted, StoreError):
-            raise
-        except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError, KeyError) as exc:
-            # AttributeError: http.client after a concurrent close() of the connection.
-            if not self._closed:
-                self.error = exc
+                    self._close_stream()
+                break
         finally:
-            if 'watchdog' in locals():
-                watchdog.cancel()
-            self.close()
+            self._closed = True
+
+
+class _WatchStreamEnded(OSError):
+    """The server ended the stream (reported to the caller as ``StoreUnavailable``, as ever)."""
 
 
 def now_ms() -> int:

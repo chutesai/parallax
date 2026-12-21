@@ -568,7 +568,7 @@ def export_routed_cut(router, binding):
             legacy_grants_cut_enabled, legacy_grants_archive_scan_required,
             legacy_grants_fenced_subjects, legacy_grants_retained_window,
             legacy_grants_retained_complete_qs, legacy_grants_row_included)
-        from . import learner_tier as _LT
+        from . import learner_tier as _LT, validator_set as _VS
         learner_tier_on = _LT.is_enabled(policy)
         legacy_grants = legacy_grants_cut_enabled(policy)
         preserve_training = legacy_grants_archive_scan_required(policy) if legacy_grants else False
@@ -600,6 +600,7 @@ def export_routed_cut(router, binding):
                     any(p.domain in domains and k.startswith(prefix) for domains, prefix in SNAPSHOT_SOURCES.values()) or
                     k in READ_SOURCE_KEYS.get(p.domain, ()) or
                     grant_shard_counters_source_included(policy, p.domain, k) or
+                    _VS.cut_exports(policy, p.domain, k) or
                     k.startswith(READ_SOURCE_PREFIXES.get(p.domain, ())) or
                     router.ro['v'] == 2 and (k.startswith(V2_EFFECT_SOURCE_PREFIXES.get(p.domain, ())) or
                         services_replay_source(p.domain, k, values[k])) or

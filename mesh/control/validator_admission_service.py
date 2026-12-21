@@ -28,6 +28,7 @@ import queue
 import selectors
 import socket
 import socketserver
+import ssl
 import threading
 import time
 import urllib.error
@@ -40,12 +41,18 @@ from mesh.wire import cbor, ids
 from mesh.wire.status import DynError, DynStatus as D
 
 
+from mesh.runtime import said_hooks as _said_hooks
 logger = logging.getLogger(__name__)
 
 
 def _require(cond: bool, status: D, detail: str = "") -> None:
     if not cond:
         raise DynError(status, detail)
+
+
+def _attest_service():
+    from mesh.control import attestation_service
+    return attestation_service
 
 
 def _require_majority_quorum(vmap: Mapping[str, Any], threshold: int) -> None:
@@ -323,8 +330,163 @@ class _BoundedIdSet:
             return iter(list(self._ids))
 
 
+def admission_server_tls_context(
+    *, ca_path: Path | str, cert_path: Path | str, key_path: Path | str, role: str,
+    require_client_cert: bool, run_object: Mapping[str, Any] | None = None, what: str = "admission",
+) -> ssl.SSLContext:
+    """TLS for an admission listener: a leaf of the run CA with the listener's role; with
+    ``require_client_cert`` the handshake itself refuses a caller without a run CA certificate."""
+    from mesh.runtime.backbone import pq_kex, tls as btls
+
+    for label, path in (("CA", ca_path), ("certificate", cert_path), ("key", key_path)):
+        if not path or not Path(path).is_file():
+            raise RuntimeError(f"REFUSED_TLS_CONFIG: {what}: unreadable TLS {label} file {str(path)!r}")
+    ca_pem = Path(ca_path).read_bytes()
+    btls.verify_ca_pin(ca_pem, btls.get_sealed_run_ca_sha256(run_object))
+    cert_pem = Path(cert_path).read_bytes()
+    try:
+        rg = btls.get_sealed_run_genesis_id(run_object)
+        if rg is not None:
+            btls.verify_cert_run_binding(cert_pem, expected_run_genesis_id=rg, ca_cert_pem=ca_pem)
+    except ValueError as exc:
+        raise RuntimeError(f"REFUSED_TLS_CONFIG: {what}: own certificate refused: {exc}") from None
+    own_role = btls.cert_role(cert_pem)
+    if own_role != role:
+        raise RuntimeError(f"REFUSED_TLS_CONFIG: {what}: own certificate role {own_role!r} is not {role!r}")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+    if require_client_cert:
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.load_verify_locations(cadata=ca_pem.decode("utf-8"))
+    return pq_kex.apply_to_context(ctx, what=what)
+
+
+def admission_client_tls_context(
+    *, ca_path: Path | str, cert_path: Path | str | None = None, key_path: Path | str | None = None,
+    run_object: Mapping[str, Any] | None = None, what: str = "admission client",
+) -> ssl.SSLContext:
+    """TLS for a caller of an admission listener: only the run CA (pinned by the sealed digest) is
+    trusted, the name is checked, and the caller's own certificate is presented when given."""
+    from mesh.runtime.backbone import pq_kex, tls as btls
+
+    if not ca_path or not Path(ca_path).is_file():
+        raise RuntimeError(f"REFUSED_TLS_CONFIG: {what}: unreadable TLS CA file {str(ca_path)!r}")
+    ca_pem = Path(ca_path).read_bytes()
+    btls.verify_ca_pin(ca_pem, btls.get_sealed_run_ca_sha256(run_object))
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.check_hostname = True
+    ctx.load_verify_locations(cadata=ca_pem.decode("utf-8"))
+    if cert_path or key_path:
+        if not cert_path or not key_path or not Path(cert_path).is_file() or not Path(key_path).is_file():
+            raise RuntimeError(f"REFUSED_TLS_CONFIG: {what}: partial client credentials ({str(cert_path)!r}, {str(key_path)!r})")
+        ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+    return pq_kex.apply_to_context(ctx, what=what)
+
+
+class _SignerTLS:
+    """What a caller of the validator signers needs: the client context and the checks of the
+    signer's certificate (run binding, role, and its name against the validator that answered)."""
+
+    def __init__(self, ctx: ssl.SSLContext, ca_pem: bytes, run_genesis_id: bytes | None) -> None:
+        self.ctx, self.ca_pem, self.run_genesis_id = ctx, ca_pem, run_genesis_id
+
+    @classmethod
+    def build(cls, *, ca_path: Path | str, cert_path: Path | str | None, key_path: Path | str | None,
+              run_object: Mapping[str, Any] | None) -> "_SignerTLS":
+        from mesh.runtime.backbone import tls as btls
+
+        ctx = admission_client_tls_context(ca_path=ca_path, cert_path=cert_path, key_path=key_path,
+                                           run_object=run_object, what="validator signer client")
+        return cls(ctx, Path(ca_path).read_bytes(), btls.get_sealed_run_genesis_id(run_object))
+
+    def connect(self, host: str, port: int, timeout: float) -> Any:
+        import http.client
+        from mesh.runtime.backbone import tls as btls
+
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=self.ctx)
+        conn.connect()
+        try:
+            der = conn.sock.getpeercert(binary_form=True)
+            pem = ssl.DER_cert_to_PEM_cert(der).encode("ascii")
+            if self.run_genesis_id is not None:
+                btls.verify_cert_run_binding(pem, expected_run_genesis_id=self.run_genesis_id, ca_cert_pem=self.ca_pem)
+            role = btls.cert_role(pem)
+            if role != btls.ROLE_ADMISSION_SIGNER:
+                raise ValueError(f"certificate role {role!r} is not {btls.ROLE_ADMISSION_SIGNER!r}")
+            from cryptography import x509 as _x509
+            from cryptography.x509.oid import NameOID as _NameOID
+            cns = _x509.load_pem_x509_certificate(pem).subject.get_attributes_for_oid(_NameOID.COMMON_NAME)
+            conn.mesh_peer_cn = str(cns[0].value) if cns else ""  # type: ignore[attr-defined]
+        except Exception as exc:
+            conn.close()
+            raise ConnectionError(f"REFUSED_TLS_PEER: validator signer {host}:{port}: {exc}") from None
+        return conn
+
+    @staticmethod
+    def name_mismatch(conn: Any, validator_id: str) -> str:
+        """'' when the signer's certificate was issued for the validator that signed the answer."""
+        cn = getattr(conn, "mesh_peer_cn", None)
+        if cn is None or cn == signer_cert_name(validator_id):
+            return ""
+        return f"REFUSED_TLS_PEER: signer certificate {cn!r} does not belong to validator {validator_id!r}"
+
+
+def signer_cert_name(validator_id: str) -> str:
+    return f"admission-signer-{validator_id}"
+
+
+def signer_listener_tls(
+    run_object: Mapping[str, Any] | None, *, ca_path: Any, cert_path: Any, key_path: Any, where: str,
+) -> dict[str, Any] | None:
+    """The ``enable_tls`` arguments of a validator signer listener, or None for plain HTTP.
+
+    A run that seals ``tls_required`` gets no plain HTTP listener: without the three files this
+    raises by name. With ``mtls_control`` in force the listener demands a run CA client certificate
+    and accepts the admission coordinator's role only."""
+    from mesh.runtime.backbone import tls as btls
+
+    given = [p for p in (ca_path, cert_path, key_path) if p]
+    if btls.is_sealed_tls_required(run_object) and len(given) != 3:
+        raise RuntimeError(
+            f"REFUSED_TLS_REQUIRED: {where}: the sealed RunObject requires TLS on this listener; the run CA "
+            "and the listener's certificate and key are required (plaintext HTTP is refused)"
+        )
+    if not given:
+        return None
+    if len(given) != 3:
+        raise RuntimeError(f"REFUSED_TLS_CONFIG: {where}: the run CA, the certificate and the key go together")
+    mtls = btls.is_mtls_control_enforced(run_object)
+    return {
+        "context": admission_server_tls_context(
+            ca_path=ca_path, cert_path=cert_path, key_path=key_path, role=btls.ROLE_ADMISSION_SIGNER,
+            require_client_cert=mtls, run_object=run_object, what="validator signer"),
+        "client_roles": ((btls.ROLE_ADMISSION_COORDINATOR,) if mtls else None),
+        "ca_pem": Path(ca_path).read_bytes(), "run_genesis_id": btls.get_sealed_run_genesis_id(run_object),
+        "what": "validator signer",
+    }
+
+
+def _signer_connection(url_scheme: str, host: str, port: int, timeout: float, signer_tls: "_SignerTLS | None") -> Any:
+    """A connected HTTP(S) connection to a validator signer. ``http``: as before."""
+    import http.client
+
+    if url_scheme == "https":
+        if signer_tls is None:
+            raise ConnectionError("REFUSED_TLS_CONFIG: an https validator signer URL needs the run CA (--tls-ca)")
+        return signer_tls.connect(host, port, timeout)
+    from mesh.runtime.backbone import tls as btls
+    if btls.is_sealed_tls_required():
+        raise ConnectionError(f"REFUSED_TLS_REQUIRED: sealed RunObject forbids plaintext validator signer {host}:{port}")
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    conn.connect()
+    return conn
+
+
 class _FrontConn:
-    __slots__ = ("sock", "addr", "host", "buf", "deadline", "reading", "opened", "authed", "early")
+    __slots__ = ("sock", "addr", "host", "buf", "deadline", "reading", "opened", "authed", "early", "hs")
 
     def __init__(self, sock: Any, addr: Any, buf: bytearray, deadline: float, reading: bool, opened: float,
                  authed: bool = False) -> None:
@@ -332,6 +494,7 @@ class _FrontConn:
         self.host = _peer_host(addr)
         self.authed = authed          # a request on this connection was authenticated by its handler
         self.early = False            # the request's class and limits were already checked at its headers
+        self.hs = False               # a TLS handshake is still to be completed by the front thread
 
 
 def _peer_host(addr: Any) -> str:
@@ -481,6 +644,69 @@ class _BoundedThreadingHTTPServer(http.server.HTTPServer):
         self.max_pending_accepts = max(8, min(int(self.max_pending_accepts), room - self.max_front_conns))
         self.max_front_conns_per_addr = max(1, min(int(self.max_front_conns_per_addr), self.max_front_conns // 2))
 
+    # TLS (off unless ``enable_tls`` is called before serving): the front thread completes every
+    # handshake without blocking, inside the same per-connection deadline as a request.
+    _tls_context: ssl.SSLContext | None = None
+    _tls_client_roles: frozenset | None = None
+    _tls_ca_pem: bytes = b""
+    _tls_run_genesis_id: bytes | None = None
+    _tls_what: str = "admission"
+
+    def enable_tls(self, context: ssl.SSLContext, *, client_roles: Sequence[str] | None = None,
+                   ca_pem: bytes = b"", run_genesis_id: bytes | None = None, what: str = "admission") -> None:
+        """Serve TLS on this listener. With ``client_roles`` the context must already require a client
+        certificate; its role (and run binding) is then checked after the handshake."""
+        if client_roles is not None and context.verify_mode != ssl.CERT_REQUIRED:
+            raise ValueError("client_roles needs a context that requires client certificates")
+        self._tls_context = context
+        self._tls_client_roles = frozenset(client_roles) if client_roles is not None else None
+        self._tls_ca_pem, self._tls_run_genesis_id, self._tls_what = bytes(ca_pem), run_genesis_id, str(what)
+        self._front_stats.setdefault("tls_refused", 0)
+
+    def get_request(self) -> tuple[Any, Any]:
+        sock, addr = super().get_request()
+        ctx = self._tls_context
+        if ctx is not None:
+            try:
+                sock.setblocking(False)
+                sock = ctx.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
+            except (OSError, ValueError):
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                raise OSError("tls wrap failed") from None
+        return sock, addr
+
+    def _front_handshake(self, conn: _FrontConn) -> bool:
+        """One non-blocking step of the TLS handshake. True when it is complete and the caller's
+        certificate (where one is required) is of an allowed role."""
+        try:
+            conn.sock.do_handshake()
+        except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError, InterruptedError):
+            return False
+        except (OSError, ValueError):
+            # plain HTTP on a TLS listener, no client certificate, or one the run CA did not issue
+            self._front_stats["tls_refused"] += 1
+            self._front_drop(conn)
+            return False
+        conn.hs = False
+        roles = self._tls_client_roles
+        if roles is not None:
+            from mesh.runtime.backbone import tls as btls
+            try:
+                der = conn.sock.getpeercert(binary_form=True)
+                btls.check_control_peer_cert(
+                    ssl.DER_cert_to_PEM_cert(der).encode("ascii") if der else None,
+                    allowed_roles=roles, ca_cert_pem=self._tls_ca_pem,
+                    expected_run_genesis_id=self._tls_run_genesis_id, what=self._tls_what,
+                )
+            except Exception as exc:  # noqa: BLE001 - any failure to prove the role refuses the caller
+                self._front_stats["tls_refused"] += 1
+                self._front_reply(conn, 403, {"ok": False, "status": "REFUSED_MTLS_CONTROL", "error": str(exc)})
+                return False
+        return True
+
     def __init__(self, server_address: tuple[str, int], handler_cls: type, *, max_workers: int = 64) -> None:
         self._fit_descriptor_limit()
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(8, int(max_workers)))
@@ -521,6 +747,12 @@ class _BoundedThreadingHTTPServer(http.server.HTTPServer):
     def _busy_reply(self, cls: str) -> tuple[int, dict[str, Any]]:
         return 503, {"ok": False, "error": "server busy"}
 
+    def _address_bound_reply(self) -> tuple[int, dict[str, Any], int] | None:
+        """What the unfinished request that an address gives up at its connection bound is told: (status,
+        answer, seconds to wait), or None to close it without an answer (as before; the admission coordinator
+        overrides this)."""
+        return None
+
     # ---- bytes held per address
 
     def _charge(self, host: str, delta: int) -> tuple[int, int]:
@@ -549,7 +781,9 @@ class _BoundedThreadingHTTPServer(http.server.HTTPServer):
         with self._conn_set_lock:
             self._active_conns.add(request)
         now = time.monotonic()
-        self._front_hand_over(_FrontConn(request, client_address, bytearray(), now + self.read_deadline_s, True, now))
+        fresh = _FrontConn(request, client_address, bytearray(), now + self.read_deadline_s, True, now)
+        fresh.hs = self._tls_context is not None
+        self._front_hand_over(fresh)
 
     def _front_hand_over(self, conn: _FrontConn) -> None:
         self._front_new.put(conn)
@@ -617,9 +851,16 @@ class _BoundedThreadingHTTPServer(http.server.HTTPServer):
             return
         host = conn.host
         victim: _FrontConn | None = None
+        answer: tuple[int, dict[str, Any], int] | None = None
         if self._addr_conns.get(host, 0) >= self.max_front_conns_per_addr:
             # this address is at its bound: it gives up one of its own, never someone else's
-            victim = self._front_oldest_idle(host) or self._front_oldest_unfinished(host)
+            victim = self._front_oldest_idle(host)
+            if victim is None:
+                victim = self._front_oldest_unfinished(host)
+                # an unfinished REQUEST is given up: a service may answer it instead of closing it without a
+                # word (an idle kept connection has no request to answer; a handshake still open cannot carry one)
+                if victim is not None and not victim.hs:
+                    answer = self._address_bound_reply()
         elif len(self._front_conns) >= self.max_front_conns:
             victim = self._front_oldest_idle(None)
             if victim is None:
@@ -627,7 +868,10 @@ class _BoundedThreadingHTTPServer(http.server.HTTPServer):
                 victim = self._front_oldest_unfinished(heaviest)
         if victim is not None:
             self._front_stats["evicted"] += 1
-            self._front_drop(victim)
+            if answer is not None:
+                self._front_reply(victim, answer[0], answer[1], retry_after_s=answer[2])
+            else:
+                self._front_drop(victim)
         try:
             conn.sock.setblocking(False)
             self._front_sel.register(conn.sock, selectors.EVENT_READ, conn)
@@ -694,9 +938,11 @@ class _BoundedThreadingHTTPServer(http.server.HTTPServer):
     def _front_read(self, conn: _FrontConn, now: float) -> None:
         if conn.sock not in self._front_conns:
             return
+        if conn.hs and not self._front_handshake(conn):
+            return
         try:
             data = conn.sock.recv(65536)
-        except (BlockingIOError, InterruptedError):
+        except (BlockingIOError, InterruptedError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
             return
         except OSError:
             data = b""
@@ -711,13 +957,15 @@ class _BoundedThreadingHTTPServer(http.server.HTTPServer):
         if self._front_account(conn, len(data)):
             self._front_try_dispatch(conn, now)
 
-    def _front_reply(self, conn: _FrontConn, code: int, obj: Mapping[str, Any]) -> None:
+    def _front_reply(self, conn: _FrontConn, code: int, obj: Mapping[str, Any], *, retry_after_s: int | None = None) -> None:
         """A short answer from the front thread itself (no worker), then the connection is closed."""
+        _said_hooks.http_refused(self, code, obj, conn.host)
         raw = json.dumps(obj, sort_keys=True).encode("utf-8")
-        phrase = {400: "Bad Request", 404: "Not Found", 429: "Too Many Requests",
+        phrase = {400: "Bad Request", 403: "Forbidden", 404: "Not Found", 429: "Too Many Requests",
                   431: "Request Header Fields Too Large", 503: "Service Unavailable"}.get(code, "Error")
+        wait = f"Retry-After: {int(retry_after_s)}\r\n" if retry_after_s is not None else ""
         head = (f"HTTP/1.1 {code} {phrase}\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\n"
-                "Connection: close\r\n\r\n").encode("ascii")
+                f"{wait}Connection: close\r\n\r\n").encode("ascii")
         try:
             conn.sock.send(head + raw)
         except OSError:
@@ -1166,6 +1414,7 @@ class ValidatorSigner:
                 "signed_revokes": self._signed_revokes,
                 "refused": self._refused,
                 "superseded_prepared_total": self._superseded_total,
+                "said": _said_hooks.said_snapshot(self),
             }
 
     def sign_admit_request(
@@ -1239,6 +1488,7 @@ class ValidatorSigner:
                 D.REFUSED_BINDING,
                 "record attestation_digest mismatch with request",
             )
+            _attest_service().signer_gate(self, req_doc, rec_payload, now_ms)
             inc_min, inc_max = OA.validate_incarnation_range(
                 rec_payload.get("incarnation_min"), rec_payload.get("incarnation_max"),
             )
@@ -1408,6 +1658,7 @@ class ValidatorSigner:
                     D.REFUSED_BINDING,
                     "record attestation_digest mismatch with request",
                 )
+                _attest_service().signer_gate(self, req_doc, rec_payload, now_ms)
                 OA.validate_incarnation_range(
                     rec_payload.get("incarnation_min"), rec_payload.get("incarnation_max"),
                 )
@@ -2291,7 +2542,8 @@ class ValidatorSignerHTTPServer(_BoundedThreadingHTTPServer):
     OTHER_WORKERS = 4
     POST_PATHS = frozenset((
         "/sign-admit", "/sign-admit-batch", "/sign-revoke", "/sign-log-entry", "/sign-log-head",
-        "/prepared-state", "/sign-abort", "/apply-abort", "/confirm-commit", "/sign-home-map"))
+        "/prepared-state", "/sign-abort", "/apply-abort", "/confirm-commit", "/sign-home-map",
+        "/attest-challenge", "/attest-evidence"))
 
     def __init__(self, server_address: tuple[str, int], signer: ValidatorSigner, *, max_workers: int = 64,
                  role: str = "all") -> None:
@@ -2321,6 +2573,14 @@ class ValidatorSignerHTTPServer(_BoundedThreadingHTTPServer):
     def _request_class(self, method: str, path: str, headers: Sequence[bytes] = ()) -> str | None:
         if method == "GET":
             return "other" if path in ("/healthz", "/stats") else None
+        if method == "POST" and path == VALIDATOR_SET_PATH:
+            # Only in a run that seals validator rotation (the signer then holds a link signer), and never
+            # on the revocation listener; otherwise the path does not exist: 404 at the headers, no body read.
+            return "sign" if (getattr(self.signer, "link_signer", None) is not None and self.role != "revocation") else None
+        if method == "POST" and path.startswith("/v1/content-key/"):
+            # sealed transport_security.content_keys only (signer.content_keys is None without it: 404 as before)
+            _ck = getattr(self.signer, "content_keys", None)
+            return "sign" if (_ck is not None and path in _ck.PATHS and self.role != "revocation") else None
         if method != "POST" or path not in self.POST_PATHS:
             return None
         lane = "sign"
@@ -2341,6 +2601,14 @@ class ValidatorSignerHTTPServer(_BoundedThreadingHTTPServer):
         return lane
 
 
+# Sealed validator_quorum.rotation only: the next link of the validator set, asked by the operator's command
+# (mesh.control.validator_set rotate). The caller's proof is the OPERATOR KEY's signature over exactly the
+# link asked for (the run's operator key, legacy_trunk_home.halt_resume_pubkey), checked before anything
+# else the caller brought is read; it is not a coordinator call and carries no coordinator signature.
+VALIDATOR_SET_PATH = "/sign-validator-set"
+VALIDATOR_SET_MAX_BODY = 4 * 1024 * 1024
+
+
 class _ValidatorSignerHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
@@ -2349,6 +2617,7 @@ class _ValidatorSignerHandler(http.server.BaseHTTPRequestHandler):
         return
 
     def _send_json(self, code: int, obj: Mapping[str, Any], *, req_nonce: bytes | None = None) -> None:
+        _said_hooks.http_refused(self.server, code, obj, self.client_address[0])
         raw = json.dumps(obj, sort_keys=True).encode("utf-8")
         auth_headers: dict[str, str] = {}
         if req_nonce is not None:
@@ -2393,6 +2662,23 @@ class _ValidatorSignerHandler(http.server.BaseHTTPRequestHandler):
         raw_body = self.rfile.read(length)
         signer: ValidatorSigner = self.server.signer  # type: ignore[attr-defined]
         req_nonce: bytes | None = None
+        if self.path == VALIDATOR_SET_PATH:
+            link_signer = getattr(signer, "link_signer", None)
+            if link_signer is None or length > VALIDATOR_SET_MAX_BODY:
+                self._send_json(404 if link_signer is None else 400, {"ok": False, "error": "not_found" if link_signer is None else "too_large"})
+                return
+            try:
+                answer = link_signer.handle_http(json.loads(raw_body.decode("utf-8")))
+            except DynError as exc:
+                with signer._lock:
+                    signer._refused += 1
+                self._send_json(403, {"ok": False, "status": exc.status.name, "error": str(exc)})
+                return
+            except Exception as exc:  # noqa: BLE001 - not a request of this endpoint
+                self._send_json(400, {"ok": False, "error": f"bad_request: {type(exc).__name__}"})
+                return
+            self._send_json(200, answer)
+            return
         try:
             now_ms = int(signer.clock())
             peer_pub, req_nonce = OA.verify_signer_rpc_request(
@@ -2428,6 +2714,14 @@ class _ValidatorSignerHandler(http.server.BaseHTTPRequestHandler):
         # Rate-limit strictly by the cryptographically authenticated peer key (NEVER caller-supplied body keys).
         peer_key = f"peer:{peer_pub.hex()[:24]}"
         try:
+            if self.path.startswith("/attest-"):     # sealed attestation only (mesh.control.attestation_service)
+                return self._send_json(200, _attest_service().signer_http(signer, self.path, req), req_nonce=req_nonce)
+            _ck = getattr(signer, "content_keys", None)
+            if _ck is not None and self.path in _ck.PATHS:
+                # epoch content keys: this validator's share holder (the caller is the coordinator, verified above)
+                _code, _res = _ck.handle_json(self.path, req)
+                self._send_json(_code, _res, req_nonce=req_nonce)
+                return
             if self.path == "/sign-admit":
                 page_map = {
                     str(k): base64.b64decode(v)
@@ -2552,13 +2846,16 @@ def collect_quorum_home_map_signature(
     validator_urls: Sequence[str],
     caller_seed: bytes,
     rpc_timeout_s: float = 2.0,
+    signer_tls: "_SignerTLS | None" = None,
 ) -> bytes:
     """Collect per-validator signatures over authenticated ``/sign-home-map`` and assemble a quorum CBOR envelope (Item 7)."""
     import http.client
     from urllib.parse import urlparse
+    from mesh.runtime.backbone import tls as _btls
     from mesh.runtime.trunk_home_map import DOMAIN_TRUNK_HOME_MAP
 
     ro = dict(run_object)
+    _btls.enforce_admission_tls_urls(list(validator_urls), what="validator signer", run_object=ro)
     vmap, threshold, _policy = OA.validator_map(ro)
     payload_cbor = cbor.encode(dict(home_map_payload))
     body_bytes = json.dumps({"home_map_payload_b64": base64.b64encode(payload_cbor).decode("ascii")}).encode("utf-8")
@@ -2583,8 +2880,9 @@ def collect_quorum_home_map_signature(
             "Content-Length": str(len(body_bytes)),
             **auth_hdrs,
         }
-        conn = http.client.HTTPConnection(host, port, timeout=eff_timeout)
+        conn = None
         try:
+            conn = _signer_connection(parsed.scheme, host, port, eff_timeout, signer_tls)
             conn.request("POST", "/sign-home-map", body=body_bytes, headers=headers)
             resp = conn.getresponse()
             raw_bytes = resp.read()
@@ -2603,12 +2901,16 @@ def collect_quorum_home_map_signature(
                 return None, None, f"{url}: {doc}"
             if str(doc.get("validator_id") or "") != verified_vid or verified_vid not in vmap:
                 return None, None, f"{url}: validator_id mismatch"
+            _bad_name = _SignerTLS.name_mismatch(conn, verified_vid)
+            if _bad_name:
+                return None, None, f"{url}: {_bad_name}"
             return verified_vid, base64.b64decode(doc["home_map_sig_b64"]), None
         except Exception as exc:
             return None, None, f"{url}: {exc}"
         finally:
             try:
-                conn.close()
+                if conn is not None:
+                    conn.close()
             except Exception:
                 pass
 
@@ -2673,6 +2975,7 @@ def start_validator_signer_server(
     pending_join_ttl_ms: int = 60_000,
     revoke_host: str | None = None,
     revoke_port: int | None = None,
+    attestation_release_dir: Path | str | None = None,
 ) -> ValidatorSignerHTTPServer:
     signer = ValidatorSigner(
         validator_id=validator_id,
@@ -2692,6 +2995,10 @@ def start_validator_signer_server(
         joiner_rate_burst=joiner_rate_burst,
         pending_join_ttl_ms=pending_join_ttl_ms,
     )
+    if attestation_release_dir is not None:
+        # sealed attestation / learner_protection: where this validator reads signed releases (and its own
+        # platform's verify library of the protection library) from, beside the control store's rows
+        signer.attestation_release_dir = Path(attestation_release_dir)
     srv = make_signer_servers(host=host, port=port, signer=signer, revoke_host=revoke_host, revoke_port=revoke_port)
     t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
     t.start()
@@ -2747,6 +3054,10 @@ class DistributedAdmissionCoordinator:
     capability pages, and tamper-evident log entries/heads to the control store.
     """
 
+    # The signers keep an idle connection for _BoundedThreadingHTTPServer.idle_keepalive_s (120 s).
+    KEPT_CONN_MAX_IDLE_S = 30.0
+    DIAL_FLOOR_S = 2.0
+
     def __init__(
         self,
         *,
@@ -2766,8 +3077,13 @@ class DistributedAdmissionCoordinator:
         coordinator_seed: bytes | None = None,
         max_batch_size: int | None = None,
         batch_coalesce_s: float = 0.004,
+        signer_tls: "_SignerTLS | None" = None,
     ) -> None:
         self.ro = dict(run_object)
+        self._signer_tls = signer_tls
+        from mesh.runtime.backbone import tls as _btls
+        _btls.enforce_admission_tls_urls(
+            [*validator_urls, *(revoke_validator_urls or ())], what="validator signer", run_object=self.ro)
         self.vmap, self.threshold, self.policy = OA.validator_map(self.ro)
         _require_majority_quorum(self.vmap, self.threshold)
         sealed_coord_pubs = set(self.policy.get("coordinator_pubkeys") or ())
@@ -2827,11 +3143,15 @@ class DistributedAdmissionCoordinator:
         self._conn_locks: dict[tuple[str, str], threading.Lock] = {}
         self._conns: dict[tuple[str, str], Any] = {}
         self._conn_busy_since: dict[tuple[str, str], float] = {}
+        self._conn_used_at: dict[tuple[str, str], float] = {}
         for lane in ("admit", "revoke"):
             for u in self.validator_urls:
                 self._conn_locks[(lane, u)] = threading.Lock()
         self._backoff_lock = threading.Lock()
         self._signer_backoff_until: dict[str, float] = {}
+        # what the signer calls that got NO answer ended with (reason text, bounded), for /stats
+        self._signer_calls_failed: dict[str, int] = {}
+        self._signer_connections_replaced = 0
         self._released = _BoundedIdSet(max(4096, 4 * int(OA.effective_max_nodes(self.ro))))
         self._admitted_total = 0
         self._revoked_total = 0
@@ -2844,6 +3164,7 @@ class DistributedAdmissionCoordinator:
     def _dial_url(self, lane: str, url: str) -> str:
         return self._revoke_dial.get(url, url) if lane == "revoke" else url
 
+    @_said_hooks.says_signer_errors
     def _call_validator(
         self,
         url: str,
@@ -2885,6 +3206,16 @@ class DistributedAdmissionCoordinator:
                         self._signer_backoff_until[dial] = time.monotonic() + 3.0
                     return url, None, "timeout"
                 conn = self._conns.get(ckey)
+                if conn is not None and (time.monotonic() - self._conn_used_at.get(ckey, 0.0)) >= self.KEPT_CONN_MAX_IDLE_S:
+                    # a signer closes a kept connection it has not heard on for its idle bound: one that
+                    # has been quiet for a good part of that is not used again
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    self._conns.pop(ckey, None)
+                    self._signer_connections_replaced += 1
+                    conn = None
                 reused_conn = conn is not None
                 req_nonce = os.urandom(16)
                 auth_hdrs = OA.sign_signer_rpc_request(
@@ -2905,12 +3236,21 @@ class DistributedAdmissionCoordinator:
                 }
                 try:
                     if conn is None:
-                        conn = http.client.HTTPConnection(host, port, timeout=rem)
-                        conn.connect()
+                        # A NEW connection (with mutual TLS: a handshake with two certificate checks) is
+                        # not held to what is left of a call's short wait: it gets DIAL_FLOOR_S at least,
+                        # and when it is ready too late for this call it is KEPT for the next one (the
+                        # caller's own wait has ended meanwhile; it is told "timeout" and asks again).
+                        conn = _signer_connection(parsed.scheme, host, port, max(rem, self.DIAL_FLOOR_S), self._signer_tls)
                         if conn.sock is not None:
                             conn.sock.setsockopt(_sock.IPPROTO_TCP, _sock.TCP_NODELAY, 1)
-                            conn.sock.settimeout(rem)
                         self._conns[ckey] = conn
+                        self._conn_used_at[ckey] = time.monotonic()
+                        rem = deadline - time.monotonic()
+                        if rem <= 0.05:
+                            return url, None, "timeout: the connection was ready after the call's wait"
+                        conn.timeout = rem
+                        if conn.sock is not None:
+                            conn.sock.settimeout(rem)
                     else:
                         conn.timeout = rem
                         if conn.sock is not None:
@@ -2918,6 +3258,7 @@ class DistributedAdmissionCoordinator:
                     conn.request("POST", path, body=body_bytes, headers=headers)
                     resp = conn.getresponse()
                     raw_bytes = resp.read()
+                    self._conn_used_at[ckey] = time.monotonic()
                     with self._backoff_lock:
                         self._signer_backoff_until.pop(dial, None)
                     try:
@@ -2937,6 +3278,9 @@ class DistributedAdmissionCoordinator:
                         claimed_vid = parsed_body.get("validator_id")
                         if claimed_vid is not None and str(claimed_vid) != verified_vid:
                             return url, None, f"signer_response_auth_failed: validator_id mismatch ({claimed_vid!r} != {verified_vid!r})"
+                        _bad_name = _SignerTLS.name_mismatch(conn, verified_vid)
+                        if _bad_name:
+                            return url, None, f"signer_response_auth_failed: {_bad_name}"
                         return url, parsed_body, None
                     try:
                         err_body = json.loads(raw)
@@ -2953,12 +3297,13 @@ class DistributedAdmissionCoordinator:
                     with self._backoff_lock:
                         self._signer_backoff_until[dial] = time.monotonic() + 3.0
                     return url, None, f"timeout: {exc}"
-                except (
-                    http.client.RemoteDisconnected,
-                    http.client.BadStatusLine,
-                    BrokenPipeError,
-                    ConnectionResetError,
-                ) as exc:
+                except (http.client.HTTPException, OSError) as exc:
+                    # Any failure of the connection itself that is not a timeout. On a KEPT connection the
+                    # usual cause is that the signer closed it meanwhile; what that looks like depends on
+                    # the transport: RemoteDisconnected or a broken pipe over plain HTTP, and over TLS
+                    # ssl.SSLEOFError ("EOF occurred in violation of protocol"), which was not in the
+                    # list here and so was counted as a failed signer. The call is made once more on a
+                    # new connection.
                     if conn is not None:
                         try:
                             conn.close()
@@ -2966,6 +3311,7 @@ class DistributedAdmissionCoordinator:
                             pass
                     self._conns.pop(ckey, None)
                     if reused_conn and attempt == 0 and (deadline - time.monotonic()) > 0.1:
+                        self._signer_connections_replaced += 1
                         continue
                     with self._backoff_lock:
                         self._signer_backoff_until[dial] = time.monotonic() + 2.0
@@ -3024,6 +3370,11 @@ class DistributedAdmissionCoordinator:
                 )
             except Exception as exc:
                 res = (u, None, str(exc))
+            if res[1] is None and res[2] and res[2] != "signer_busy":
+                why = str(res[2])[:80]
+                with self._backoff_lock:
+                    if why in self._signer_calls_failed or len(self._signer_calls_failed) < 64:
+                        self._signer_calls_failed[why] = self._signer_calls_failed.get(why, 0) + 1
             with cond:
                 results.append(res)
                 done_count += 1
@@ -3048,6 +3399,34 @@ class DistributedAdmissionCoordinator:
                 if rem <= 0:
                     return list(results)
                 cond.wait(timeout=rem)
+
+    @staticmethod
+    def _signer_gave_no_verdict(rb: Mapping[str, Any] | None) -> bool:
+        """True for a signer call that did not judge the request: no answer at all (the call failed or was
+        late), or the signer's own "not processed" answer (busy, over its rate)."""
+        if rb is None:
+            return True
+        if rb.get("ok"):
+            return False
+        return (str(rb.get("status") or "") in ("RETRY_UNAVAILABLE", "RATE_LIMITED")
+                or str(rb.get("error") or "").startswith(("server busy", "too many request bytes")))
+
+    def _short_of_signatures(self, responses: Sequence[tuple[str, dict[str, Any] | None, str | None]], got: int,
+                             what: str) -> DynError:
+        """The error for a quorum that was not collected. Two different things were one answer
+        (``REFUSED_SIGNATURE``): validators that JUDGED the request and did not sign, and validators the
+        coordinator could not reach in its wait (a dead connection, a late or busy signer). When the signers
+        that gave no verdict could still have completed the quorum the request was not judged:
+        ``RETRY_UNAVAILABLE`` (HTTP 503: a join client asks again). Otherwise ``REFUSED_SIGNATURE``."""
+        need = int(self.threshold)
+        no_verdict = sum(1 for _u, rb, _e in responses if self._signer_gave_no_verdict(rb))
+        no_verdict += max(0, len(self.validator_urls) - len(responses))     # not asked (backing off) or not back yet
+        if int(got) + no_verdict >= need:
+            return DynError(
+                D.RETRY_UNAVAILABLE,
+                f"{what}: {int(got)} of {need} validator signatures; {no_verdict} validator signer(s) gave no "
+                "verdict (not reached, late or busy): the request was not judged; retry")
+        return DynError(D.REFUSED_SIGNATURE, f"insufficient validator signatures for {what}: {int(got)} < {need}")
 
     def bootstrap_log_head(self) -> dict[str, Any]:
         """Bootstrap seq=0 validator-signed open-admit-log-head via distributed signers (no multi-seed process)."""
@@ -3078,11 +3457,8 @@ class DistributedAdmissionCoordinator:
                 for _, rb, _ in lh_responses
                 if rb and rb.get("ok") and rb.get("log_head_sig_b64")
             }
-            _require(
-                len(lh_sigs) >= self.threshold,
-                D.REFUSED_SIGNATURE,
-                f"insufficient validator signatures for seq=0 log head bootstrap: {len(lh_sigs)} < {self.threshold}",
-            )
+            if len(lh_sigs) < self.threshold:
+                raise self._short_of_signatures(lh_responses, len(lh_sigs), "seq=0 log head bootstrap")
             lh_vids = sorted(lh_sigs)[: self.threshold]
             lh_raw = OA.assemble_quorum_envelope(
                 self.ro, OA.DOMAIN_LOG_HEAD, lh_payload, {v: lh_sigs[v] for v in lh_vids}
@@ -3193,13 +3569,16 @@ class DistributedAdmissionCoordinator:
             atomic_puts: list[tuple[str, bytes]] = [
                 (str(suf), base64.b64decode(str(vb64))) for suf, vb64 in commit_puts_b64
             ]
+            # sealed attestation only: the device rows of the rolled-forward records, in the same transaction
+            attest_guard = _attest_service().recovery_guard(self, list(atomic_puts))
             atomic_puts.extend(
                 [
                     (OA.log_entry_suffix(target_seq), le_raw),
                     (OA.KEY_LOG_HEAD, lh_raw),
                 ]
             )
-            self.reader.put_many_atomic(atomic_puts, expect_head_raw=self._built_on_head_raw(head_doc))
+            self.reader.put_many_atomic(
+                atomic_puts, expect_head_raw=self._built_on_head_raw(head_doc), **attest_guard)
             self.reader.verify_log_integrity()
             self._fanout("/confirm-commit", {}, min_ok=self.threshold, timeout_s=0.5)
             self._needs_recovery = False
@@ -3273,6 +3652,9 @@ class DistributedAdmissionCoordinator:
             "batches_committed": self._batches_committed,
             "store_keys_written_total": self._store_keys_written_total,
             "store_bytes_written_total": self._store_bytes_written_total,
+            "said": _said_hooks.said_snapshot(self),
+            "signer_calls_failed": dict(self._signer_calls_failed),
+            "signer_connections_replaced": self._signer_connections_replaced,
         }
 
     def release(self, *, release_request_raw: bytes, source_key: str = "local") -> dict[str, Any]:
@@ -3455,6 +3837,8 @@ class DistributedAdmissionCoordinator:
             prepared_items: list[dict[str, Any]] = []
             overflow_items: list[_PendingAdmit] = []
             batch_active: dict[str, str] = {}
+            # sealed attestation only: the device rows this batch's commit transaction will compare and write
+            attest_plan: dict[str, Any] = {}
             planned_puts = 2  # log entry + log head
             for it in batch:
                 try:
@@ -3486,6 +3870,7 @@ class DistributedAdmissionCoordinator:
                     expires_at_ms = ts + eff_ttl
                     prev_rseq = int((working.get(pid) or {}).get("record_seq", 0))
                     next_rseq = prev_rseq + 1
+                    device_rows_before = len(attest_plan.get("devices") or ())
                     rec_payload = OA.build_admission_record_payload(
                         run_object=self.ro,
                         participant_id=pid,
@@ -3496,7 +3881,7 @@ class DistributedAdmissionCoordinator:
                         admitted_at_ms=ts,
                         expires_at_ms=expires_at_ms,
                         attestation_digest=it.req_doc.get("attestation_digest"),
-                        attestation_ref=it.req_doc.get("attestation_ref"),
+                        attestation_ref=_attest_service().record_ref(self, it.req_doc, attest_plan),
                         record_seq=next_rseq,
                     )
                     page_payloads: list[tuple[int, dict[str, Any]]] = []
@@ -3514,7 +3899,7 @@ class DistributedAdmissionCoordinator:
                             expires_at_ms=expires_at_ms,
                             page_size=int(it.page_size),
                         )
-                    item_puts = 1 + len(page_payloads)
+                    item_puts = 1 + len(page_payloads) + (len(attest_plan.get("devices") or ()) - device_rows_before)
                     if prepared_items and (planned_puts + item_puts) > 120:
                         overflow_items.append(it)
                         continue
@@ -3600,10 +3985,7 @@ class DistributedAdmissionCoordinator:
                         p["item"].reject(DynError(D.REVOKED, "validators refused admission: revoked/denied"))
                     else:
                         p["item"].reject(
-                            DynError(
-                                D.REFUSED_SIGNATURE,
-                                f"insufficient validator quorum signatures: got {len(rec_sigs)} < threshold {self.threshold}",
-                            )
+                            self._short_of_signatures(responses, len(rec_sigs), "the admission record")
                         )
                     continue
 
@@ -3719,6 +4101,19 @@ class DistributedAdmissionCoordinator:
                         prev_digest = OA.ZERO_DIGEST if head_doc is None else bytes(head_doc["head_digest"])
                         working = {} if participants is None else dict(participants)
                         next_seq = cur_seq + 1
+                        # sealed attestation only: the commit rolled forward just now may have given a
+                        # device of this batch to its own participant
+                        attest_taken = _attest_service().recheck_plan(self, attest_plan, [p["pid"] for p in approved])
+                        if attest_taken:
+                            for p in approved:
+                                if p["pid"] in attest_taken:
+                                    self._refused_total += 1
+                                    p["item"].reject(attest_taken[p["pid"]])
+                            approved = [p for p in approved if p["pid"] not in attest_taken]
+                            raise DynError(
+                                D.RETRY_UNAVAILABLE,
+                                "a device of this batch was taken while the admission log recovered; ask again",
+                            )
                         le_payload["seq"] = next_seq
                         le_payload["prev_digest"] = prev_digest
                         le_req_body["log_entry_payload_b64"] = base64.b64encode(cbor.encode(le_payload)).decode("ascii")
@@ -3735,11 +4130,8 @@ class DistributedAdmissionCoordinator:
                         }
                 if len(le_sigs) > 0 and len(le_sigs) < self.threshold:
                     self._needs_recovery = True
-                _require(
-                    len(le_sigs) >= self.threshold,
-                    D.REFUSED_SIGNATURE,
-                    f"insufficient validator signatures for batch log entry: {len(le_sigs)} < {self.threshold}",
-                )
+                if len(le_sigs) < self.threshold:
+                    raise self._short_of_signatures(le_responses, len(le_sigs), "batch log entry")
                 le_vids = sorted(le_sigs)[: self.threshold]
                 le_raw = OA.assemble_quorum_envelope(
                     self.ro, OA.DOMAIN_LOG_ENTRY, le_payload, {v: le_sigs[v] for v in le_vids}
@@ -3775,11 +4167,8 @@ class DistributedAdmissionCoordinator:
                 }
                 if len(lh_sigs) < self.threshold:
                     self._needs_recovery = True
-                _require(
-                    len(lh_sigs) >= self.threshold,
-                    D.REFUSED_SIGNATURE,
-                    f"insufficient validator signatures for batch log head: {len(lh_sigs)} < {self.threshold}",
-                )
+                if len(lh_sigs) < self.threshold:
+                    raise self._short_of_signatures(lh_responses, len(lh_sigs), "batch log head")
                 lh_vids = sorted(lh_sigs)[: self.threshold]
                 lh_raw = OA.assemble_quorum_envelope(
                     self.ro, OA.DOMAIN_LOG_HEAD, lh_payload, {v: lh_sigs[v] for v in lh_vids}
@@ -3797,7 +4186,11 @@ class DistributedAdmissionCoordinator:
                     ]
                 )
                 try:
-                    self.reader.put_many_atomic(atomic_puts, expect_head_raw=self._built_on_head_raw(head_doc))
+                    self.reader.put_many_atomic(
+                        atomic_puts,
+                        expect_head_raw=self._built_on_head_raw(head_doc),
+                        **_attest_service().commit_guard(self, attest_plan, [p["pid"] for p in approved]),
+                    )
                 except Exception:
                     self._needs_recovery = True
                     raise
@@ -3894,6 +4287,8 @@ class DistributedAdmissionCoordinator:
                 prev_rseq = int((working.get(pid) or {}).get("record_seq", 0))
                 next_rseq = prev_rseq + 1
 
+                # sealed attestation only: the device row this commit's transaction will compare and write
+                attest_plan: dict[str, Any] = {}
                 rec_payload = OA.build_admission_record_payload(
                     run_object=self.ro,
                     participant_id=pid,
@@ -3904,7 +4299,7 @@ class DistributedAdmissionCoordinator:
                     admitted_at_ms=ts,
                     expires_at_ms=expires_at_ms,
                     attestation_digest=req_doc.get("attestation_digest"),
-                    attestation_ref=req_doc.get("attestation_ref"),
+                    attestation_ref=_attest_service().record_ref(self, req_doc, attest_plan),
                     record_seq=next_rseq,
                 )
 
@@ -3957,10 +4352,7 @@ class DistributedAdmissionCoordinator:
                         raise DynError(D.REFUSED_CAPACITY, "validators refused admission due to capacity limits")
                     if "REVOKED" in refusal_statuses:
                         raise DynError(D.REVOKED, "validators refused admission: revoked/denied")
-                    raise DynError(
-                        D.REFUSED_SIGNATURE,
-                        f"insufficient validator quorum signatures: got {len(rec_sigs)} < threshold {self.threshold}",
-                    )
+                    raise self._short_of_signatures(responses, len(rec_sigs), "the admission record")
 
                 # Keep deterministic exact quorum (or all collected sorted)
                 chosen_vids = sorted(rec_sigs)[: self.threshold]
@@ -4032,6 +4424,11 @@ class DistributedAdmissionCoordinator:
                         prev_digest = OA.ZERO_DIGEST if head_doc is None else bytes(head_doc["head_digest"])
                         working = {} if participants is None else dict(participants)
                         next_seq = cur_seq + 1
+                        # sealed attestation only: the commit rolled forward just now may have given this
+                        # record's device to its own participant
+                        attest_taken = _attest_service().recheck_plan(self, attest_plan, [pid])
+                        if attest_taken:
+                            raise attest_taken[pid]
                         le_payload["seq"] = next_seq
                         le_payload["prev_digest"] = prev_digest
                         le_responses = self._fanout(
@@ -4051,11 +4448,8 @@ class DistributedAdmissionCoordinator:
                         }
                 if len(le_sigs) > 0 and len(le_sigs) < self.threshold:
                     self._needs_recovery = True
-                _require(
-                    len(le_sigs) >= self.threshold,
-                    D.REFUSED_SIGNATURE,
-                    f"insufficient validator signatures for log entry: {len(le_sigs)} < {self.threshold}",
-                )
+                if len(le_sigs) < self.threshold:
+                    raise self._short_of_signatures(le_responses, len(le_sigs), "log entry")
                 le_vids = sorted(le_sigs)[: self.threshold]
                 le_raw = OA.assemble_quorum_envelope(
                     self.ro, OA.DOMAIN_LOG_ENTRY, le_payload, {v: le_sigs[v] for v in le_vids}
@@ -4091,11 +4485,8 @@ class DistributedAdmissionCoordinator:
                 }
                 if len(lh_sigs) < self.threshold:
                     self._needs_recovery = True
-                _require(
-                    len(lh_sigs) >= self.threshold,
-                    D.REFUSED_SIGNATURE,
-                    f"insufficient validator signatures for log head: {len(lh_sigs)} < {self.threshold}",
-                )
+                if len(lh_sigs) < self.threshold:
+                    raise self._short_of_signatures(lh_responses, len(lh_sigs), "log head")
                 lh_vids = sorted(lh_sigs)[: self.threshold]
                 lh_raw = OA.assemble_quorum_envelope(
                     self.ro, OA.DOMAIN_LOG_HEAD, lh_payload, {v: lh_sigs[v] for v in lh_vids}
@@ -4113,7 +4504,11 @@ class DistributedAdmissionCoordinator:
                     ]
                 )
                 try:
-                    self.reader.put_many_atomic(atomic_puts, expect_head_raw=self._built_on_head_raw(head_doc))
+                    self.reader.put_many_atomic(
+                        atomic_puts,
+                        expect_head_raw=self._built_on_head_raw(head_doc),
+                        **_attest_service().commit_guard(self, attest_plan, [pid]),
+                    )
                 except Exception:
                     self._needs_recovery = True
                     raise
@@ -4209,11 +4604,8 @@ class DistributedAdmissionCoordinator:
                 for _, rb, _ in r_responses
                 if rb and rb.get("ok") and rb.get("revoke_sig_b64")
             }
-            _require(
-                len(rev_sigs) >= self.threshold,
-                D.REFUSED_SIGNATURE,
-                f"insufficient validator signatures for revocation: {len(rev_sigs)} < {self.threshold}",
-            )
+            if len(rev_sigs) < self.threshold:
+                raise self._short_of_signatures(r_responses, len(rev_sigs), "revocation")
             rev_vids = sorted(rev_sigs)[: self.threshold]
             rev_raw = OA.assemble_quorum_envelope(
                 self.ro, OA.DOMAIN_REVOCATION_RECORD, rev_payload, {v: rev_sigs[v] for v in rev_vids}
@@ -4285,11 +4677,8 @@ class DistributedAdmissionCoordinator:
                         }
                 if len(le_sigs) > 0 and len(le_sigs) < self.threshold:
                     self._needs_recovery = True
-                _require(
-                    len(le_sigs) >= self.threshold,
-                    D.REFUSED_SIGNATURE,
-                    f"insufficient validator signatures for revoke log entry: {len(le_sigs)} < {self.threshold}",
-                )
+                if len(le_sigs) < self.threshold:
+                    raise self._short_of_signatures(le_responses, len(le_sigs), "revoke log entry")
                 le_vids = sorted(le_sigs)[: self.threshold]
                 le_raw = OA.assemble_quorum_envelope(
                     self.ro, OA.DOMAIN_LOG_ENTRY, le_payload, {v: le_sigs[v] for v in le_vids}
@@ -4326,11 +4715,8 @@ class DistributedAdmissionCoordinator:
                 }
                 if len(lh_sigs) < self.threshold:
                     self._needs_recovery = True
-                _require(
-                    len(lh_sigs) >= self.threshold,
-                    D.REFUSED_SIGNATURE,
-                    f"insufficient validator signatures for revoke log head: {len(lh_sigs)} < {self.threshold}",
-                )
+                if len(lh_sigs) < self.threshold:
+                    raise self._short_of_signatures(lh_responses, len(lh_sigs), "revoke log head")
                 lh_vids = sorted(lh_sigs)[: self.threshold]
                 lh_raw = OA.assemble_quorum_envelope(
                     self.ro, OA.DOMAIN_LOG_HEAD, lh_payload, {v: lh_sigs[v] for v in lh_vids}
@@ -4414,12 +4800,24 @@ class CoordinatorHTTPServer(_BoundedThreadingHTTPServer):
                 "other": _RequestClass("other", self._other_pool, 16 * self.OTHER_WORKERS,
                                        2 * self.OTHER_WORKERS, 0),
             }
+            if getattr(coordinator, "content_key_gateway", None) is not None:
+                # epoch content keys (sealed): a class of its own, so key requests never take a place
+                # an admission or a revocation needs; bodies are bounded (a request is about 3 KiB)
+                self._content_key_pool = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=self.RELEASE_WORKERS, thread_name_prefix="content-key")
+                self._classes["content_key"] = _RequestClass(
+                    "content_key", self._content_key_pool, 16 * self.RELEASE_WORKERS, 4 * self.RELEASE_WORKERS, 128 * 1024)
 
     _ROUTES = {("POST", "/admit"): "admit", ("POST", "/revoke"): "revoke", ("POST", "/release"): "release",
+               ("POST", "/attest-challenge"): "admit", ("POST", "/attest-evidence"): "admit",
                ("GET", "/healthz"): "other", ("GET", "/stats"): "other"}
 
     def _request_class(self, method: str, path: str, headers: Sequence[bytes] = ()) -> str | None:
         cls = self._ROUTES.get((method, path))
+        if cls is None and "content_key" in self._classes and self.role != "revocation":
+            # sealed transport_security.content_keys only: the gateway's own exact paths
+            _gw = getattr(self.coordinator, "content_key_gateway", None)
+            return "content_key" if (_gw is not None and _gw.route(method, path)) else None
         if self.role == "public" and cls == "revoke":
             return None
         if self.role == "revocation" and not (cls == "revoke" or (method, path) == ("GET", "/healthz")):
@@ -4431,6 +4829,16 @@ class CoordinatorHTTPServer(_BoundedThreadingHTTPServer):
             return 429, {"ok": False, "status": D.RATE_LIMITED.name, "error": "admission workers busy; retry"}
         return 503, {"ok": False, "error": "server busy"}
 
+    # Ruling 3 with the latency lane's approval (shared public addresses): the request an address gives up at
+    # its connection bound is answered 429, which both join clients wait out and repeat; it was closed without
+    # an answer, and a join client does not ask again after that. Which connection is given up is unchanged.
+    ADDRESS_BOUND_RETRY_AFTER_S = 1
+
+    def _address_bound_reply(self) -> tuple[int, dict[str, Any], int] | None:
+        return 429, {"ok": False, "status": D.RATE_LIMITED.name, "scope": "address",
+                     "error": "too many connections from this address; retry",
+                     "retry_after_s": self.ADDRESS_BOUND_RETRY_AFTER_S}, self.ADDRESS_BOUND_RETRY_AFTER_S
+
 
 class _CoordinatorHandler(http.server.BaseHTTPRequestHandler):
     disable_nagle_algorithm = True
@@ -4439,6 +4847,7 @@ class _CoordinatorHandler(http.server.BaseHTTPRequestHandler):
         return
 
     def _send_json(self, code: int, obj: Mapping[str, Any]) -> None:
+        _said_hooks.http_refused(self.server, code, obj, self.client_address[0])
         raw = json.dumps(obj, sort_keys=True).encode("utf-8")
         try:
             self.send_response(code)
@@ -4452,6 +4861,10 @@ class _CoordinatorHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         if self.path in ("/healthz", "/stats"):
             self._send_json(200, {"ok": True, **self.server.coordinator.stats()})  # type: ignore[attr-defined]
+            return
+        _gw = getattr(self.server.coordinator, "content_key_gateway", None)  # type: ignore[attr-defined]
+        if _gw is not None and _gw.route("GET", self.path):
+            self._send_json(*_gw.handle("GET", self.path, None))
             return
         self._send_json(404, {"error": "not_found"})
 
@@ -4474,6 +4887,14 @@ class _CoordinatorHandler(http.server.BaseHTTPRequestHandler):
         coord: DistributedAdmissionCoordinator = self.server.coordinator  # type: ignore[attr-defined]
         src_ip = str(self.client_address[0]) if self.client_address else "unknown"
         try:
+            if self.path.startswith("/attest-"):     # sealed attestation only (mesh.control.attestation_service)
+                if not coord.admit_limiter.allow(src_ip):
+                    raise DynError(D.RATE_LIMITED, "admission coordinator per-source rate limit exceeded")
+                return self._send_json(200, _attest_service().coordinator_http(coord, self.path, req))
+            _gw = getattr(coord, "content_key_gateway", None)
+            if _gw is not None and _gw.route("POST", self.path):
+                self._send_json(*_gw.handle("POST", self.path, req))
+                return
             if self.path == "/admit":
                 req_b64 = req.get("admission_request_b64")
                 if not req_b64:
@@ -4485,6 +4906,12 @@ class _CoordinatorHandler(http.server.BaseHTTPRequestHandler):
                     incarnation_max=int(req.get("incarnation_max", 200)),
                     ttl_ms=(int(req["ttl_ms"]) if req.get("ttl_ms") is not None else None),
                 )
+                from mesh.control import validator_set as _VS
+                _links = _VS.links_b64(coord.ro)
+                if _links:
+                    # sealed validator rotation only: the signed links from the sealed validator set to the set
+                    # that signed this record (a joining learner has no control store; it verifies each link)
+                    res = dict(res, validator_set_links_b64=_links)
                 self._send_json(200, res)
                 return
             if self.path == "/revoke":
@@ -4503,7 +4930,8 @@ class _CoordinatorHandler(http.server.BaseHTTPRequestHandler):
                 return
             self._send_json(404, {"ok": False, "error": "not_found"})
         except DynError as exc:
-            code = 429 if exc.status == D.RATE_LIMITED else 403
+            # 429 and 503: the request was NOT judged and a join client asks again; 403: an answer
+            code = 429 if exc.status == D.RATE_LIMITED else (503 if exc.status == D.RETRY_UNAVAILABLE else 403)
             self._send_json(code, {"ok": False, "status": exc.status.name, "error": str(exc)})
         except Exception as exc:
             self._send_json(400, {"ok": False, "error": str(exc)})
@@ -4532,11 +4960,16 @@ def _serve_revocation_listener(srv: _BoundedThreadingHTTPServer) -> None:
 def make_coordinator_servers(
     *, host: str, port: int, coordinator: DistributedAdmissionCoordinator,
     revoke_host: str | None = None, revoke_port: int | None = None,
+    tls: Mapping[str, Any] | None = None,
 ) -> CoordinatorHTTPServer:
     """The coordinator's listener(s). With ``revoke_port`` given, revocation has its own listener
-    (``srv.revocation_server``, already serving) and the returned public one refuses /revoke."""
+    (``srv.revocation_server``, already serving) and the returned public one refuses /revoke.
+    ``tls`` (keyword arguments of ``enable_tls``): every listener serves TLS."""
     if revoke_port is None:
-        return CoordinatorHTTPServer((host, int(port)), coordinator)
+        srv = CoordinatorHTTPServer((host, int(port)), coordinator)
+        if tls:
+            srv.enable_tls(**tls)
+        return srv
     rev = CoordinatorHTTPServer((revoke_host or host, int(revoke_port)), coordinator, max_workers=16,
                                 role="revocation")
     try:
@@ -4544,6 +4977,9 @@ def make_coordinator_servers(
     except BaseException:
         rev.server_close()
         raise
+    if tls:
+        rev.enable_tls(**tls)
+        srv.enable_tls(**tls)
     srv.revocation_server = rev
     _serve_revocation_listener(rev)
     return srv
@@ -4552,10 +4988,14 @@ def make_coordinator_servers(
 def make_signer_servers(
     *, host: str, port: int, signer: ValidatorSigner,
     revoke_host: str | None = None, revoke_port: int | None = None,
+    tls: Mapping[str, Any] | None = None,
 ) -> ValidatorSignerHTTPServer:
     """The signer's listener(s), as ``make_coordinator_servers``."""
     if revoke_port is None:
-        return ValidatorSignerHTTPServer((host, int(port)), signer)
+        srv = ValidatorSignerHTTPServer((host, int(port)), signer)
+        if tls:
+            srv.enable_tls(**tls)
+        return srv
     rev = ValidatorSignerHTTPServer((revoke_host or host, int(revoke_port)), signer, max_workers=8,
                                     role="revocation")
     try:
@@ -4563,6 +5003,9 @@ def make_signer_servers(
     except BaseException:
         rev.server_close()
         raise
+    if tls:
+        rev.enable_tls(**tls)
+        srv.enable_tls(**tls)
     srv.revocation_server = rev
     _serve_revocation_listener(rev)
     return srv
@@ -4613,6 +5056,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_s.add_argument("--pending-join-ttl-ms", type=int, default=60_000)
     p_s.add_argument("--production", action="store_true")
     p_s.add_argument("--allow-legacy-unmarked-run-object", action="store_true")
+    p_s.add_argument("--tls-ca", type=Path, default=None, help="Run CA (required when the run seals tls_required)")
+    p_s.add_argument("--tls-cert", type=Path, default=None, help="This signer's run CA leaf (role admission_signer)")
+    p_s.add_argument("--tls-key", type=Path, default=None)
+    p_s.add_argument("--attestation-release-dir", type=Path, default=None,
+                     help="Directory of signed releases (sealed attestation / learner_protection): golden measurements, "
+                          "code identities and this host's verify library of the protection library are read from it")
 
     p_c = sub.add_parser("coordinator", help="Run stateless quorum coordinator (holds zero validator seeds)")
     p_c.add_argument("--work-dir", type=Path, default=None)
@@ -4641,6 +5090,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_c.add_argument("--no-bootstrap-head", action="store_true")
     p_c.add_argument("--production", action="store_true")
     p_c.add_argument("--allow-legacy-unmarked-run-object", action="store_true")
+    p_c.add_argument("--tls-ca", type=Path, default=None, help="Run CA (required when the run seals tls_required)")
+    p_c.add_argument("--tls-cert", type=Path, default=None, help="The coordinator's server leaf (role admission_coordinator)")
+    p_c.add_argument("--tls-key", type=Path, default=None)
+    p_c.add_argument("--tls-client-cert", type=Path, default=None,
+                     help="The coordinator's client leaf presented to the validator signers (role admission_coordinator)")
+    p_c.add_argument("--tls-client-key", type=Path, default=None)
 
     from mesh.control import production_policy as _PP
 
@@ -4682,6 +5137,48 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     from mesh.runtime.backbone.tls import set_sealed_transport_security as _set_sealed_tls
     _set_sealed_tls(ro)
+    from mesh.runtime.backbone import tls as _btls
+    _tls_sealed = _btls.is_sealed_tls_required(ro)
+    _mtls_sealed = _btls.is_mtls_control_enforced(ro)
+    _tls_given = [a for a in (args.tls_ca, args.tls_cert, args.tls_key) if a is not None]
+    if _tls_sealed and len(_tls_given) != 3:
+        raise SystemExit(
+            f"REFUSED_TLS_REQUIRED: validator_admission_service:{args.role}: the sealed RunObject requires TLS on "
+            "this listener; --tls-ca, --tls-cert and --tls-key are required (plaintext HTTP is refused)"
+        )
+    if _tls_given and len(_tls_given) != 3:
+        raise SystemExit(f"REFUSED_TLS_CONFIG: validator_admission_service:{args.role}: --tls-ca, --tls-cert and --tls-key go together")
+    _listener_tls: dict[str, Any] | None = None
+    _signer_tls: _SignerTLS | None = None
+    try:
+        if len(_tls_given) == 3:
+            if args.role == "signer":
+                # mutual TLS: only the coordinator's certificate role may call a signer
+                _listener_tls = signer_listener_tls(
+                    ro, ca_path=args.tls_ca, cert_path=args.tls_cert, key_path=args.tls_key,
+                    where="validator_admission_service:signer")
+            else:
+                _listener_tls = {
+                    "context": admission_server_tls_context(
+                        ca_path=args.tls_ca, cert_path=args.tls_cert, key_path=args.tls_key,
+                        role=_btls.ROLE_ADMISSION_COORDINATOR, require_client_cert=False, run_object=ro,
+                        what="admission coordinator"),
+                    "what": "admission coordinator",
+                }
+        if args.role == "coordinator":
+            _btls.enforce_admission_tls_urls(
+                [*args.validator_url, *(args.validator_revoke_url or ())], what="validator signer", run_object=ro)
+            _cli_given = [a for a in (args.tls_client_cert, args.tls_client_key) if a is not None]
+            if _tls_sealed and _mtls_sealed and len(_cli_given) != 2:
+                raise SystemExit(
+                    "REFUSED_MTLS_CONTROL: validator_admission_service:coordinator: sealed mtls_control requires "
+                    "--tls-client-cert and --tls-client-key (the certificate the validator signers demand)"
+                )
+            if args.tls_ca is not None:
+                _signer_tls = _SignerTLS.build(ca_path=args.tls_ca, cert_path=args.tls_client_cert,
+                                               key_path=args.tls_client_key, run_object=ro)
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from None
     # production runs only (launch policy, security lane row G6): refuse to start with too few descriptors
     _PP.enforce_admission_open_file_limit(ro, where=f"validator_admission_service:{args.role}")
 
@@ -4730,15 +5227,48 @@ def main(argv: Sequence[str] | None = None) -> int:
             joiner_rate_burst=args.joiner_burst,
             pending_join_ttl_ms=args.pending_join_ttl_ms,
         )
+        if args.attestation_release_dir is not None:
+            signer.attestation_release_dir = args.attestation_release_dir.resolve()
         if signer.reader is not None:
             signer.reader = OA.OpenAdmissionStoreReader(
                 store, ro, partition=signer.partition, hwm_path=hwm_path,
             )
+        __import__("mesh.control.blackout_quorum", fromlist=["x"]).start_witness_for_signer(ro, store, validator_id=args.validator_id, seed=seed, state_dir=vdir, work_dir=work)  # sealed relay_tier_policy.blackout_reentry only
+        from mesh.control import validator_set as _VS
+        # sealed validator rotation only: this validator signs the next link of the validator set with its one
+        # key, for an order the run's operator key signed, and keeps what it signed at each sequence on disk
+        signer.link_signer = (_VS.LinkSigner(ro, args.validator_id, seed, state_path=vdir / f"{args.validator_id}.validator_set_links.json")
+                              if _VS.enabled(ro) else None)
+        from mesh.control import content_keys as _CK
+        if _CK.policy_from_run_object(ro)["mode"] == "required":
+            # sealed transport_security.content_keys: this validator's share holder lives here
+            from mesh.control import content_key_service as _CKS
+
+            def _ck_revocation_lookup(pid: str, _reader=signer.reader):
+                if _reader is None or _reader.is_revoked(pid):
+                    raise DynError(D.REVOKED, "validator-signed open admission revocation")
+                return None
+
+            def _ck_attestation_revocations(_store=store):
+                row, _rev = _store.get("admission-attest-revocation")
+                return None if row is None else bytes(row.value)
+
+            try:
+                signer.content_keys = _CKS.SignerContentKeys(
+                    ro, validator_id=args.validator_id, validator_seed=seed, key_dir=vdir,
+                    revocation_lookup=_ck_revocation_lookup,
+                    attestation_revocation_lookup=(_ck_attestation_revocations if store is not None else None))
+            except _CK.ContentKeyError as exc:
+                raise SystemExit(str(exc)) from None
+            print(f"[validator-signer] CONTENT_KEYS holder ready validator_id={args.validator_id} "
+                  f"epochs={signer.content_keys.holder.epochs()}", flush=True)
         srv = make_signer_servers(host=args.bind, port=int(args.port), signer=signer,
-                                  revoke_host=args.revoke_bind, revoke_port=args.revoke_port)
+                                  revoke_host=args.revoke_bind, revoke_port=args.revoke_port, tls=_listener_tls)
         _rev = srv.revocation_server
         print(f"[validator-signer] READY validator_id={args.validator_id} bind={args.bind}:{srv.server_port}"
-              + (f" revoke_bind={_rev.server_address[0]}:{_rev.server_port}" if _rev is not None else ""), flush=True)
+              + (f" revoke_bind={_rev.server_address[0]}:{_rev.server_port}" if _rev is not None else "")
+              + ((" tls=mutual" if _listener_tls.get("client_roles") else " tls=server") if _listener_tls else ""),
+              flush=True)
         try:
             srv.serve_forever(poll_interval=0.2)
         except KeyboardInterrupt:
@@ -4772,6 +5302,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         pending_join_ttl_ms=args.pending_join_ttl_ms,
         coordinator_seed=coord_seed,
         max_batch_size=args.max_batch_size,
+        signer_tls=_signer_tls,
     )
     if args.state_dir is not None:
         args.state_dir.mkdir(parents=True, exist_ok=True)
@@ -4791,11 +5322,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception as exc:
         coord._needs_recovery = True
         print(f"[admission-coordinator] WARN pending recovery deferred: {exc}", flush=True)
+    from mesh.control import content_keys as _CK
+    if _CK.policy_from_run_object(ro)["mode"] == "required":
+        # sealed transport_security.content_keys: this listener is the gateway to the validators' share holders
+        from mesh.control import content_key_service as _CKS
+        coord.content_key_gateway = _CKS.Gateway(
+            ro, validator_urls=args.validator_url,
+            call_validator=lambda url, path, payload: coord._call_validator(url, path, payload, timeout_s=10.0, lane="content-key"))
+        print("[admission-coordinator] CONTENT_KEYS gateway ready", flush=True)
     srv = make_coordinator_servers(host=args.bind, port=int(args.port), coordinator=coord,
-                                   revoke_host=args.revoke_bind, revoke_port=args.revoke_port)
+                                   revoke_host=args.revoke_bind, revoke_port=args.revoke_port, tls=_listener_tls)
     _rev = srv.revocation_server
     print(f"[admission-coordinator] READY bind={args.bind}:{srv.server_port} validators={len(args.validator_url)}"
-          + (f" revoke_bind={_rev.server_address[0]}:{_rev.server_port}" if _rev is not None else ""), flush=True)
+          + (f" revoke_bind={_rev.server_address[0]}:{_rev.server_port}" if _rev is not None else "")
+          + (" tls=server" if _listener_tls else ""), flush=True)
     try:
         srv.serve_forever(poll_interval=0.2)
     except KeyboardInterrupt:

@@ -66,13 +66,20 @@ from mesh.participant.backends.synthetic.independent_oracle import (  # noqa: E4
     GuardStandingLedger,
     build_recorded_ledger_index,
     guard_intake_refusal_reproduced,
+    guard_note_row,
+    ledger_time_anchor,
+    sealed_ledger_clock_bound_ms,
+    _reference_verdict,
     _GUARD_INTAKE_REPRODUCIBLE,
     IndependentGrantBook,
     IndependentGuardPolicy,
     _GUARD_INTAKE_RECOMPUTED,
     _GUARD_RETRY_RECOMPUTED,
     _GuardNormBaseline,
+    _accepted_row_is_empty,
+    _grant_absent_explained_by_retention,
     _guard_intake_refusal_holds,
+    _quarantine_preceded_grant_check,
     guard_reason_kind,
     additive_values_to_publish,
     aggregate_displacement,
@@ -84,9 +91,12 @@ from mesh.participant.backends.synthetic.independent_oracle import (  # noqa: E4
     _guard_noop_round,
     _guard_recompute_round,
     _guard_router_mean,
+    _ATTESTATION,
+    judge_debt_cap,
     _verify_learner_offer_signature,
     guard_reason_is_cohort_stage,
     guard_reason_of,
+    _span_rule,
 )
 
 _CLS_RDA = "rda"
@@ -143,9 +153,19 @@ class _OperatorResume:
     TAG = "mesh-trunk-halt-resume-v1"
     LIMIT = 3
 
-    def __init__(self, sealed_key: Any, run_id: str) -> None:
+    PAUSE_TAG = "mesh-run-operator-pause-v1"
+
+    def __init__(self, sealed_key: Any, run_id: str, pause_sealed: bool = False) -> None:
         self.run_id = str(run_id)
         self.sealed = sealed_key is not None
+        # sealed legacy_trunk_home.operator_pause: the operator's pause of the whole run. A stop record that
+        # carries halt.pause = 1 must also carry halt.pause.seq (a whole number from 1, above every earlier
+        # pause seq of its fragment), halt.pause.at_ms, and halt.pause.sig.00 .. .15: the sealed operator
+        # key's signature of PAUSE_TAG + b"\x00" + JSON({"action": "pause", "issued_at_ms", "run_id",
+        # "schema": PAUSE_TAG, "seq"}) (sorted keys, separators "," and ":"). It is then a stop like any other.
+        self.pause_sealed = bool(pause_sealed)
+        self.pause_seq = 0
+        self.pauses = 0
         self.key: bytes | None = None
         self.key_error = ""
         if self.sealed:
@@ -165,11 +185,44 @@ class _OperatorResume:
     def next_fragment(self) -> None:
         self.stopped_at = None
         self.run_of_halts = 0
+        self.pause_seq = 0
+
+    def _pause_problem(self, stats: Mapping[str, Any]) -> tuple[str, str]:
+        """("", "") for a pause mark that is the operator's and new, else (kind, what is wrong)."""
+        def whole(name: str, limit: float) -> int | None:
+            raw = stats.get(name)
+            if raw is None:
+                return None
+            val = float(raw)
+            return int(val) if val == math.floor(val) and 0.0 <= val < limit else None
+
+        seq, at_ms = whole("halt.pause.seq", 2147483648.0), whole("halt.pause.at_ms", 4503599627370496.0)
+        if not self.pause_sealed or self.key is None:
+            return "operator_pause_not_sealed", "the run does not seal legacy_trunk_home.operator_pause with the operator key"
+        if seq is None or seq < 1 or at_ms is None:
+            return "operator_pause_not_signed", "halt.pause.seq or halt.pause.at_ms absent or no whole number"
+        sig = b""
+        for i in range(16):
+            word = whole("halt.pause.sig.%02d" % i, 4294967296.0)
+            if word is None:
+                return "operator_pause_not_signed", "halt.pause.sig.%02d absent or no 32 bit whole number" % i
+            sig += word.to_bytes(4, "big")
+        body = {"schema": self.PAUSE_TAG, "run_id": self.run_id, "action": "pause", "seq": seq, "issued_at_ms": at_ms}
+        signed = self.PAUSE_TAG.encode("ascii") + b"\x00" + json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        try:
+            VerifyKey(self.key).verify(signed, sig)
+        except (BadSignatureError, ValueError) as exc:
+            return "operator_pause_not_signed", f"not the sealed operator key's signature for this pause ({exc})"
+        if seq <= self.pause_seq:
+            return "operator_pause_replayed", f"pause seq {seq} is not above the fragment's earlier pause seq {self.pause_seq}"
+        self.pause_seq = seq
+        return "", ""
 
     def counts(self) -> dict[str, int]:
         if not (self.sealed or self.stops or self.verified):
             return {}
-        return {"halt_stops_checked": self.stops, "halt_resumes_verified": self.verified}
+        return {"halt_stops_checked": self.stops, "halt_resumes_verified": self.verified,
+                **({"operator_pauses_verified": self.pauses} if self.pauses else {})}
 
     def _signature_problem(self, rec: Any, fid: int, v: int) -> str:
         stats = rec.stats if isinstance(rec.stats, Mapping) else {}
@@ -227,6 +280,12 @@ class _OperatorResume:
                             "halt.stop = 1 on the third consecutive halt (the run seals the operator key)",
                             f"consecutive halt {self.run_of_halts} without the mark"))
                 self.stopped_at = int(v)
+        if marked and float(stats.get("halt.pause", 0.0) or 0.0) == 1.0:
+            kind, problem = self._pause_problem(stats)
+            if kind:
+                out.append((kind, "a pause record signed by the sealed operator key, its seq above the fragment's earlier ones", problem))
+            else:
+                self.pauses += 1
         if marked:
             self.stopped_at = int(v)
             self.stops += 1
@@ -477,6 +536,8 @@ def _independent_additive_of_record(stats: Any) -> tuple[int, int] | None:
     # record of a run that seals none of them has none of the three statistics
     more = tuple(int(stats.get(f"pub.xadd_{k}", 0) or 0) for k in ("outlier_x8", "cap_x8", "keep_x256"))
     hot = tuple(int(stats.get(f"pub.xadd_{k}", 0) or 0) for k in ("hot_x8", "hot_per_block"))
+    if int(stats.get("pub.xadd_outlier_floor", 0) or 0):
+        return base + more + hot + (1,)          # the outlier bound from the smallest selected magnitude
     if any(hot):
         return base + more + hot
     return base + more if any(more) else base
@@ -508,6 +569,8 @@ def _independent_additive_publication(pub_f32: np.ndarray, pub_raw: bytes, value
     # two more integers: hot blocks (a block whose per_block-th largest publishable magnitude is over hot_x8 / 8
     # times the lower median of that magnitude over all blocks publishes hot_k values instead of per_block)
     hot_x8, hot_k = (int(rule[5]), int(rule[6])) if len(rule) > 5 else (0, 0)
+    # one more: the outlier bound is measured from the smallest selected magnitude of the block, not the median
+    outlier_floor = bool(int(rule[7])) if len(rule) > 7 else False
     pub_f32 = np.asarray(pub_f32, dtype=np.float32)
     values = np.asarray(values, dtype=np.float32)
     n_all = int(pub_f32.size)
@@ -543,7 +606,7 @@ def _independent_additive_publication(pub_f32: np.ndarray, pub_raw: bytes, value
         v = values[start:end][sel]
         m = np.abs(v)
         if outlier_x8:
-            med = float(np.sort(m)[(int(m.size) - 1) // 2])
+            med = float(np.sort(m)[0 if outlier_floor else (int(m.size) - 1) // 2])
             is_out = (m.astype(np.float64) * 8.0) > (med * float(outlier_x8))
             if bool(is_out.any()):
                 out_sel = sel[is_out]
@@ -610,8 +673,15 @@ def _independent_router_additive_of_record(stats: Any) -> tuple | None:
     was published as an additive update of the gate weights (sealed router_additive); None otherwise."""
     if not isinstance(stats, Mapping) or float(stats.get("pub.router_avg.xadd", 0.0) or 0.0) != 1.0:
         return None
-    return (int(stats["pub.router_avg.xadd_per_block"]), int(stats["pub.router_avg.xadd_form"])) + tuple(
+    base = (int(stats["pub.router_avg.xadd_per_block"]), int(stats["pub.router_avg.xadd_form"])) + tuple(
         int(stats.get(f"pub.router_avg.xadd_{k}", 0) or 0) for k in ("outlier_x8", "cap_x8", "keep_x256"))
+    # the hot blocks and the outlier floor, as for a trunk fragment's record: without them this checker
+    # rebuilt a router version of a run that seals hot blocks by the rule without them and reported the
+    # honest home (the state differs wherever a hot block published more than per_block values)
+    hot = tuple(int(stats.get(f"pub.router_avg.xadd_{k}", 0) or 0) for k in ("hot_x8", "hot_per_block"))
+    if int(stats.get("pub.router_avg.xadd_outlier_floor", 0) or 0):
+        return base + hot + (1,)
+    return base + hot if any(hot) else base
 
 
 def _independent_router_additive(pub_f32: np.ndarray, mean_f32: np.ndarray, gate_spans: Sequence[tuple[int, int]],
@@ -1396,6 +1466,12 @@ class _IndependentFragmentMachine:
                 d_vals = np.zeros(0, dtype=np.float32)
                 if debt_b:
                     d_idx, d_vals, _ = _decode_csrc_to_sparse_coords(debt_b, self.layout, cls_name)
+                    debt_ppm = (c.get("cls_debt_ppm") or {}).get(cls_name)   # sealed debt-lane cap (judge_debt_cap)
+                    if debt_ppm is not None and d_vals.size > 0:
+                        if int(debt_ppm) <= 0:                               # 0: the lane is not folded at all
+                            d_idx, d_vals = np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float32)
+                        elif int(debt_ppm) < 1_000_000:                      # one fp32 multiply per value
+                            d_vals = d_vals * np.float32(int(debt_ppm) / 1_000_000.0)
                     if d_vals.size > 0:
                         any_debt = True
 
@@ -1722,6 +1798,7 @@ def verify_fleet_independent(
     retained_offers: Mapping[str, Mapping[str, Any]] | None = None,
     grant_records: Mapping[str, Mapping[str, Any]] | None = None,
     grant_identities: Mapping[int, str] | None = None,
+    span_records: Mapping[str, Mapping[str, Any]] | None = None,
     state_out: dict | None = None,
     require_whole_record_signatures: bool = False,
     served_record_fields: Mapping[str, Any] | None = None,
@@ -1729,8 +1806,20 @@ def verify_fleet_independent(
     max_unverified_counted_refusals: int | None = None,
     max_unverified_refusal_rate: float | None = None,
     max_unverified_uncounted_refusals: int | None = None,
+    ledger_clock_bound_ms: int | None = None,
+    reference_verdicts: Sequence[Mapping[str, Any]] | None = None,
+    spot_verdicts: Sequence[Mapping[str, Any]] | None = None,
+    spot_attestation_view: Any = None,
+    attestation: Mapping[str, Any] | None = None,
 ) -> IndependentOracleReport:
     """Run the fully independent pure-NumPy oracle over a completed simulation run.
+
+    ``attestation``: for a run that seals attestation, what the simulator's checker takes under the same
+    name; this checker reads ``class_of_node`` from it (node id -> attestation class, from the committed
+    admission records) and judges the sealed debt-lane cap (``update_guards.debt_weight_unattested_ppm``)
+    with it. The class CEILINGS are not modelled by this checker (as before this argument existed): it
+    judges fragments on several threads and the shared model of the ceilings keeps one cohort's classes in
+    one place. None: no classes are known (a run that seals the cap is then reported as not checkable).
 
     ``max_unverified_counted_refusals``, ``max_unverified_refusal_rate``: the limits on recorded refusals of
     one identity that this checker cannot verify (see the simulator's checker, which shares the model of
@@ -1761,6 +1850,10 @@ def verify_fleet_independent(
     layouts, genesis_digests, man = load_layouts_from_genesis(genesis_dir)
     policy = IndependentPolicy.from_sealed_policy(sealed_policy)
     owner_set = {int(n) for n in owner_node_ids}
+    # the class view of the shared guard model is this call's own: never what an earlier call left there
+    _ATTESTATION.clear()
+    if attestation:
+        _ATTESTATION.update({"class_of_node": {int(n): str(c) for n, c in dict(attestation.get("class_of_node") or {}).items()}})
     guard_policy = IndependentGuardPolicy.from_sealed(update_guards)
     guard_accepted: dict[int, dict[int, set[int]]] = {}
     guard_baselines: dict[tuple[int, str], Any] = {}
@@ -1781,6 +1874,10 @@ def verify_fleet_independent(
     if guard_policy is not None:
         guard_ledger = GuardStandingLedger(
             guard_policy, verified_grant_reasons=grant_book is not None, replayed_fragments=replay_fragments,
+            router_fragments=[f for f, l_ in layouts.items() if l_.is_router_fragment])
+        # sealed spot_data_span: both checkers judge span refusals by one rule (mesh/guards/checker_spans.py)
+        guard_ledger.span_book = _span_rule.span_book_for(
+            update_guards, span_records, grant_records, grant_identities,
             router_fragments=[f for f, l_ in layouts.items() if l_.is_router_fragment])
 
     run_id = str((sealed_policy or {}).get("run_id") or man.get("run_id") or "")
@@ -1809,7 +1906,8 @@ def verify_fleet_independent(
                 detail="the run cannot be judged exactly with this setting sealed",
             ))
     ledger_index = build_recorded_ledger_index(
-        guard_policy, update_guards, records_by_fragment, sorted(layouts), record_proofs, _fail)
+        guard_policy, update_guards, records_by_fragment, sorted(layouts), record_proofs, _fail, spot_verdicts=spot_verdicts,
+        spot_attestation_view=spot_attestation_view)
 
     authoritative_digests: dict[tuple[int, int], str] = {
         (int(fid), 0): str(dig) for fid, dig in genesis_digests.items()
@@ -1826,7 +1924,8 @@ def verify_fleet_independent(
     home_record_signatures_not_verified = 0
     per_fragment: dict[int, dict[str, Any]] = {}
 
-    operator_resume = _OperatorResume((sealed_policy or {}).get("halt_resume_pubkey"), run_id)
+    operator_resume = _OperatorResume((sealed_policy or {}).get("halt_resume_pubkey"), run_id,
+                                      pause_sealed=(sealed_policy or {}).get("operator_pause") is True)
     if operator_resume.key_error:
         _fail(OracleDivergence(kind="halt_resume_pubkey_unreadable", fragment_id=-1, version=0,
                                expected="legacy_trunk_home.halt_resume_pubkey: 32 bytes as hex", actual=operator_resume.key_error))
@@ -1940,19 +2039,25 @@ def verify_fleet_independent(
             for c in rec.contributors:
                 if guard_ledger is not None:
                     kind_c = guard_reason_kind(c.disposition) if c.disposition != _ACCEPTED else ""
-                    guard_ledger.note_row(
-                        fid, v, int(c.node_id), c.disposition, offer_version=ack_version.get(str(c.offer_id)),
+                    guard_note_row(
+                        guard_ledger, update_guards, guard_policy, fragment_id=fid, record=rec, row=c, retained=retained,
+                        offer_version=ack_version.get(str(c.offer_id)),
                         reproduced=(kind_c in _GUARD_INTAKE_REPRODUCIBLE and str(c.offer_id) in retained
-                                    and guard_intake_refusal_reproduced(update_guards, kind_c, dict(retained[str(c.offer_id)], c_tokens=int(c.c_tokens)))))
+                                    and guard_intake_refusal_reproduced(update_guards, kind_c, dict(retained[str(c.offer_id)], c_tokens=int(c.c_tokens)))),
+                        grant_book=grant_book, layout=layouts.get(fid), fail=_fail, run_id=run_id)
                 if c.disposition != _ACCEPTED:
                     continue
                 nid = int(c.node_id)
                 oid = str(c.offer_id)
                 accepted_offers_checked += 1
                 frag_admitted += 1
-                if guard_policy is not None and rec.kind == _KIND_UPDATE:
+                _empty_acc = bool(
+                    guard_policy is not None and guard_policy.zero_fresh_guarded
+                    and _accepted_row_is_empty(c)
+                )
+                if guard_policy is not None and rec.kind == _KIND_UPDATE and not _empty_acc:
                     guard_accepted.setdefault(nid, {}).setdefault(fid, set()).add(v)
-                    # every accepted round raises the home's count for the identity, a router round too
+                    # every accepted non-empty round raises the home's count for the identity, a router round too
                     # (it records no position: -1, lower than any)
                     pos_h = -1
                     for cls_p in sorted(rec_pins):
@@ -2330,14 +2435,16 @@ def verify_fleet_independent(
                         info["node_id"], fid, info["grant_ids"], info["c_tokens"], info["c_steps"], grant_cited, oid)
                     if row["rec_reason"].startswith("guard_retry_") and guard_reason_kind(row["rec_reason"]) in _GUARD_RETRY_RECOMPUTED \
                             and guard_reason_kind(why) != guard_reason_kind(row["rec_reason"]):
-                        # a retry refusal whose cause is in the offer or in the data authority's records must have it
-                        local_divs.append(OracleDivergence(
-                            kind="guard_grant_mismatch", fragment_id=fid, version=v,
-                            expected=(why or "the offer's grants are in the data authority's records"),
-                            actual=row["rec_reason"], offer_id=oid, node_id=info["node_id"],
-                        ))
+                        if not (guard_reason_kind(row["rec_reason"]) == "guard_retry_grant_record_absent"
+                                and _grant_absent_explained_by_retention(update_guards, rec, info["grant_ids"], grant_book)):
+                            # a retry refusal whose cause is in the offer or in the data authority's records must have it
+                            local_divs.append(OracleDivergence(
+                                kind="guard_grant_mismatch", fragment_id=fid, version=v,
+                                expected=(why or "the offer's grants are in the data authority's records"),
+                                actual=row["rec_reason"], offer_id=oid, node_id=info["node_id"],
+                            ))
                     if why.startswith("guard_retry_"):
-                        if not row["rec_reason"].startswith("guard_retry_"):
+                        if not row["rec_reason"].startswith("guard_retry_") and not _quarantine_preceded_grant_check(guard_policy, row["rec_reason"]):
                             local_divs.append(OracleDivergence(
                                 kind="guard_grant_mismatch", fragment_id=fid, version=v, expected=why,
                                 actual=("accepted" if accepted else row["rec_reason"]), offer_id=oid, node_id=info["node_id"],
@@ -2613,6 +2720,10 @@ def verify_fleet_independent(
                     else int(policy.min_cohort)
                 )
                 raw_before = machine.pub_raw
+                # sealed debt-lane cap: who is capped is computed and folded here; the record is compared
+                judge_debt_cap(gp=guard_policy, policy=policy, fragment_id=fid, version=v, contributors=contribs_in,
+                               recorded_stats=(rec.stats if isinstance(rec.stats, Mapping) else None),
+                               fail=local_divs.append)
                 mode_why = publication_mode_divergence(sealed_policy, rec.stats)
                 if mode_why:
                     # the mode is the sealed run object's to say: the replay below still shows what the bytes say
@@ -2752,6 +2863,24 @@ def verify_fleet_independent(
         unverified_summary["recorded_ledger"] = ledger_index is not None
         if ledger_index is not None:
             unverified_summary["reference_strikes_named_in_records"] = dict(sorted(ledger_index.reference.items()))
+            # the caller's bound, else the one the run seals (update_guards.ledger_clock_bound_ms)
+            _clock_bound = ledger_clock_bound_ms if ledger_clock_bound_ms is not None else sealed_ledger_clock_bound_ms(update_guards)
+            # the reference machine's strikes and refusals, each by its signed verdict (mesh/guards/reference_verdict.py)
+            if _reference_verdict.verdicts_are_required(update_guards, reference_verdicts):
+                _ref_faults, _ref_summary = _reference_verdict.check_reference_verdicts(
+                    update_guards, records_by_fragment, reference_verdicts, run_id=run_id,
+                    home_pubkeys=[str(p_) for p_ in ((sealed_policy or {}).get("home_pubkeys") or {}).values()],
+                    retained_offers=retained, t_of=ledger_index.t_of, clock_bound_ms=_clock_bound)
+                for _g, _u, _kind, _exp, _act, _nid in _ref_faults:
+                    _fail(OracleDivergence(kind=_kind, fragment_id=int(_g), version=int(_u), expected=_exp, actual=_act, node_id=int(_nid),
+                                           detail="a reference machine's strike or refusal is verified by its signed verdict"))
+                unverified_summary["reference_verdicts"] = _ref_summary
+            if _clock_bound is not None:
+                # the ledger time of every record against the learners' signed times (`ledger_time_anchor`)
+                unverified_summary["ledger_time_anchor"] = ledger_time_anchor(
+                    run_id, records_by_fragment, retained, int(_clock_bound), _fail)
+            if getattr(ledger_index, "spot_summary", None) is not None:
+                unverified_summary["spot_validation"] = ledger_index.spot_summary
 
     # 3b. Correctness accounting: reconcile EVERY relay-acknowledged non-fault offer
     # against committed records (Item 4 / F2).

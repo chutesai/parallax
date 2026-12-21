@@ -1,4 +1,4 @@
-"""The independent checker verifies the home's signature over the WHOLE record (label lane-check).
+"""The independent checker verifies the home's signature over the WHOLE record (label an internal lane).
 
 A home signs each record twice. The first signature covers the chain fields (run, epoch, fragment, version,
 the two digests, the blob id, the kind). The second covers the term by name and every other field through
@@ -35,7 +35,7 @@ ROUNDS = 3
 
 @pytest.fixture(scope="module")
 def scene(tmp_path_factory):
-    sc = SC.Scene(tmp_path_factory.mktemp("scene"), NODES, owner=1001, run_id="fx-check-whole-record")
+    sc = SC.Scene(tmp_path_factory.mktemp("scene"), NODES, owner=1001, run_id="check-whole-record")
     for r in range(1, ROUNDS + 1):
         for fid in sc.fids:
             for nid in NODES:

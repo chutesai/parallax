@@ -3712,7 +3712,32 @@ class BackboneExpertMesh:
         kept = list(getattr(self, "_owner_host_maps", None) or ())[-_EWS.MAX_KNOWN_MAPS:]
         if kept:
             md.append((_EWS.KNOWN_MAPS_METADATA_KEY, ",".join(kept)))
+        census = self.expert_census_view()
+        if census is not None:
+            # the census epoch this client holds: the relay sends a newer record at the head of its answer
+            from mesh.runtime import expert_census as _EC
+
+            md.append((_EC.REQUEST_METADATA_KEY, str(int(census.current().epoch))))
         return md
+
+    def expert_census_view(self):
+        """This client's verified view of the validators' learner census (the records its relays
+        showed it, checked against the sealed validator quorum with this client's run object);
+        None unless the sealed expert profile selects the census."""
+        view = getattr(self, "_expert_census_view_obj", None)
+        if view is not None:
+            return view or None
+        from mesh.runtime import expert_census as _EC
+
+        ro = self._sealed_ro()
+        view = _EC.CensusView(None, ro) if isinstance(ro, dict) and _EC.census_policy(ro) is not None else False
+        self._expert_census_view_obj = view
+        return view or None
+
+    def expert_census(self):
+        """The newest census this client verified (epoch 0 while none), or None without the key."""
+        view = self.expert_census_view()
+        return None if view is None else view.current()
 
     def _evl_take_special_item(self, it) -> bool:
         """True when ``it`` is not expert state but something sent beside it: an owner host map
@@ -3721,6 +3746,14 @@ class BackboneExpertMesh:
         from mesh.runtime.backbone import evl_writer_statements as _EWS
 
         kind = str(getattr(it, "kind", "") or "")
+        if kind == "expert_census":
+            # the validators' learner census: kept when its quorum verifies and it is newer
+            census = self.expert_census_view()
+            if census is None or census.take(bytes(getattr(it, "payload", b"") or b"")) is None:
+                self.conn.record("expert_census_refused")
+            else:
+                self.conn.record("expert_census_shown")
+            return True
         if kind not in _EWS.SPECIAL_KINDS:
             return False
         payload = bytes(getattr(it, "payload", b"") or b"")

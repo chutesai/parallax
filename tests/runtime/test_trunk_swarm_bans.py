@@ -202,7 +202,7 @@ def test_the_new_limits_are_sealed_values_with_bounds():
 
 
 def test_a_peer_that_never_delivered_and_does_not_answer_is_left_alone_longer_each_time_whatever_else_fails(world):
-    """Found at 256 learners with a fifth hostile (lane-trunk4): hostile peers announce every blob at once, so a
+    """Found at 256 learners with a fifth hostile (an internal lane): hostile peers announce every blob at once, so a
     new blob's first holders are mostly peers that answer nothing; while most requests fail nobody gets a
     strike, so they were asked again and again and never banned. Now a peer from which nothing ever came
     is left alone for a time that doubles with every unanswered request, independently of how the other

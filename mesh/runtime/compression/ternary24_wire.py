@@ -26,10 +26,31 @@ _POW3 = torch.tensor([1, 3, 9, 27], dtype=torch.int64)
 _BIT_POW = torch.tensor([1, 2, 4, 8, 16, 32, 64, 128], dtype=torch.int64)
 
 
+# Groups of eight codes handled at a time by the two functions below.  Eight groups are nine whole
+# bytes of payload, so a multiple of eight groups starts and ends on a byte: the payload of a tile
+# is the same bytes wherever the tile stands, and the tiles' payloads in order are the payload.
+# The working arrays are 64-bit (72 bytes a group and more): untiled, the 29 million codes of one
+# launch-shape expert took 1.3 GiB to write a 4 MiB payload.
+_TILE_GROUPS = 8 * 32768
+
+
 def pack_ternary24_pairs(codes: torch.Tensor) -> torch.Tensor:
     """int8 codes in {-1,0,1}, numel % 8 == 0, pair-sparse -> uint8 payload."""
     if codes.numel() % 8:
         raise ValueError("ternary24 wire needs numel % 8 == 0")
+    flat = codes.reshape(-1)
+    n_groups = flat.numel() // 8
+    if n_groups <= _TILE_GROUPS:
+        return _pack_tile(flat)
+    out = torch.empty((n_groups * 9 + 7) // 8, dtype=torch.uint8, device=codes.device)
+    for g0 in range(0, n_groups, _TILE_GROUPS):
+        g1 = min(n_groups, g0 + _TILE_GROUPS)
+        part = _pack_tile(flat[g0 * 8:g1 * 8])
+        out[g0 * 9 // 8:g0 * 9 // 8 + part.numel()] = part
+    return out
+
+
+def _pack_tile(codes: torch.Tensor) -> torch.Tensor:
     flat = codes.reshape(-1, 4, 2).to(torch.int64)
     pair_nz = flat.ne(0).any(dim=-1)
     n_nz = pair_nz.sum(dim=-1)
@@ -68,6 +89,17 @@ def unpack_ternary24_pairs(payload: torch.Tensor, numel: int) -> torch.Tensor:
     """uint8 payload -> int8 codes of ``numel`` elements."""
     if numel % 8:
         raise ValueError("ternary24 wire needs numel % 8 == 0")
+    n_groups = numel // 8
+    if n_groups <= _TILE_GROUPS:
+        return _unpack_tile(payload, numel)
+    out = torch.empty(numel, dtype=torch.int8, device=payload.device)
+    for g0 in range(0, n_groups, _TILE_GROUPS):
+        g1 = min(n_groups, g0 + _TILE_GROUPS)
+        out[g0 * 8:g1 * 8] = _unpack_tile(payload[g0 * 9 // 8:(g1 * 9 + 7) // 8], (g1 - g0) * 8)
+    return out
+
+
+def _unpack_tile(payload: torch.Tensor, numel: int) -> torch.Tensor:
     n_groups = numel // 8
     bits = (
         payload.to(torch.int64).unsqueeze(-1)

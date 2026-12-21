@@ -75,6 +75,19 @@ THE BOUND (three optional sealed parameters; all absent: every byte above is wha
      direct rounding on the side list of step 4, in the version in which it appears. A block whose carried
      values are all outliers gets the smallest positive bf16 scale. The blob format and ``apply`` are
      unchanged: a learner needs nothing new.
+  ``outlier_floor`` = 1 (optional, sealed with ``outlier_x8``; absent: the rule above): the bound is measured
+     from the block's SMALLEST selected magnitude (rank 0 in the same ascending order) instead of the lower
+     median: an outlier is a selected value with 8 * |V| > m * (the smallest selected magnitude). Why: the
+     lower median is the value of the 103rd of 205 selected places, so an update that puts 103 equal spikes
+     into one block (an L2 norm of 0.51 at 0.05 a spike, in a fragment of 16 million values) IS the median:
+     nothing is an outlier, the spikes set the block's scale and the 102 honest selected values are
+     published at the spikes' magnitude (form 1) or not at all (forms 2 and 4). The smallest selected
+     magnitude is the block's selection threshold: adding s large values to a block raises it only to the
+     (per_block - s)-th largest of the values that were there, so as long as ONE value that is not a spike
+     is selected (s <= per_block - 1) every spike over the multiple is an outlier and the others keep their
+     own scale; with every selected place a spike, no other value is published in that version at all (it
+     waits in the remainder, as under any selection by magnitude) and none is published at a wrong scale.
+     m is then a multiple of the threshold, not of the median: seal it accordingly.
   ``remainder_cap_x8`` = c8 and ``remainder_keep_x256`` = g256 (sealed together; 1 <= g256 <= 255): after
      the version, with D the outer step of the version (before the carried remainder is added), R_prev the
      remainder carried in and R' = V - (fp32(Pub') - fp32(Pub)) the remainder of step 4,
@@ -298,7 +311,9 @@ def build(old_bits: np.ndarray, values_f32: np.ndarray, rule: PublicationAdditiv
         has = counts > 0
         first = np.cumsum(counts) - counts
         med = np.zeros(nb, dtype=np.float32)
-        med[has] = sel_m[order[first[has] + (counts[has] - 1) // 2]]
+        # sealed outlier_floor: the smallest selected magnitude (rank 0) instead of the lower median
+        rank = np.zeros_like(counts[has]) if rule.outlier_floor else (counts[has] - 1) // 2
+        med[has] = sel_m[order[first[has] + rank]]
         # 8 |V| > m * median: both products are exact in double precision (24 bits times at most 17)
         is_out = (sel_m.astype(np.float64) * 8.0) > (med[block].astype(np.float64) * float(rule.outlier_x8))
         out_idx = idx[is_out]

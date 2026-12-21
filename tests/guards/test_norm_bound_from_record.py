@@ -1,5 +1,5 @@
 """The home that commits a guarded round and a home that later adopts the fragment and replays the round's
-record must hold the SAME running norm bound afterwards (label lane-check).
+record must hold the SAME running norm bound afterwards (label an internal lane).
 
 The bound follows the per-round median of the accepted norms. A successor has only the record: it enters
 each accepted row's `n_used`, the norm the merge used (for a clipped offer: the norm of the scaled values).
@@ -38,7 +38,7 @@ ROUNDS = 4
 
 @pytest.fixture(scope="module")
 def scene(tmp_path_factory):
-    sc = SC.Scene(tmp_path_factory.mktemp("scene"), NODES, owner=1001, run_id="fx-check-norm-bound",
+    sc = SC.Scene(tmp_path_factory.mktemp("scene"), NODES, owner=1001, run_id="check-norm-bound",
                   guard_overrides={"norm_clip_mult_ppm": 1_100_000})
     for r in range(1, ROUNDS + 1):
         for fid in sc.fids:

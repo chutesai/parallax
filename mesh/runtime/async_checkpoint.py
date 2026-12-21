@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import queue
 import shutil
+import stat
 import threading
 import time
 from typing import Any, Callable
@@ -123,6 +124,22 @@ class _ChunkItem:
         self.raw = raw
 
 
+class _LinkItem:
+    """A chunk that is not carried in memory: its bytes are a file of an earlier local checkpoint."""
+    __slots__ = ("digest", "nbytes", "source")
+
+    def __init__(self, digest: str, nbytes: int, source: Path) -> None:
+        self.digest = digest
+        self.nbytes = int(nbytes)
+        self.source = Path(source)
+
+
+def _local_option(name: str):
+    """A learner-local option of this process (mesh/participant/local_options.py); never the environment."""
+    from mesh.participant import local_options
+    return local_options.get(name)
+
+
 class _SnapshotJob:
     __slots__ = (
         "snapshot",
@@ -160,6 +177,7 @@ class _FinishJob:
         "trunk_state_bytes",
         "trunk_state_dict",
         "trunk_state_path",
+        "held_s",
     )
 
     def __init__(
@@ -180,6 +198,7 @@ class _FinishJob:
         self.trunk_state_bytes = trunk_state_bytes
         self.trunk_state_dict = trunk_state_dict
         self.trunk_state_path = trunk_state_path
+        self.held_s = None
 
 
 def _unlink_quietly(path: Path | None) -> None:
@@ -241,7 +260,20 @@ class AsyncLocalCheckpointWriter:
             max_queue_items = 2
         self._custom_fsync = fsync_fn is not None
         self._fsync = fsync_fn or os.fsync
-        self._q: queue.Queue[Any] = queue.Queue(maxsize=max(2, int(max_queue_items)))
+        # Learner-local write queue budget (ckpt_write_queue_mib).  0 = the base behaviour above.
+        # With a budget the capture is held only while more than that many bytes of chunks wait
+        # for the disk, so the bound is in bytes alone and the item bound is lifted.
+        self._queue_budget_bytes = max(0, int(_local_option("ckpt_write_queue_mib"))) << 20
+        self._link_unchanged = bool(_local_option("ckpt_link_unchanged_banks"))
+        self._report_hold = self._queue_budget_bytes > 0 or self._link_unchanged
+        if self._queue_budget_bytes > 0:
+            self.max_queue_bytes = self._queue_budget_bytes
+        self._q: queue.Queue[Any] = queue.Queue(
+            maxsize=0 if self._queue_budget_bytes > 0 else max(2, int(max_queue_items)))
+        self._peak_queued_bytes = 0
+        self._enqueue_blocked_s = 0.0
+        self._begin_mono = 0.0
+        self._current_step_dir: Path | None = None
         self._lock = threading.Lock()
         self._bytes_cond = threading.Condition(self._lock)
         self._queued_bytes = 0
@@ -282,6 +314,18 @@ class AsyncLocalCheckpointWriter:
 
     def _alert(self, payload: dict[str, Any]) -> None:
         print(f"LEGACY_TRUNK_CHECKPOINT_ALERT {json.dumps(payload, sort_keys=True)}", flush=True)
+        self._ops().note_alert(payload)   # operations lane: counted, said, shown; changes nothing
+
+    def _ops(self):
+        ops = self.__dict__.get("_ckpt_ops")
+        if ops is None:
+            from mesh.runtime.checkpoint_ops import CheckpointOps
+            ops = self.__dict__["_ckpt_ops"] = CheckpointOps(floor_bytes=self.min_free_bytes, where=str(self.root_dir))
+        return ops
+
+    def ops_status(self) -> dict[str, Any]:
+        """Whether local checkpoints are being written (``on``), and why not: see ``checkpoint_ops``."""
+        return self._ops().status()
 
     def _free_bytes(self) -> int:
         probe = self.root_dir
@@ -373,6 +417,10 @@ class AsyncLocalCheckpointWriter:
                 return False
             self._active = True
             self._idle.clear()
+            self._peak_queued_bytes = 0
+            self._enqueue_blocked_s = 0.0
+            self._begin_mono = time.monotonic()
+            self._current_step_dir = self.root_dir / f"step_{int(step):06d}_{int(tokens)}"
         step_dir = self.root_dir / f"step_{int(step):06d}_{int(tokens)}"
         self._q.put(_BeginJob(step=step, tokens=tokens, step_dir=step_dir))
         return True
@@ -381,14 +429,74 @@ class AsyncLocalCheckpointWriter:
         """Submit one chunk payload to the background disk writer with bounded RAM."""
         nbytes = len(raw)
         with self._bytes_cond:
+            waited_from = None
             while self._active and not self._closed and self._queued_bytes > 0 and (
                 self._queued_bytes + nbytes > self.max_queue_bytes
             ):
+                if waited_from is None:
+                    waited_from = time.monotonic()
                 self._bytes_cond.wait(timeout=0.5)
+            if waited_from is not None:
+                self._enqueue_blocked_s += time.monotonic() - waited_from
             if not self._active or self._closed:
                 return
             self._queued_bytes += nbytes
+            if self._queued_bytes > self._peak_queued_bytes:
+                self._peak_queued_bytes = self._queued_bytes
         self._q.put(_ChunkItem(digest, raw))
+
+    def link_unchanged_enabled(self) -> bool:
+        """True when this learner chose to link, not re-read, chunks proven unchanged."""
+        return self._link_unchanged
+
+    def plan_links(self, chunks, directories) -> list | None:
+        """Find, for every (digest, size) of ``chunks``, a file of that name and exactly that size
+        in one of ``directories`` (earlier local checkpoints, never the one being written).
+
+        Returns one source path per chunk, or None when any chunk has no such file: the caller
+        then derives the object again, so a manifest never names a chunk that is not on disk.
+        Runs on the capturing thread; nothing prunes a checkpoint directory while a capture is open.
+        """
+        with self._lock:
+            current = self._current_step_dir if self._active else None
+        if current is None:
+            return None
+        try:
+            current_real = current.resolve()
+        except OSError:
+            return None
+        candidates = []
+        for directory in directories:
+            try:
+                d = Path(directory)
+                if d.is_dir() and d.resolve() != current_real:
+                    candidates.append(d)
+            except OSError:
+                continue
+        sources = []
+        for digest, nbytes in chunks:
+            found = None
+            if type(digest) is str and len(digest) == 64:
+                for d in candidates:
+                    try:
+                        st = os.stat(d / digest, follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(st.st_mode) and st.st_size == int(nbytes):
+                        found = d / digest
+                        break
+            if found is None:
+                return None
+            sources.append(found)
+        return sources
+
+    def enqueue_links(self, chunks, sources) -> None:
+        """Queue chunks whose bytes are the files ``sources`` (from ``plan_links``); no payload in memory."""
+        with self._lock:
+            if not self._active or self._closed:
+                return
+        for (digest, nbytes), source in zip(chunks, sources, strict=True):
+            self._q.put(_LinkItem(digest, nbytes, source))
 
     def submit_snapshot(
         self,
@@ -433,23 +541,44 @@ class AsyncLocalCheckpointWriter:
         trunk_state_bytes: bytes | None = None,
         trunk_state_dict: dict[str, Any] | None = None,
         trunk_state_path: Path | None = None,
+        held_s: float | None = None,
     ) -> None:
         """Hand finalization, fsync, atomic latest.json promotion, and pruning to the writer thread."""
         with self._lock:
             if not self._active or self._closed:
                 _unlink_quietly(trunk_state_path)
                 return
-        self._q.put(
-            _FinishJob(
-                manifest_bytes=manifest_bytes,
-                digest_hex=digest_hex,
-                meta_payload=dict(meta_payload),
-                data_cursor=dict(data_cursor) if isinstance(data_cursor, dict) else {},
-                trunk_state_bytes=trunk_state_bytes,
-                trunk_state_dict=trunk_state_dict,
-                trunk_state_path=trunk_state_path,
-            )
+        job = _FinishJob(
+            manifest_bytes=manifest_bytes,
+            digest_hex=digest_hex,
+            meta_payload=dict(meta_payload),
+            data_cursor=dict(data_cursor) if isinstance(data_cursor, dict) else {},
+            trunk_state_bytes=trunk_state_bytes,
+            trunk_state_dict=trunk_state_dict,
+            trunk_state_path=trunk_state_path,
         )
+        # From begin() to this call the capturing (training) thread was held by the checkpoint.
+        job.held_s = (time.monotonic() - self._begin_mono) if held_s is None else float(held_s)
+        self._q.put(job)
+
+    def finish_pending(self, pending, *, meta_payload: dict[str, Any], data_cursor: dict[str, Any],
+                       trunk_state_dict: dict[str, Any] | None = None, trunk_state_path: Path | None = None) -> None:
+        """Learner-local ckpt_deferred_hash_mib: the capture returned while its chunks are still packed and
+        hashed (``PendingBundle``). The capturing thread goes on from here; a thread of this writer waits for
+        the capture to complete and then hands the finalization over as ``finish`` does. A failure of the
+        background work abandons the checkpoint (the step directory is removed, ``latest.json`` stays)."""
+        held = time.monotonic() - self._begin_mono
+
+        def _complete() -> None:
+            try:
+                bundle = pending.resolve()
+            except BaseException as exc:  # noqa: BLE001 - the checkpoint is abandoned, with its reason
+                self.abort(f"deferred_hash_error:{type(exc).__name__}:{exc}", trunk_state_path=trunk_state_path)
+                return
+            self.finish(manifest_bytes=bundle.manifest, digest_hex=bundle.digest.hex(), meta_payload=meta_payload,
+                        data_cursor=data_cursor, trunk_state_dict=trunk_state_dict, trunk_state_path=trunk_state_path,
+                        held_s=held)
+        threading.Thread(target=_complete, name="ckpt-deferred-finish", daemon=True).start()
 
     def wait_idle(self, timeout: float | None = None) -> bool:
         return self._idle.wait(timeout=timeout)
@@ -545,6 +674,8 @@ class AsyncLocalCheckpointWriter:
         seen_digests: set[str] = set()
         prev_chunks: dict[str, Path] = {}
         stats = {"chunks_hardlinked": 0, "chunks_written": 0, "bytes_hardlinked": 0, "bytes_written": 0}
+        # Chunks taken by reference (no payload passed through memory); reported only in the hold line.
+        ref_stats = {"chunks": 0, "bytes": 0}
         stats_lock = threading.Lock()
         unsynced_paths: list[Path] = []
         unsynced_lock = threading.Lock()
@@ -649,6 +780,39 @@ class AsyncLocalCheckpointWriter:
                 raw = b""
                 _release_bytes(nbytes)
 
+        def _link_one_chunk(step_dir: Path, step: int, digest: str, nbytes: int, source: Path) -> None:
+            """Place an earlier checkpoint's file as this checkpoint's chunk, or fail the whole job."""
+            cpath = step_dir / digest
+            if cpath.exists():
+                return
+            if source.stat().st_size != nbytes:
+                raise OSError(errno.EIO, f"chunk_link_source_size_differs:{digest}")
+            try:
+                os.link(source, cpath)
+            except OSError:
+                # A volume without hard links: copy the file instead (space is checked like a write).
+                if self.min_free_bytes > 0:
+                    if low_disk["hit"] or self._free_bytes() - nbytes < self.min_free_bytes:
+                        low_disk["hit"] = True
+                        raise OSError(errno.ENOSPC, "low_disk_space_mid_checkpoint")
+                shutil.copyfile(source, cpath)
+                if cpath.stat().st_size != nbytes:
+                    raise OSError(errno.EIO, f"chunk_copy_size_differs:{digest}")
+                with stats_lock:
+                    stats["chunks_written"] += 1
+                    stats["bytes_written"] += nbytes
+                if defer_chunk_sync:
+                    with unsynced_lock:
+                        unsynced_paths.append(cpath)
+                else:
+                    self._sync_and_advise_paths([cpath])
+                return
+            with stats_lock:
+                stats["chunks_hardlinked"] += 1
+                stats["bytes_hardlinked"] += nbytes
+                ref_stats["chunks"] += 1
+                ref_stats["bytes"] += nbytes
+
         def _drain_in_flight(*, step: int | None = None) -> bool:
             nonlocal job_failed
             if not in_flight:
@@ -700,6 +864,8 @@ class AsyncLocalCheckpointWriter:
                         stats["chunks_written"] = 0
                         stats["bytes_hardlinked"] = 0
                         stats["bytes_written"] = 0
+                        ref_stats["chunks"] = 0
+                        ref_stats["bytes"] = 0
                     prev_chunks = (
                         self._scan_prev_chunks(current.step_dir)
                         if self._incremental_hardlink
@@ -715,6 +881,22 @@ class AsyncLocalCheckpointWriter:
                         with self._lock:
                             self._last_error = str(exc)
                         self._alert({"reason": "begin_failed", "step": current.step, "error": str(exc)})
+                    continue
+                if isinstance(item, _LinkItem):
+                    if current is not None and item.digest not in seen_digests:
+                        low_disk["offered"] += item.nbytes
+                    if current is None or job_failed or item.digest in seen_digests:
+                        continue
+                    seen_digests.add(item.digest)
+                    try:
+                        # On the writer thread itself: a link is one system call, and a failure
+                        # stops the job before anything else of it is queued behind.
+                        _link_one_chunk(current.step_dir, current.step, item.digest, item.nbytes, item.source)
+                    except Exception as exc:
+                        job_failed = True
+                        with self._lock:
+                            self._last_error = str(exc)
+                        self._alert({"reason": "chunk_link_failed", "step": current.step, "error": str(exc)})
                     continue
                 if isinstance(item, _ChunkItem):
                     nbytes = len(item.raw)
@@ -902,6 +1084,14 @@ class AsyncLocalCheckpointWriter:
                         meta["dir"] = str(current.step_dir)
                         meta["digest_hex"] = item.digest_hex
                         meta["data_cursor"] = item.data_cursor
+                        from mesh.runtime import local_checkpoint_fallback as _fallback
+                        if _fallback.enabled():
+                            # learner-local ckpt_fallback_previous: the directory's own copy of its description,
+                            # so that a start can select it when a newer checkpoint is refused
+                            _fallback.write_dir_meta(
+                                current.step_dir, meta,
+                                lambda path, raw: self._write_and_advise(path, raw, do_fsync=True))
+                            self._fsync_dir(current.step_dir)
                         tmp = self.root_dir / f".latest.{os.getpid()}.{threading.get_ident()}.tmp"
                         self._write_and_advise(
                             tmp,
@@ -927,6 +1117,20 @@ class AsyncLocalCheckpointWriter:
                             f"LEGACY_TRUNK_CHECKPOINT_SAVED {json.dumps({'step': current.step, 'tokens': current.tokens, 'dir': str(current.step_dir), 'digest': item.digest_hex[:16], 'next_data_pos': item.data_cursor.get('next_data_pos'), 'trunk_versions': meta.get('trunk_versions', {}), 'async_write_s': dt_s, **saved_stats}, sort_keys=True)}",
                             flush=True,
                         )
+                        self._ops().note_saved()
+                        if self._report_hold:
+                            with self._lock:
+                                hold = {
+                                    "step": current.step,
+                                    "trainer_held_s": round(float(item.held_s), 3) if item.held_s is not None else None,
+                                    "enqueue_blocked_s": round(self._enqueue_blocked_s, 3),
+                                    "peak_queued_bytes": int(self._peak_queued_bytes),
+                                    "queue_budget_bytes": int(self.max_queue_bytes),
+                                    "background_write_s": dt_s,
+                                    "chunks_linked_by_reference": int(ref_stats["chunks"]),
+                                    "bytes_linked_by_reference": int(ref_stats["bytes"]),
+                                }
+                            print(f"CHECKPOINT_WRITER_HOLD {json.dumps(hold, sort_keys=True)}", flush=True)
                         item = None
                         try:
                             import gc as _gc

@@ -50,16 +50,31 @@ class CommittedProjection:
 
 
 class StoreRecovery:
-    def __init__(self, window_s, down, *, clock=time.monotonic):
+    """``recoverable`` (the relay runtime sets it for every run, ``RelayRuntime._new_store_recovery``; the
+    class default stays False): DOWN is not the end of this process. Without it a relay that could not reach the control store for the retry window
+    refuses every heartbeat for the rest of its life, also after the store answers again and the relay has
+    re-entered and publishes heads: its learners never come back (an internal work item runs a2, b1: every relay
+    refused the learner's heartbeats at ``require_serving`` to the end). With it the first store reply after
+    DOWN (the monitor goes on probing) ends DOWN and ``back`` is called once."""
+
+    def __init__(self, window_s, down, *, clock=time.monotonic, recoverable=False, back=None):
         self.window_s, self.down, self.clock = window_s, down, clock
+        self.recoverable, self.back = bool(recoverable), back
         self.lock = threading.Lock()
         self.last_success = clock()
         self.last_failure = None
         self.is_down = False
+        self.down_since = None
 
     def succeeded(self):
+        announce, was_down_s = False, 0.0
         with self.lock:
             self.last_success = self.clock()
+            if self.is_down and self.recoverable:
+                was_down_s = self.last_success - (self.down_since if self.down_since is not None else self.last_success)
+                self.is_down, self.down_since, announce = False, None, True
+        if announce and self.back is not None:
+            self.back(was_down_s)
 
     def failed(self):
         announce = False
@@ -67,6 +82,7 @@ class StoreRecovery:
             self.last_failure = self.clock()
             if not self.is_down and self.last_failure - self.last_success >= self.window_s:
                 self.is_down = announce = True
+                self.down_since = self.last_failure
         if announce:
             self.down()
 
@@ -160,7 +176,9 @@ def monitor_store(runtime):
         while not runtime._stop.is_set():
             with recovery.lock:
                 end = recovery.last_success + recovery.window_s
-            deadline = min(time.monotonic() + query, end)
+                waiting_for_the_store = recovery.is_down and recovery.recoverable
+            # DOWN and recoverable: the window is long past; each pass still gets one query deadline.
+            deadline = time.monotonic() + query if waiting_for_the_store else min(time.monotonic() + query, end)
             pending = {pool.submit(probe, ep, deadline) for ep in list(store.endpoints)}
             reached = False
             while pending:
@@ -175,13 +193,19 @@ def monitor_store(runtime):
                 reached = job.result() or reached
             if reached:
                 delay = floor
+                if waiting_for_the_store:
+                    recovery.succeeded()       # ends DOWN (a probe that was answered with a refusal has done so already)
                 with recovery.lock:
                     pause = max(0, min(cadence, recovery.last_success + recovery.window_s / 2 - time.monotonic()))
                 runtime._stop.wait(pause)
             else:
                 recovery.failed()
-                if recovery.is_down:
+                if recovery.is_down and not recovery.recoverable:
                     return
+                if recovery.is_down:
+                    # recoverable: go on asking, once per sealed heartbeat period at most
+                    runtime._stop.wait(min(cadence, max(floor, 1.0)))
+                    continue
                 with recovery.lock:
                     remaining = max(0, recovery.last_success + recovery.window_s - time.monotonic())
                 runtime._stop.wait(min(random.uniform(0, delay), remaining))

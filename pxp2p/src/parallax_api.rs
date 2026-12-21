@@ -145,6 +145,13 @@ pub struct Shared {
     pub last_rejection_peers: Vec<String>,
     pub tried_peers: Vec<String>,
     pub all_tried_same_rejection: bool,
+    /// `--admission-gate on`. False: the fields below are held and never read.
+    pub admission_gate: bool,
+    pub admitted: pxp2p::parallax_admission::AdmittedSet,
+    pub gate_refused: u64,
+    pub gate_closed: u64,
+    pub gate_guest_served: u64,
+    pub gate_turned_away: u64,
 }
 
 impl Default for Shared {
@@ -184,6 +191,12 @@ impl Default for Shared {
             last_rejection_peers: Vec::new(),
             tried_peers: Vec::new(),
             all_tried_same_rejection: false,
+            admission_gate: false,
+            admitted: Default::default(),
+            gate_refused: 0,
+            gate_closed: 0,
+            gate_guest_served: 0,
+            gate_turned_away: 0,
         }
     }
 }
@@ -257,6 +270,7 @@ pub fn router(api: Api) -> Router {
             "/v1/publish/head",
             post(publish_head).layer(DefaultBodyLimit::max(PUBLISH_CAP)),
         )
+        .route("/v1/admitted", post(admitted))
         .route("/v1/probe", post(probe))
         .route("/v1/judge", post(judge))
         .route("/v1/publish/evil", post(publish_evil))
@@ -283,7 +297,82 @@ async fn ask(api: &Api, cmd: Cmd, rx: oneshot::Receiver<Reply>) -> Json<Value> {
 
 async fn status(State(api): State<Api>) -> Json<Value> {
     let g = api.shared.lock().expect("shared");
-    Json(json!({
+    let mut body = status_body(&g);
+    if g.admission_gate {
+        // Present only with the gate on; the base reply has none of these.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        body["admission_gate"] = json!({
+            "sequence": g.admitted.sequence(),
+            "entries": g.admitted.len(),
+            "live": g.admitted.live(now),
+            "bound": pxp2p::parallax_admission::ADMITTED_CAP,
+            "refused": g.gate_refused,
+            "closed": g.gate_closed,
+            "guest_served": g.gate_guest_served,
+            "turned_away": g.gate_turned_away,
+        });
+    }
+    Json(body)
+}
+
+/// Replace the admitted set. The relay process pushes only peers whose
+/// admission it has verified; this node checks shape, bound and sequence.
+///
+/// Body: `{"sequence": n, "entries": [{"peer_id_hex": .., "expires_unix_ms": n}]}`.
+async fn admitted(State(api): State<Api>, Json(v): Json<Value>) -> Json<Value> {
+    let mut g = api.shared.lock().expect("shared");
+    if g.role != "relay" {
+        return Json(Reply::from_status("ROLE_DENIED", 22, "admitted set is a relay input").body());
+    }
+    let refuse = |detail: String| Json(Reply::from_status("RECORD_REJECTED", 28, detail).body());
+    let Some(sequence) = v.get("sequence").and_then(|x| x.as_u64()) else {
+        return refuse("sequence".into());
+    };
+    let Some(rows) = v.get("entries").and_then(|x| x.as_array()) else {
+        return refuse("entries".into());
+    };
+    if v.as_object().is_none_or(|m| m.len() != 2) {
+        return refuse("unknown field".into());
+    }
+    let mut entries = Vec::with_capacity(rows.len().min(pxp2p::parallax_admission::ADMITTED_CAP + 1));
+    for (index, row) in rows.iter().enumerate() {
+        if index > pxp2p::parallax_admission::ADMITTED_CAP {
+            break; // The set refuses the count below; no need to decode the rest.
+        }
+        let peer = row.get("peer_id_hex").and_then(|x| x.as_str()).and_then(|x| hex::decode(x).ok());
+        let expires = row.get("expires_unix_ms").and_then(|x| x.as_u64());
+        match (peer, expires, row.as_object().map(|m| m.len())) {
+            (Some(peer), Some(expires), Some(2)) => entries.push((peer, expires)),
+            _ => return refuse(format!("entry {index}")),
+        }
+    }
+    if rows.len() > entries.len() {
+        entries.resize(rows.len(), (Vec::new(), 0));
+    }
+    match g.admitted.replace(sequence, &entries) {
+        Ok(count) => {
+            let mut reply = Reply::ok();
+            reply.extra = json!({"sequence": sequence, "entries": count, "gate": g.admission_gate});
+            Json(reply.body())
+        }
+        Err(e) => {
+            let status = match e {
+                pxp2p::parallax_admission::PushError::Stale { .. } => ("SEQ_REGRESSION", 14),
+                pxp2p::parallax_admission::PushError::TooMany { .. } => ("SIZE_LIMIT", 29),
+                _ => ("RECORD_REJECTED", 28),
+            };
+            let mut reply = Reply::from_status(status.0, status.1, e.to_string());
+            reply.extra = json!({"sequence": g.admitted.sequence()});
+            Json(reply.body())
+        }
+    }
+}
+
+fn status_body(g: &Shared) -> Value {
+    json!({
         "status": "OK",
         "code": 0,
         "role": g.role,
@@ -307,7 +396,7 @@ async fn status(State(api): State<Api>) -> Json<Value> {
         "closure_fetch_bytes": g.closure_fetch_bytes,
         "head_fetch_bytes": g.head_fetch_bytes,
         "last_rejection": g.last_rejection_json(),
-    }))
+    })
 }
 
 async fn head(State(api): State<Api>) -> Json<Value> {

@@ -108,6 +108,20 @@ class GuardClassPlan:
     # checker can bound them by the record chain but not derive them: recorded, they are verified.
     ramp_rounds: dict[str, int] = field(default_factory=dict)
     rep_scales: dict[str, float] = field(default_factory=dict)
+    # Sealed update_guards.debt_weight_unattested_ppm below 1000000: offer id -> the parts per million kept
+    # of that offer's DEBT lane (the merge multiplies the lane's values by ppm / 1e6; 0: the lane is not
+    # merged). Only offers of a contributor whose attestation class is not a hardware class and that carry
+    # a debt lane are named; `guard_stats` names the same contributors for the record.
+    debt_ppm: dict[str, int] = field(default_factory=dict)
+    # Sealed zero_fresh_guarded: the kept offers whose fresh packet is all zero. Their weight in
+    # `kept_queue` is the weight rule's, and their rows are recorded like any kept offer's (weight, pins).
+    # Empty without the key.
+    zero_ruled: tuple[str, ...] = ()
+
+
+def _attestation_ceilings(run_object: Any, lane: str) -> Any:
+    from mesh.control.attestation_guard import ceilings_for_run
+    return ceilings_for_run(run_object, lane)
 
 
 class TrunkUpdateGuard:
@@ -122,6 +136,7 @@ class TrunkUpdateGuard:
         state_dir: str | None = None,
     ) -> None:
         self.policy = policy
+        self.attestation: Any = None
         self.grants = grant_registry or GrantScopeRegistry()
         self.rate_limiter = IntakeRateLimiter()
         self.norm_tracker = RobustNormTracker(policy)
@@ -174,6 +189,15 @@ class TrunkUpdateGuard:
         self.layer4_events: list[dict[str, Any]] = []
         self.loss_probe_events: list[dict[str, Any]] = []
         self._probe: Any = None
+        # Spot validation (sealed `spot_validation`; mesh/guards/spot_home.py): attached by the home. None: nothing.
+        self._spot: Any = None
+        # sealed spot_data_span: the token extents each author already had merged (mesh/guards/spot_span.py)
+        self._span: Any = None
+        if bool(getattr(self.policy, "spot_data_span", False)):
+            from mesh.guards.spot_span import SpanScope
+            self._span = SpanScope()
+            self.grants.need_intervals = True      # a span is checked against the parts of the grant it names
+            self.grants.span_intervals = True
         self.metrics: dict[str, int] = {
             "intake_checked": 0,
             "intake_rejected": 0,
@@ -200,7 +224,9 @@ class TrunkUpdateGuard:
         pol = UpdateGuardsPolicy.from_run_object(run_object)
         if pol is None:
             return None
-        return cls(pol, grant_registry=grant_registry, secret_seed=secret_seed, state_dir=state_dir)
+        obj = cls(pol, grant_registry=grant_registry, secret_seed=secret_seed, state_dir=state_dir)
+        obj.attestation = _attestation_ceilings(run_object, "trunk")   # None unless the run seals attestation
+        return obj
 
     def attach_grant_store(
         self,
@@ -215,6 +241,8 @@ class TrunkUpdateGuard:
         self.grants.attach_control_store(
             store, run_object, tokens_per_step=tps, fragment_ids=fragment_ids,
         )
+        if self.attestation is not None:
+            self.attestation.attach_store(store)
         self.grants.retention_tokens = int(self.policy.grant_record_retention_tokens)
         return self.grants.refresh_from_attached_store(min_interval_s=0.0)
 
@@ -225,6 +253,8 @@ class TrunkUpdateGuard:
         key. Without this link every grant an honest learner cites looks like somebody else's.
         """
         self.grants.register_identity_alias(str(participant_id), str(node_id))
+        if self.attestation is not None:
+            self.attestation.note_identity(str(participant_id), str(node_id))
 
     def attach_reference_queue(self, spool: Any) -> None:
         """Home hook: requests to the trusted reference machine go to this spool.
@@ -249,6 +279,21 @@ class TrunkUpdateGuard:
         if spool is not None and self.policy.loss_probe_enabled:
             from mesh.guards.loss_probe_service import HomeLossProbe
             self._probe = HomeLossProbe(self.policy, spool)
+        if spool is not None and int(getattr(self.policy, "small_cohort_reference_max_cohort", 0)) > 0:
+            self.grants.need_intervals = True
+
+    def attach_spot(self, spot: Any) -> None:
+        """Home hook: sealed spot validation with a spool to the operator's spot validator. Committed
+        accepted work is handed over after every record, and verified mismatch verdicts become strikes
+        named in this home's records (`mesh/guards/spot_home.py`)."""
+        if spot is None or str(getattr(self.policy, "spot_validation", "off")) == "off":
+            return
+        self._spot = spot
+        self.grants.need_intervals = True          # a unit names the block window its one grant covers
+        try:
+            spot.reapply_kept(self)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("update_guards: kept spot verdicts not re-read: %s", exc)
 
     def _window_of(self, grant_ids: Sequence[str]) -> tuple[str, dict[str, Any]] | None:
         """(window digest, block interval) of an offer citing exactly one completed grant."""
@@ -279,15 +324,19 @@ class TrunkUpdateGuard:
 
     def poll_reference_results(self, *, min_interval_s: float = 0.0) -> int:
         """Consume results the reference machine has written; apply what they decide. Returns how many."""
-        if self._ref_queue is None:
+        if self._ref_queue is None and self._spot is None:
             return 0
         now_m = time.monotonic()
         if min_interval_s > 0.0 and (now_m - float(getattr(self, "_ref_last_poll", 0.0))) < min_interval_s:
             return 0
         self._ref_last_poll = now_m
         n = 0
+        if self._spot is not None:
+            n += int(self._spot.poll(self))
+        if self._ref_queue is None:
+            return n
         try:
-            results = list(self._ref_queue.take_results())
+            results = list(self._ref_queue.take_results(exclude_prefixes=("scref-",)))
         except Exception as exc:  # noqa: BLE001
             logger.warning("update_guards: reference results unreadable: %s", exc)
             return 0
@@ -648,6 +697,21 @@ class TrunkUpdateGuard:
         with self._lock:
             return self.recorded.read(int(fragment_id), int(version), str(identity))
 
+    def grant_age_stats(self, reasons: Any) -> dict[str, float]:
+        """Home hook: what a record carries when it holds a refusal for the AGE of a cited grant
+        (`guard_retry_grant_too_old`, `guard_retry_grant_age_unknown`): the two positions the refusal was
+        decided by, as the grant registry holds them when the record is built (both only grow, so the
+        bound they give is at least the one the refusal used). With them a checker verifies the refusal
+        from the cited grants' own positions. Empty for a record without such a row: nothing changes."""
+        if self.grants is None or not any(
+                str(r).split(":", 1)[0] in ("guard_retry_grant_too_old", "guard_retry_grant_age_unknown")
+                or (int(getattr(self.grants, "retention_tokens", 0) or 0) > 0
+                    and str(r).split(":", 1)[0] == "guard_retry_grant_record_absent")
+                for r in reasons):
+            return {}
+        return {"guard.grant_floor_pos": float(int(getattr(self.grants, "_consumed_floor_pos", 0) or 0)),
+                "guard.grant_newest_pos": float(int(getattr(self.grants, "newest_schedule_pos", 0) or 0))}
+
     def ledger_frontier(self) -> dict[int, int]:
         if self.recorded is None:
             return {}
@@ -682,9 +746,15 @@ class TrunkUpdateGuard:
         self.ledger.path = self._state_dir / "guard_ledger.jsonl"
         self.load_state_dir(self._state_dir)
 
-    def export_state(self, *, fragment_id: int | None = None) -> dict[str, Any]:
-        """Serialize all durable guard state for atomic disk persistence & checkpoint handover."""
+    def export_state(self, *, fragment_id: int | None = None, live_windows_at: int | None = None) -> dict[str, Any]:
+        """Serialize all durable guard state for atomic disk persistence & checkpoint handover.
+
+        ``live_windows_at`` (a fragment's checkpoint at that version, sealed ``guard_windows_live_only``): the
+        redundant-assignment validator forgets the pending windows of this fragment that the version has
+        passed, and writes only this fragment's windows (``RedundantAssignmentValidator.to_state_dict``)."""
         with self._lock:
+            if live_windows_at is not None and fragment_id is not None:
+                self.math_val.forget_committed_windows(int(fragment_id), int(live_windows_at))
             return {
                 "v": 1,
                 "norm_tracker": self.norm_tracker.to_state_dict(fragment_id=fragment_id),
@@ -693,7 +763,9 @@ class TrunkUpdateGuard:
                 "dedup": self.dedup.to_state_dict(fragment_id=fragment_id),
                 "ledger": self.ledger.to_state_dict(fragment_id=fragment_id, max_rounds_per_stream=32),
                 "grants": self.grants.to_state_dict(),
-                "math_val": self.math_val.to_state_dict(),
+                "math_val": (self.math_val.to_state_dict() if live_windows_at is None or fragment_id is None
+                             else self.math_val.to_state_dict(fragment_id=int(fragment_id),
+                                                              committed_version=int(live_windows_at), live_only=True)),
                 "escrow": self.escrow.to_state_dict(),
                 # per fragment the newest version these guards committed or observed in a replay: a home
                 # that starts again on its own saved state never observes those versions a second time
@@ -702,6 +774,7 @@ class TrunkUpdateGuard:
                 # the whole recorded ledger, whatever the fragment: a home that adopts ONE fragment from
                 # this state holds what this home held of every fragment
                 **({"recorded_ledger": self.recorded.to_state_dict()} if self.recorded is not None else {}),
+                **({"data_spans": self._span.to_state()} if self._span is not None else {}),
             }
 
     def import_state(self, data: Mapping[str, Any] | None, *, merge: bool = False) -> None:
@@ -717,6 +790,8 @@ class TrunkUpdateGuard:
             self.grants.load_state_dict(data.get("grants"), merge=merge)
             self.math_val.load_state_dict(data.get("math_val"), merge=merge)
             self.escrow.load_state_dict(data.get("escrow"), merge=merge)
+            if self._span is not None:
+                self._span.load_state(data.get("data_spans"))
             for f, v in (data.get("observed_upto") or {}).items():
                 self._observed_upto[int(f)] = max(int(v), int(self._observed_upto.get(int(f), 0))) if merge else int(v)
             if self.recorded is not None:
@@ -768,9 +843,11 @@ class TrunkUpdateGuard:
             **({"layer4": dict(self._dup_tracker.status(), escrow_pending_identities=len(getattr(self.escrow, "_pending", {})),
                                 recent_events=self.layer4_events[-50:])} if self._dup_tracker is not None else {}),
             **({"layer3": self._probe.status(self.loss_probe_events)} if self._probe is not None else {}),
+            **({"spot": self._spot.status()} if self._spot is not None else {}),
             "throttled_identities": sum(1 for r in reps.values() if r.action == "throttle"),
             "quarantined_identities": sum(1 for r in reps.values() if r.quarantined),
             "revoke_recommended_identities": sum(1 for r in reps.values() if r.revoke_recommended),
+            **({"attestation": self.attestation.status()} if self.attestation is not None else {}),
         }
 
     def check_intake(
@@ -784,10 +861,19 @@ class TrunkUpdateGuard:
         weight: float = 1.0,
         now_s: float | None = None,
         base_pub: torch.Tensor | None = None,
+        replaces_admitted_router: bool = False,
     ) -> GuardVerdict:
         """Single-call-site intake hook inside `TrunkSyncer.intake`."""
         self._inc("intake_checked")
         ident = str(env.node_id)
+        if (bool(getattr(self.policy, "spot_state_commitment", False)) and not getattr(env, "state_root", "")
+                and "router_avg" not in lanes):
+            # sealed spot_state_commitment: a trunk offer names the learner's state at the start of its
+            # window inside what it signs. Without it: refused, retryably, no strike (an honest learner of
+            # an older build is not a cheat).
+            self._inc("intake_rejected")
+            self._inc("state_commitment_missing")
+            return GuardVerdict.reject("guard_retry_state_commitment_missing")
         # The node id -> participant id link (whose completed grants this offer may cite) comes
         # ONLY from `register_verified_identity`, which the home calls after checking the
         # author's signature. The header map a relay stores beside an envelope (`_learner_auth`)
@@ -826,6 +912,11 @@ class TrunkUpdateGuard:
             if pair[1]:
                 flat_bytes[(cls_name, "debt")] = pair[1]
 
+        is_router_replacement = (
+            bool(replaces_admitted_router)
+            and set(lanes.keys()) == {"router_avg"}
+            and set(views.keys()) == {"router_avg"}
+        )
         verdict = check_trunk_offer_intake(
             env,
             flat_bytes,
@@ -838,6 +929,7 @@ class TrunkUpdateGuard:
             identity=ident,
             now_s=now_s,
             base_pub=base_pub,
+            skip_round_cap=is_router_replacement,
         )
         if not verdict.ok:
             self._inc("intake_rejected")
@@ -888,6 +980,10 @@ class TrunkUpdateGuard:
         r = str(reason)
         # Never charge strikes on transient/retryable store unavailability or already-quarantined refusals!
         if r.startswith("guard_retry_") or r.startswith("guard_quarantined"):
+            return
+        if self.recorded is not None and r.split(":", 1)[0] == "guard_hourly_cap":
+            # sealed recorded ledger: a transport throttle is no strike (mesh/guards/recorded_ledger.py
+            # _UNCOUNTED_KINDS). Without the key: counted, as the base commit does.
             return
         # Only count security/guard/malformed/nonfinite refusals against reputation,
         # NEVER count benign race conditions (stale_version, duplicate, lease_lost).
@@ -949,6 +1045,8 @@ class TrunkUpdateGuard:
                             cid_id, tok, stp = cw
                             gids = ()
                         self.grants.consume_trunk_work(cid_id, fid, tokens=tok, steps=stp, grant_ids=gids)
+                for sp_ident, sp_env in item.get("consumed_spans", ()):      # sealed spot_data_span: merged extents are spent
+                    self._span.consume(sp_env, sp_ident, self.grants)
                 if self.policy.math_validation_mode in ("redundant_assignment", "redundant_and_commit"):
                     for obs in item.get("redundant_observations", ()):
                         gid_obs, ident_obs, sk_obs = obs[0], obs[1], obs[2]
@@ -994,12 +1092,17 @@ class TrunkUpdateGuard:
             with self._lock:
                 self.recorded.ingest_record(fid, record)
         if reason != REASON_FINAL:
+            from mesh.guards.recorded_ledger import accepted_row_is_empty
+
+            skip_empty = bool(getattr(self.policy, "zero_fresh_guarded", False))
             accepted_identities_round: list[str] = []
             for c in getattr(record, "contributors", ()):
                 disp = str(getattr(c, "disposition", ""))
                 nid = str(getattr(c, "node_id", ""))
                 oid = str(getattr(c, "offer_id", ""))
                 if disp == ACCEPTED and kind == KIND_UPDATE:
+                    if skip_empty and accepted_row_is_empty(c):
+                        continue
                     accepted_identities_round.append(nid)
                     if self.policy.reputation_enabled:
                         self.reputation.record_acceptance(nid, round_id=ver)
@@ -1027,7 +1130,12 @@ class TrunkUpdateGuard:
                     loss_before=None,
                 )
 
-        if self._ref_queue is not None:
+        if self._spot is not None:
+            try:
+                self._spot.on_commit(self, fid, record)
+            except Exception as exc:  # noqa: BLE001 - handing work to the spot validator never disturbs a commit
+                logger.warning("update_guards: spot validation hand-over of fragment %d version %d failed: %s", fid, ver, exc)
+        if self._ref_queue is not None or self._spot is not None:
             self.poll_reference_results()
         if self._state_dir is not None:
             try:
@@ -1083,11 +1191,16 @@ class TrunkUpdateGuard:
         kind = str(getattr(record, "kind", ""))
         if str(getattr(record, "reason", "")) == REASON_FINAL:
             return
+        from mesh.guards.recorded_ledger import accepted_row_is_empty
+
+        skip_empty = bool(getattr(self.policy, "zero_fresh_guarded", False))
         norms = self._accepted_norms_of_record(record) if kind == KIND_UPDATE else {}
         for c in getattr(record, "contributors", ()):
             disp = str(getattr(c, "disposition", ""))
             nid = str(getattr(c, "node_id", ""))
             if disp == ACCEPTED and kind == KIND_UPDATE:
+                if skip_empty and accepted_row_is_empty(c):
+                    continue
                 if self.policy.reputation_enabled:
                     self.reputation.record_acceptance(nid, round_id=ver)
                 self.young_ramp.record_accepted(nid, round_id=ver)
@@ -1139,54 +1252,105 @@ class TrunkUpdateGuard:
         rejected_rows: list[dict[str, Any]] = []
         binding_error = ""
         cited_in_pass: dict[str, str] = {}  # grant id -> first offer of this pass citing it
+        span_in_pass: dict = {}  # sealed spot_data_span: token extents of the offers taken in this pass
 
-        # 1. Stream ONE offer at a time: decode -> compute compact O(1)-RAM summary -> release tensor
-        for q_entry in queue:
-            env, lane, w, fb_or_none, db_or_flag = q_entry
+        # 1. One offer at a time: decode -> compact O(1)-RAM summary -> release the tensors.
+        #
+        # The part of that which depends on nothing but the offer's own bytes (decode, norm, element bound,
+        # content digest, sketches, probe statistic) is `_summarise`; everything that reads or changes guard
+        # state (grant citations, counters, the order of refusals) stays in the loop below, in the queue's
+        # order.  With more than one decode worker (the home's own setting, as the merge uses it) the
+        # summaries of the next few offers are computed ahead on a pool; they are consumed in order, and at
+        # an offer whose frames do not bind the pass ends exactly where it ended before.
+        audit_dim = min(numel, 512)
+        want_audit = self.policy.math_validation_mode in ("redundant_assignment", "redundant_and_commit")
+        want_scref = (int(getattr(self.policy, "small_cohort_reference_max_cohort", 0)) > 0 and self._ref_queue is not None)
+        want_probe = (self._probe is not None and bool(self._probe.sampled(fragment_id, str(cls), produced))) or want_scref
+        max_elem_abs = self.policy.max_elem_abs
+        unit_domain = bool(view.is_unit_domain)
+        packets = cohort.packets if streaming_pkts else None
+
+        _probe_sum = lambda vals: float(vals.sum(dtype=np.float64))  # noqa: E731 - the probe's statistic, as it was written here
+
+        def _summarise(q_entry_):
+            env_, lane_, _w, fb_or_none_, db_or_flag_ = q_entry_
             try:
                 if streaming_pkts:
-                    fresh_bytes, debt_bytes = cohort.packets.fetch(env.offer_id, cls)
-                    if not db_or_flag:
+                    fresh_bytes, debt_bytes = packets.fetch(env_.offer_id, cls)
+                    if not db_or_flag_:
                         debt_bytes = b""
                 else:
-                    fresh_bytes, debt_bytes = fb_or_none, db_or_flag
+                    fresh_bytes, debt_bytes = fb_or_none_, db_or_flag_
                 fresh, _debt = _decode_pair(
                     fresh_bytes, debt_bytes, view, cls, fragment_id, produced,
-                    int(env.node_id), str(lane.fresh_cid), str(lane.debt_cid),
+                    int(env_.node_id), str(lane_.fresh_cid), str(lane_.debt_cid),
                 )
             except (PacketBindingError, wire.CsrdaWireError, ValueError) as exc:
-                binding_error = f"{env.offer_id}: {exc}"
-                rejected_rows.append({"offer_id": env.offer_id, "node_id": int(env.node_id), "binding_error": str(exc)})
-                break
-
-            g_norm = float(lane.g_norm)
-            e_norm = float(lane.e_norm)
+                return {"binding_error": str(exc)}
+            g_norm_ = float(lane_.g_norm)
             pos_np = fresh.pos.detach().cpu().numpy().astype(np.int64, copy=False) if isinstance(fresh.pos, torch.Tensor) else np.asarray(fresh.pos, dtype=np.int64)
             vals = fresh.vals.detach().cpu().numpy().astype(np.float32, copy=False) if isinstance(fresh.vals, torch.Tensor) else np.asarray(fresh.vals, dtype=np.float32)
-            if view.is_unit_domain:
-                vals = (vals * np.float32(g_norm)).astype(np.float32)
-            sent = f64_norm(vals) if vals.size else 0.0   # fixed order: decides reject and clip scale
-            if not math.isfinite(sent):
-                rejected_rows.append({"offer_id": env.offer_id, "node_id": int(env.node_id), "dropped": "guard_nonfinite"})
-                continue
-
-            if vals.size and float(np.max(np.abs(vals))) > self.policy.max_elem_abs:
-                rejected_rows.append({"offer_id": env.offer_id, "node_id": int(env.node_id), "dropped": "guard_elem_abs"})
-                continue
-
-            digest = _sparse_content_digest(pos_np, vals) if vals.size else b"\x00" * 16
-            d_sketch = _sketch_sparse_offer(pos_np, vals, numel=numel, dim=dedup_dim) if vals.size else np.zeros(dedup_dim, dtype=np.float32)
-            u_sketch = _sketch_sparse_offer(pos_np, vals, numel=numel, dim=dir_dim) if vals.size else np.zeros(dir_dim, dtype=np.float32)
-            # Buffer redundant-assignment sketch purely (no mutation inside prepare_class_merge!)
-            audit_dim = min(numel, 512)
-            a_sketch = (
-                _sketch_sparse_offer(pos_np, vals, numel=numel, dim=audit_dim)
-                if (
-                    vals.size
-                    and self.policy.math_validation_mode in ("redundant_assignment", "redundant_and_commit")
-                )
-                else None
+            if unit_domain:
+                vals = (vals * np.float32(g_norm_)).astype(np.float32)
+            sent_ = f64_norm(vals) if vals.size else 0.0   # fixed order: decides reject and clip scale
+            if not math.isfinite(sent_):
+                return {"dropped": "guard_nonfinite"}
+            if vals.size and float(np.max(np.abs(vals))) > max_elem_abs:
+                return {"dropped": "guard_elem_abs"}
+            out_ = {"sent": sent_, "digest": _sparse_content_digest(pos_np, vals) if vals.size else b"\x00" * 16}
+            # The two or three sketches of an offer share one pass over its positions (the same arrays as
+            # three separate calls: mesh/guards/direction.py, _sketch_sparse_offer_dims).
+            if vals.size:
+                from mesh.guards.direction import _sketch_sparse_offer_dims
+                _sk = _sketch_sparse_offer_dims(
+                    pos_np, vals, numel=numel, dims=[dedup_dim, dir_dim] + ([audit_dim] if want_audit else []))
+                out_["dedup_sketch"], out_["dir_sketch"] = _sk[0], _sk[1]
+                out_["audit_sketch"] = _sk[2] if want_audit else None
+            else:
+                out_["dedup_sketch"] = np.zeros(dedup_dim, dtype=np.float32)
+                out_["dir_sketch"] = np.zeros(dir_dim, dtype=np.float32)
+                out_["audit_sketch"] = None
+            out_["probe_stat"] = (
+                (_probe_sum(vals), f64_dot(vals, vals), int(vals.size)) if (want_probe and vals.size) else None
             )
+            return out_
+
+        from mesh.runtime import threads as _mesh_threads
+        from mesh.runtime.trunk_syncer.merge import _decode_workers
+
+        try:
+            n_ahead = min(int(_decode_workers(cfg)), max(1, len(queue)))
+        except Exception:  # noqa: BLE001 - a configuration without the setting: one at a time
+            n_ahead = 1
+        pool = _mesh_threads.ThreadPoolExecutor(max_workers=n_ahead) if n_ahead > 1 else None
+        pending: list = []
+        next_submit = 0
+
+        def _next_summary(index: int):
+            nonlocal next_submit
+            if pool is None:
+                return _summarise(queue[index])
+            while next_submit < len(queue) and next_submit <= index + n_ahead:
+                pending.append(pool.submit(_summarise, queue[next_submit]))
+                next_submit += 1
+            return pending[index].result()
+
+        try:
+          for q_index, q_entry in enumerate(queue):
+            env, lane, w, fb_or_none, db_or_flag = q_entry
+            pure = _next_summary(q_index)
+            if "binding_error" in pure:
+                binding_error = f"{env.offer_id}: {pure['binding_error']}"
+                rejected_rows.append({"offer_id": env.offer_id, "node_id": int(env.node_id), "binding_error": pure["binding_error"]})
+                break
+            g_norm = float(lane.g_norm)
+            e_norm = float(lane.e_norm)
+            if "dropped" in pure:
+                rejected_rows.append({"offer_id": env.offer_id, "node_id": int(env.node_id), "dropped": pure["dropped"]})
+                continue
+            sent = pure["sent"]
+            digest = pure["digest"]
+            d_sketch, u_sketch, a_sketch = pure["dedup_sketch"], pure["dir_sketch"], pure["audit_sketch"]
 
             # When grant scope is enforced, verify authoritative grant records & preserve canonical weight units
             eff_w_base = float(w)
@@ -1203,7 +1367,7 @@ class TrunkUpdateGuard:
                     cited_in_pass=cited_in_pass,
                     offer_id=str(env.offer_id),
                     # The duplicate-window check knows an offer by the one window it covers.
-                    max_grants=(1 if self._dup_tracker is not None else None),
+                    max_grants=(1 if (self._dup_tracker is not None or (self._spot is not None and self._spot.enforce)) else None),
                 )
                 if not gv_m.ok:
                     self._inc("grant_refused:" + str(gv_m.reason).split(":", 1)[0])
@@ -1226,6 +1390,14 @@ class TrunkUpdateGuard:
                             "grant_ids": gv_m.grant_ids,
                         }
 
+            if self._span is not None and str(getattr(lane, "cls", "")) != "router_avg":      # sealed spot_data_span: the offer names its batches
+                sp_ok, sp_why, _sp_retry = self._span.check(env, str(env.node_id), self.grants, in_pass=span_in_pass)
+                if not sp_ok:
+                    self._inc("span_refused:" + str(sp_why).split(":", 1)[0])
+                    rejected_rows.append({"offer_id": env.offer_id, "node_id": int(env.node_id), "dropped": _wire_reason(sp_why)})
+                    continue
+            if self._spot is not None:      # what this home is about to merge: base version and content ids
+                self._spot.note_offer(fragment_id, produced, env)
             summaries.append({
                 "q_entry": q_entry,
                 "env": env,
@@ -1241,12 +1413,15 @@ class TrunkUpdateGuard:
                 "dedup_sketch": d_sketch,
                 "dir_sketch": u_sketch,
                 "audit_sketch": a_sketch,
-                "window": (self._window_of(offer_gids) if self._dup_tracker is not None else None),
-                "probe_stat": (
-                    (float(vals.sum(dtype=np.float64)), f64_dot(vals, vals), int(vals.size))
-                    if (self._probe is not None and vals.size and self._probe.sampled(fragment_id, str(cls), produced)) else None
-                ),
+                "window": (self._window_of(offer_gids) if (self._dup_tracker is not None or want_scref) else None),
+                "grant_ids": list(offer_gids),
+                "probe_stat": pure["probe_stat"],
             })
+        finally:
+            if pool is not None:
+                for fut in pending:
+                    fut.cancel()
+                pool.shutdown(wait=True)
 
         if binding_error:
             return GuardClassPlan(
@@ -1262,14 +1437,20 @@ class TrunkUpdateGuard:
         # 2. Pure cohort screening on compact summaries
         nz_items = [it for it in summaries if it["sent"] > 0.0]
         zero_items = [it for it in summaries if it["sent"] <= 0.0]
+        # Sealed zero_fresh_guarded: an offer whose fresh packet is all zero meets the standing and weight
+        # rules below (2a, 3) like any other offer of the class. There is nothing in it for the norm,
+        # duplicate and direction screens (2b to 2d), and it enters no norm history. Without the key such
+        # an offer skips every rule and is handed to the fold at the weight it was admitted with.
+        zero_guarded = bool(getattr(self.policy, "zero_fresh_guarded", False))
+        zero_ruled = zero_items if zero_guarded else []
         rejected_oids: dict[str, str] = {}
         clip_scales: dict[str, float] = {it["offer_id"]: 1.0 for it in nz_items}
-        weight_mults: dict[str, float] = {it["offer_id"]: 1.0 for it in nz_items}
+        weight_mults: dict[str, float] = {it["offer_id"]: 1.0 for it in [*nz_items, *zero_ruled]}
         rep_scales: dict[str, float] = {}
 
         # 2a. Reputation quarantine & throttle check
         if self.policy.reputation_enabled:
-            for it in nz_items:
+            for it in [*nz_items, *zero_ruled]:
                 st_r = (self.ledger_read(fragment_id, produced, it["ident"]) if self.recorded is not None
                         else self.reputation.status(it["ident"]))
                 if st_r.quarantined:
@@ -1370,6 +1551,124 @@ class TrunkUpdateGuard:
         else:
             dir_stats = {"coherence": 0.0}
 
+        # 2e. Sealed small-cohort synchronous reference-worker screen (direction & scale vs reference update
+        # for the same window, or held-out loss probe + reference scale when no window interval is present).
+        sc_max = int(getattr(self.policy, "small_cohort_reference_max_cohort", 0) or 0)
+        if sc_max > 0 and self._ref_queue is not None:
+            sc_items = [it for it in nz_items if it["offer_id"] not in rejected_oids]
+            if 1 <= len(sc_items) <= sc_max:
+                from mesh.guards.loss_probe_service import SYNTHETIC_OBJECTIVE_BIAS
+
+                radial_raw_flag = bool(cls == CLS_RDA and radial == RADIAL_RAW)
+                spot_on = str(getattr(self.policy, "spot_validation", "off")) != "off"
+                obj_bias = SYNTHETIC_OBJECTIVE_BIAS if self.policy.loss_probe_enabled else 0.0
+                pending_rids: list[tuple[dict[str, Any], str]] = []
+                for idx_sc, it in enumerate(sc_items):
+                    env_sc = it["env"]
+                    oid_sc = it["offer_id"]
+                    rid_sc = f"scref-f{fragment_id}-{cls}-v{produced}-{idx_sc}-{oid_sc[:12]}"
+                    body_sc: dict[str, Any] = {
+                        "fragment_id": fragment_id,
+                        "cls": str(cls),
+                        "base_version": int(env_sc.version),
+                        "run_epoch": int(env_sc.run_epoch),
+                        "term": int(env_sc.term),
+                        "base_digest": str(env_sc.base_digest),
+                        "c_steps": int(env_sc.c_steps),
+                        "c_tokens": int(env_sc.c_tokens),
+                        "density": float(getattr(env_sc, "density", 0.0) or 0.125),
+                        "numel": numel,
+                        "radial_raw": radial_raw_flag,
+                        "offer_norm": float(norm_map.get(oid_sc, it["sent"])),
+                        "norm_floor": float(self.policy.norm_floor),
+                        "offer_id": oid_sc,
+                    }
+                    if it.get("window") is not None:
+                        body_sc["interval"] = it["window"][1]
+                    if it.get("grant_ids"):
+                        body_sc["grant_ids"] = list(it["grant_ids"])
+                    _dspan = getattr(env_sc, "data_span", "") or ""
+                    if _dspan:
+                        body_sc["data_span"] = str(_dspan)
+                    if int(getattr(env_sc, "density_epoch", 0) or 0) > 0:
+                        body_sc["density_epoch"] = int(env_sc.density_epoch)
+                    if getattr(env_sc, "nominal_tokens_per_step", 0):
+                        body_sc["nominal_tokens_per_step"] = int(env_sc.nominal_tokens_per_step)
+                    _ldens = {str(ln.cls): float(getattr(ln, "density", 0.0) or 0.0) for ln in (getattr(env_sc, "lanes", ()) or ()) if getattr(ln, "density", 0.0)}
+                    if _ldens:
+                        body_sc["lane_densities"] = _ldens
+                    if it.get("probe_stat") is not None:
+                        body_sc["probe_stat"] = list(it["probe_stat"])
+                    if obj_bias:
+                        body_sc["objective_bias"] = float(obj_bias)
+                    if spot_on:
+                        body_sc["spot_steps"] = int(env_sc.c_steps)
+                    try:
+                        sk_bytes = np.asarray(it["dir_sketch"], dtype=np.float32).tobytes()
+                        self._ref_queue.submit(rid_sc, "screen_small_cohort_offer", body_sc, payload=sk_bytes)
+                        pending_rids.append((it, rid_sc))
+                        self._inc("small_cohort_ref_requests")
+                    except Exception as exc:  # noqa: BLE001
+                        self._inc("small_cohort_ref_failed")
+                        logger.warning("update_guards: small-cohort ref request %s failed: %s", rid_sc, exc)
+
+                deadline_sc = time.monotonic() + max(0.1, float(self.policy.small_cohort_reference_timeout_ms) / 1000.0)
+                answers_sc: dict[str, dict[str, Any]] = {}
+                remaining_sc = list(pending_rids)
+                while remaining_sc:
+                    still_sc: list[tuple[dict[str, Any], str]] = []
+                    for it_sc, rid_sc in remaining_sc:
+                        got_sc = self._ref_queue.take_result(rid_sc)
+                        if got_sc is not None:
+                            answers_sc[it_sc["offer_id"]] = got_sc[0]
+                        else:
+                            still_sc.append((it_sc, rid_sc))
+                    remaining_sc = still_sc
+                    if not remaining_sc:
+                        break
+                    left_sc = deadline_sc - time.monotonic()
+                    if left_sc <= 0.0:
+                        break
+                    time.sleep(min(0.01, left_sc))
+
+                min_cos_sc = float(self.policy.small_cohort_reference_min_cosine)
+                max_reg_sc = float(self.policy.loss_probe_max_regression)
+                for it_sc, _rid_sc in pending_rids:
+                    oid_sc = it_sc["offer_id"]
+                    ans_sc = answers_sc.get(oid_sc)
+                    if not isinstance(ans_sc, Mapping) or not ans_sc.get("ok"):
+                        self._inc("small_cohort_ref_failed")
+                        continue
+                    self._inc("small_cohort_ref_checked")
+                    mode_sc = str(ans_sc.get("mode", ""))
+                    if mode_sc == "same_window":
+                        cos_sc = float(ans_sc.get("cosine", 0.0))
+                        if not math.isfinite(cos_sc) or cos_sc < min_cos_sc:
+                            rejected_oids[oid_sc] = "guard_layer4_small_cohort_direction"
+                            self._inc("small_cohort_ref_rejected_direction")
+                            continue
+                    elif mode_sc == "loss_probe":
+                        gain_sc = float(ans_sc.get("probe_gain", 0.0))
+                        if not math.isfinite(gain_sc) or gain_sc < -max_reg_sc:
+                            rejected_oids[oid_sc] = "guard_loss_probe_small_cohort_direction"
+                            self._inc("small_cohort_ref_rejected_direction")
+                            continue
+                    ref_n_sc = float(ans_sc.get("ref_norm", 0.0))
+                    if math.isfinite(ref_n_sc) and ref_n_sc > 0.0:
+                        offer_n_sc = float(norm_map.get(oid_sc, it_sc["sent"]))
+                        ref_med_sc = max(ref_n_sc, float(self.policy.norm_floor))
+                        reject_b_sc = float(self.policy.norm_hard_mult) * ref_med_sc
+                        clip_b_sc = float(self.policy.norm_clip_mult) * ref_med_sc
+                        if offer_n_sc > reject_b_sc:
+                            rejected_oids[oid_sc] = "guard_layer4_small_cohort_scale"
+                            self._inc("small_cohort_ref_rejected_scale")
+                            continue
+                        if offer_n_sc > clip_b_sc and offer_n_sc > 0.0:
+                            r_clip_sc = clip_b_sc / offer_n_sc
+                            if r_clip_sc < clip_scales.get(oid_sc, 1.0):
+                                clip_scales[oid_sc] = r_clip_sc
+                                self._inc("small_cohort_ref_clipped")
+
         survivors: list[dict[str, Any]] = []
         for it in nz_items:
             oid = it["offer_id"]
@@ -1377,23 +1676,41 @@ class TrunkUpdateGuard:
                 rejected_rows.append({"offer_id": oid, "node_id": it["node_id"], "dropped": rejected_oids[oid]})
             else:
                 survivors.append(it)
+        zero_kept: list[dict[str, Any]] = []
+        for it in zero_ruled:
+            oid = it["offer_id"]
+            if oid in rejected_oids:
+                rejected_rows.append({"offer_id": oid, "node_id": it["node_id"], "dropped": rejected_oids[oid]})
+            else:
+                zero_kept.append(it)
+        # the offers the weight rule runs over, in the cohort's own order (zero_fresh_guarded: the kept
+        # all-zero offers among them; without the key exactly `survivors`)
+        if zero_kept:
+            _in_rule = {it["offer_id"] for it in survivors} | {it["offer_id"] for it in zero_kept}
+            ruled = [it for it in summaries if it["offer_id"] in _in_rule]
+        else:
+            ruled = survivors
 
         # 3. Layer 5 young-identity ramp + young-cohort cap + per-identity weight-share cap
         # One read of each identity's position: the weight, the young set and the record all use it.
         if self.recorded is not None:
-            ramp_rounds = {it["offer_id"]: int(self.ledger_read(fragment_id, produced, it["ident"]).ramp_rounds) for it in survivors}
+            ramp_rounds = {it["offer_id"]: int(self.ledger_read(fragment_id, produced, it["ident"]).ramp_rounds) for it in ruled}
         else:
-            ramp_rounds = {it["offer_id"]: int(self.young_ramp.accepted_rounds(it["ident"])) for it in survivors}
+            ramp_rounds = {it["offer_id"]: int(self.young_ramp.accepted_rounds(it["ident"])) for it in ruled}
         raw_weights = {
             it["offer_id"]: it["weight"] * weight_mults[it["offer_id"]] * self.young_ramp.scale_at(ramp_rounds[it["offer_id"]])
-            for it in survivors
+            for it in ruled
         }
-        young_oids = {it["offer_id"] for it in survivors if self.young_ramp.young_at(ramp_rounds[it["offer_id"]])}
+        young_oids = {it["offer_id"] for it in ruled if self.young_ramp.young_at(ramp_rounds[it["offer_id"]])}
         young_capped = cap_young_cohort_weight_share(
             raw_weights,
             young_keys=young_oids,
             max_young_share=self.policy.young_cohort_max_share,
         )
+        if self.attestation is not None:
+            # sealed attestation: each class held to its sealed share of this cohort (the same cohort cap)
+            young_capped = self.attestation.cap(young_capped, {it["offer_id"]: it["ident"] for it in survivors},
+                                                where={"fragment": int(fragment_id), "version": int(produced), "cls": str(cls)})
         capped_weights = cap_cohort_weight_shares(young_capped, max_share=self.policy.max_weight_share)
 
         # 4. Build transformed `kept_queue` for canonical `merge_class`
@@ -1403,13 +1720,23 @@ class TrunkUpdateGuard:
         accepted_norms: list[float] = []
         ledger_entries: list[LedgerEntry] = []
 
-        for it in survivors:
+        zero_folded: list[dict[str, Any]] = []
+        # (`ruled` is `survivors` unless the sealed key zero_fresh_guarded put kept all-zero offers among
+        # them: those stay at their place in the cohort's order, so the fold adds every debt lane in the
+        # order a replay and the checkers add them in)
+        for it in ruled:
             oid = it["offer_id"]
             w_eff = float(capped_weights.get(oid, 0.0))
             if w_eff <= 0.0:
                 rejected_rows.append({"offer_id": oid, "node_id": it["node_id"], "dropped": "guard_zero_weight"})
                 continue
             env, lane, _old_w, fb_or_none, db_or_flag = it["q_entry"]
+            if it["sent"] <= 0.0:
+                # zero_fresh_guarded: at the weight the rule gives it, its lanes as sent (nothing was clipped)
+                kept_queue.append((env, lane, w_eff, fb_or_none, db_or_flag))
+                effective_weights[oid] = w_eff
+                zero_folded.append(it)
+                continue
             c_scale = float(clip_scales[oid])
             eff_g = float(lane.g_norm) * c_scale if view.is_unit_domain else float(lane.g_norm)
             eff_e = min(float(lane.e_norm), eff_g * self.policy.max_e_norm_ratio) if eff_g > 0.0 else float(lane.e_norm)
@@ -1436,9 +1763,13 @@ class TrunkUpdateGuard:
             )
 
         # Preserve zero-packet offers (canonical merge_class drops fresh & folds debt)
-        for it in zero_items:
-            env, lane, w_orig, fb_or_none, db_or_flag = it["q_entry"]
-            kept_queue.append((env, lane, float(w_orig), fb_or_none, db_or_flag))
+        if not zero_guarded:
+            # (after every other offer in the fold's order, whatever their place in the cohort; with the
+            # key they keep their place: an unpublished measurement)
+            for it in zero_items:
+                env, lane, w_orig, fb_or_none, db_or_flag = it["q_entry"]
+                kept_queue.append((env, lane, float(w_orig), fb_or_none, db_or_flag))
+            zero_folded = zero_items
 
         # Store pending commit delta (applied ONLY when record_commit() commits KIND_UPDATE)
         surv_set = {it["offer_id"] for it in survivors if capped_weights.get(it["offer_id"], 0.0) > 0.0}
@@ -1490,7 +1821,7 @@ class TrunkUpdateGuard:
             # a contribution like any other and is compared as the zero vector, or a free rider
             # sending nothing would never be checked.
             zero_sketch = np.zeros(min(numel, 512), dtype=np.float32)
-            for it in [*survivors, *zero_items]:
+            for it in [*survivors, *zero_folded]:
                 if not it.get("window") or (it["sent"] > 0.0 and (it["offer_id"] not in surv_set or it.get("audit_sketch") is None)):
                     continue
                 env_o = it["env"]
@@ -1535,7 +1866,31 @@ class TrunkUpdateGuard:
                     for it in survivors
                     if it["offer_id"] in surv_set
                 ],
+                "consumed_spans": ([(it["ident"], it["env"]) for it in survivors if it["offer_id"] in surv_set]
+                                   if self._span is not None else []),
             }
+
+        # Sealed debt-lane cap: every offer the merge will fold (the survivors, and an all-zero packet, whose
+        # debt still folds) that carries a debt lane and whose sender is not of a hardware class. The class
+        # is the one the class ceilings read (`ClassCeilings.class_of`): software, none, an identity nobody
+        # linked, a record that cannot be verified now, a revoked release. An engine that holds no class
+        # directory knows no hardware contributor: every debt lane is capped.
+        debt_ppm: dict[str, int] = {}
+        debt_stats: dict[str, float] = {}
+        cap_ppm = int(getattr(self.policy, "debt_weight_unattested_ppm", 1_000_000))
+        if cap_ppm < 1_000_000:
+            from mesh.control.attestation import ATTESTED_CLASSES
+            from mesh.control.update_guards import DEBT_CAP_STAT_PREFIX
+            for env_k, _lane_k, _w_k, _fb_k, db_or_flag_k in kept_queue:
+                if not db_or_flag_k:
+                    continue
+                cls_k = self.attestation.class_of(str(env_k.node_id))[0] if self.attestation is not None else ""
+                if cls_k in ATTESTED_CLASSES:
+                    continue
+                debt_ppm[str(env_k.offer_id)] = cap_ppm
+                debt_stats[f"{DEBT_CAP_STAT_PREFIX}{int(env_k.node_id)}"] = float(cap_ppm)
+            if debt_ppm:
+                self._inc("cohort_debt_lane_capped", len(debt_ppm))
 
         guard_stats = {
             "guard.enabled": 1.0,
@@ -1546,6 +1901,7 @@ class TrunkUpdateGuard:
             "guard.colluder_clusters": float(dedup_stats.get("colluder_clusters", 0.0)),
             # this round's rows carry the ramp positions and reputation factors the weights were made with
             "guard.pins": 1.0,
+            **debt_stats,
         }
         # The canonical merge applies a clip scale only to a view whose values are not unit-domain
         # (in a unit-domain view the clip is carried by the lane's g_norm in `kept_queue`), and only
@@ -1566,6 +1922,8 @@ class TrunkUpdateGuard:
             lane_overrides=lane_overrides,
             ramp_rounds={oid: n for oid, n in ramp_rounds.items() if oid in effective_weights},
             rep_scales={oid: sc for oid, sc in rep_scales.items() if oid in effective_weights},
+            debt_ppm=debt_ppm,
+            zero_ruled=(tuple(it["offer_id"] for it in zero_folded) if zero_guarded else ()),
         )
 
     def publish_router_mean(self, pub: torch.Tensor, cohort: Any, views: Mapping[str, Any], version: int) -> Any:
@@ -1703,6 +2061,7 @@ class ExpertUpdateGuard:
         state_dir: str | None = None,
     ) -> None:
         self.policy = policy
+        self.attestation: Any = None
         self.grants = grant_registry or GrantScopeRegistry()
         self.rate_limiter = IntakeRateLimiter()
         self.norm_tracker = RobustNormTracker(policy)
@@ -1735,7 +2094,9 @@ class ExpertUpdateGuard:
         pol = UpdateGuardsPolicy.from_run_object(run_object)
         if pol is None:
             return None
-        return cls(pol, grant_registry=grant_registry, state_dir=state_dir)
+        obj = cls(pol, grant_registry=grant_registry, state_dir=state_dir)
+        obj.attestation = _attestation_ceilings(run_object, "expert")   # None unless the run seals attestation
+        return obj
 
     def _inc(self, key: str, delta: int = 1) -> None:
         with self._lock:
@@ -2064,6 +2425,14 @@ class ExpertUpdateGuard:
         #    can NEVER absorb the 0.20 soft direction penalty!
         raw_w_list = dense_w.detach().cpu().float().tolist()
         raw_surv_w = {cids[i]: max(0.0, float(raw_w_list[i])) for i in surv_indices}
+        if self.attestation is not None:
+            # sealed attestation: each class held to its sealed share of this fold's cohort; by NUMBER of
+            # contributors when the aggregation ignores weights (trimmed mean, median)
+            raw_surv_w = self.attestation.cap(
+                raw_surv_w, {c: c for c in raw_surv_w}, where={"item": [int(x) for x in item_key], "round": int(round_id)},
+                by_count=(self.policy.effective_expert_aggregation_mode in ("trimmed_mean", "coord_median")
+                          and len(surv_indices) >= self.policy.robust_min_cohort))
+            surv_indices = [i for i in surv_indices if cids[i] in raw_surv_w]
         capped_raw = cap_cohort_weight_shares(raw_surv_w, max_share=self.policy.max_weight_share)
         capped_w = {cid: float(capped_raw.get(cid, 0.0)) * float(w_mults[cid]) for cid in capped_raw}
         w_sum = sum(capped_w.values())

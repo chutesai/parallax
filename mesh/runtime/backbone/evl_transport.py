@@ -178,7 +178,8 @@ class KeepAlivePool:
         # certificate store (the 2026-09-05 per-blob opener regression).
         with self._lock:
             if self._ssl_ctx is None:
-                self._ssl_ctx = ssl.create_default_context()
+                from mesh.runtime.backbone import pq_kex
+                self._ssl_ctx = pq_kex.apply_to_context(ssl.create_default_context(), what="blob fetch")
             return self._ssl_ctx
 
     def proxied(self, url: str) -> bool:

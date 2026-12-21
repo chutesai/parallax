@@ -1,5 +1,5 @@
 """The guarded router fragment through the real home: the exact-delta form of a publication, and a round in
-which the guards refuse every snapshot (label lane-det2, findings H1, L1, L2 of the independent review).
+which the guards refuse every snapshot (label an internal lane, findings H1, L1, L2 of the independent review).
 
 H1. With the sealed ``router_delta`` active the home publishes a router version as the exact change of its
 state. ``router_avg.delta_publication`` built a new publication object and dropped the guards' pins (each

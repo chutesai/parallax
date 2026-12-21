@@ -1,0 +1,165 @@
+{
+ "limits": [
+  "The learners are the kit's native learner host on the CPU of one Mac (two learner processes of one machine, real training of the small shape on the document's fixture corpus), not volunteers' hardware: one machine class, one numeric backend.",
+  "Short: 17 offers that carry a whole window, from 2 learners over 45 and 33 steps; the first offers of the run (1 to 23 steps of work) are 21 more and are far below the prior.",
+  "A proof run of the production shape (the document's one-machine profile), not a production-mode run: finalize --production exports the model on the hardware.",
+  "No run at this shape has been sealed with these values: the run sealed the profile's own priors (0.25, 1.8) and a physical rate of 50000 ppm; the homes refused nothing and clipped nothing, and with one or two offers a round the norm history stayed empty.",
+  "The physical bound at the record's rate was not exercised; its margin is computed (in `margins`), the number of values of a class is not read here.",
+  "The router and expert priors are not calibrated."
+ ],
+ "margins": {
+  "avg": {
+   "clip_bound": 0.858735,
+   "largest_recorded": 0.34038989618112414,
+   "prior": 0.286245,
+   "reject_bound": 2.86245,
+   "reject_bound_over_largest": 8.409327163097895,
+   "share_of_recorded_above_the_clip_bound": 0.0
+  },
+  "physical": {
+   "a_class_refuses_it_below_this_many_values": 40.37907083464117,
+   "bound_per_sqrt_value": 0.072,
+   "largest_signed_g_norm": 0.45752060413360596
+  },
+  "rda": {
+   "clip_bound": 0.268962,
+   "largest_recorded": 0.20265902175434314,
+   "prior": 0.089654,
+   "reject_bound": 0.89654,
+   "reject_bound_over_largest": 4.423883981275492,
+   "share_of_recorded_above_the_clip_bound": 0.0
+  }
+ },
+ "measured": {
+  "clip_scales_recorded": [
+   "None"
+  ],
+  "largest_signed_g_norm": 0.45752060413360596,
+  "rda_e_over_g": {
+   "max": 1.1013350108943027,
+   "median": 0.7111385617018455,
+   "min": 0.5264485008242904,
+   "n": 38
+  },
+  "schedule_top_lr": 0.0006,
+  "screened_norm_first_offers": {
+   "avg": {
+    "max": 0.26831639739450686,
+    "median": 0.08328223564741605,
+    "min": 0.007460567513886591,
+    "n": 21
+   },
+   "rda": {
+    "max": 0.07341004626229507,
+    "median": 0.026476056693940247,
+    "min": 0.005002621028919993,
+    "n": 21
+   }
+  },
+  "screened_norm_whole_window": {
+   "avg": {
+    "max": 0.34038989618112414,
+    "median": 0.2862454605072841,
+    "min": 0.227097796400178,
+    "n": 17
+   },
+   "rda": {
+    "max": 0.20265902175434314,
+    "median": 0.08965447129247588,
+    "min": 0.06286358067766874,
+    "n": 17
+   }
+  },
+  "screened_norm_whole_window_by_lr": {
+   "avg": {
+    "0.0003": {
+     "max": 0.30003023719892874,
+     "median": 0.26157480609606654,
+     "min": 0.227097796400178,
+     "n": 9
+    },
+    "0.0006": {
+     "max": 0.34038989618112414,
+     "median": 0.28796714359704867,
+     "min": 0.26748815044504215,
+     "n": 8
+    }
+   },
+   "rda": {
+    "0.0003": {
+     "max": 0.10436247995918377,
+     "median": 0.07744885336397758,
+     "min": 0.06286358067766874,
+     "n": 9
+    },
+    "0.0006": {
+     "max": 0.20265902175434314,
+     "median": 0.09504652334963688,
+     "min": 0.08582078148742106,
+     "n": 8
+    }
+   }
+  },
+  "screened_over_signed_g_norm": {
+   "avg": {
+    "max": 0.9871495298444959,
+    "median": 0.7972574689865792,
+    "min": 0.7183050261668328,
+    "n": 38
+   },
+   "rda": {
+    "max": 0.8607523186717875,
+    "median": 0.710583348407952,
+    "min": 0.6918933029391914,
+    "n": 38
+   }
+  },
+  "steps_claimed_by_offers": [
+   1
+  ]
+ },
+ "rules": {
+  "norm_prior_avg_ppm": "the median of the norm the homes screened (n_used of the committed records) over the accepted avg lanes of offers that carry a whole window (a fragment's second offer). NOT scaled by the learning rate: all of them were trained wholly or mostly at the schedule's top (the rate halved at the run's second rung during the last windows and the norms did not follow it; both groups are in `measured`).",
+  "norm_prior_rda_ppm": "the same for the rda lanes.",
+  "physical_inner_lr_ppm": "the highest learning rate of the shape's sealed schedule (rung_lrs and group_peak_lrs). The run itself sealed 50000 (the one-machine profile's value); a template may seal the record's value or more.",
+  "physical_window_steps": "the learner's fragment period H (= the number of fragments)."
+ },
+ "shape": "fine3_p2_e8_k2_d128_cpu",
+ "scope": "provisional",
+ "sign_off": {
+  "derived_by": "an internal lane",
+  "reviewed_by": "coordinator, provisional, 2026-12-19: launch shape from one run of 51 steps and one learner; small shape from 17 offers of 2 learners"
+ },
+ "source": {
+  "derived_at_commit": "8ec7fc974a810a7fbeccb99c11716c6153941ca7",
+  "home_guard_refusal_lines": 0,
+  "learner_steps": {
+   "learner_1": 45,
+   "learner_2": 33
+  },
+  "learners": 2,
+  "lr_recorded": [
+   7.5e-05,
+   0.00015,
+   0.000225,
+   0.0003,
+   0.00045,
+   0.000525,
+   0.0006
+  ],
+  "offers_in_the_records": 47,
+  "offers_recorded": 38,
+  "offers_signed_with_bound_scalars": 47,
+  "offers_used_whole_window": 17,
+  "offers_used_whole_window_at_the_top_lr": 8,
+  "records": "an unpublished measurement",
+  "run": "required-keys matrix run of 2026-12-19T10:45Z to 10:53Z (RUN_PRODUCTION_SHAPE.md one-machine profile, real processes on one Mac CPU, two learners of the kit's native learner host, proof mode, tree 8ec7fc974 plus one uncommitted test edit)"
+ },
+ "update_guards": {
+  "norm_prior_avg_ppm": 286245,
+  "norm_prior_rda_ppm": 89654,
+  "physical_inner_lr_ppm": 600,
+  "physical_window_steps": 24
+ },
+ "v": 1
+}

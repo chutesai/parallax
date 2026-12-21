@@ -28,7 +28,7 @@ The log lines and conditions an operator must act on, with the meaning and the a
 | `[relays] relay-<N> EXITED code=...` | One relay process ended. The launcher starts it again after a backoff. | Read `relay-<N>.log` when the same relay exits repeatedly. |
 | `HEAD_STALE` on every control call | The signed control head is older than its bound. Expected for a short time after all relays restart (about 100 s in the one-machine proof run). | If it lasts: a re-entry record is needed. See [day-two.md](day-two.md). |
 | `[relays] STALE_HEAD_UNDER_SERVING_RELAYS`, `STALE_HEAD_STILL_THERE` | The launcher sees a stale head while relays run. It will end and restart them if the head stays stale. | Watch for `STALE_HEAD_CLEARED`. If absent, treat as `HEAD_STALE` above. |
-| `[relays] RESUME_SKIPPED no root seed`, `RESUME_REFUSED` | The launcher could not issue the re-entry record. | Issue the record by other means; see [day-two.md](day-two.md). |
+| `[relays] RESUME_SKIPPED no root seed`, `RESUME_REFUSED` | The launcher could not issue the re-entry record. | Run `authorize-reentry` with the operator key; see [day-two.md](day-two.md). |
 | `ROLES ... <name>=DEAD` in the summary | A role's pid file names a process that no longer runs. | Read that role's log, then `restart` it. |
 
 Source: [runtime.py](../../../mesh/runtime/backbone/dyn_relay/runtime.py), [relay_supervision.py](../../../ops/launch/fine3/relay_supervision.py).

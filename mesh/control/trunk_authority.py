@@ -47,6 +47,7 @@ _OPTIONAL_CONFIG_KEYS = frozenset({
     "fold_at_intake",
     "paged_ingest",
     "compact_record_stats",
+    "guard_windows_live_only",
     "dynamic_homes",
     "relay_ids",            # mesh.runtime.trunk_seats: the trunk lane names relays by key
     "H",
@@ -152,6 +153,7 @@ _OPTIONAL_CONFIG_KEYS = frozenset({
     "publication_zstd_level",
     "publication_zstd_library",
     "offer_coding",
+    "offers_stay_compact",
     "history_across_terms",
     "sync_compact",
     "relay_egress_budget",
@@ -162,6 +164,10 @@ _OPTIONAL_CONFIG_KEYS = frozenset({
     "relay_keep_checkpoints",
     "relay_offer_copies",
     "relay_mirror_evict",
+    "relay_offer_hold_s",
+    "relay_offer_hold_max_mib",
+    "max_retained_records",
+    "max_seen_offers",
     "outage",
     "outer_arithmetic",
     # The home's aggregate publication bounds, sealed (all four or none; see sealed_aggregate_bounds).
@@ -171,6 +177,8 @@ _OPTIONAL_CONFIG_KEYS = frozenset({
     "cumulative_window",
     # The operator key that alone resumes a fragment its home's circuit breaker stopped (halt_resume.py).
     "halt_resume_pubkey",
+    # The same operator key may pause and resume the trunk of the whole run (operator_pause.py).
+    "operator_pause",
 })
 _ALL_CONFIG_KEYS = _REQUIRED_CONFIG_KEYS | _OPTIONAL_CONFIG_KEYS
 
@@ -389,6 +397,7 @@ def validate(run: dict, *, allow_legacy_unmarked: bool = False) -> dict:
         "fold_at_intake",
         "paged_ingest",
         "compact_record_stats",
+        "guard_windows_live_only",
         "dynamic_homes",
         "streaming_intake_decode",
         "parallel_fragment_close",
@@ -432,6 +441,16 @@ def validate(run: dict, *, allow_legacy_unmarked: bool = False) -> dict:
             _op_pub = _halt_resume.sealed_pubkey(cfg)
             _hp = cfg.get("home_pubkeys")
             _halt_resume.check_distinct(_op_pub, home_pubkeys=(_hp if isinstance(_hp, dict) else None))
+        except ValueError as exc:
+            raise _reject(str(exc)) from None
+    if "operator_pause" in cfg:
+        # true: the holder of the operator key (halt_resume_pubkey, which must be sealed too) may pause the
+        # trunk of the whole run by a signed statement and resume it; the pause and the resume are records
+        # of every fragment's chain (mesh/runtime/trunk_syncer/operator_pause.py). Absent: no pause exists.
+        from mesh.runtime.trunk_syncer import operator_pause as _operator_pause
+
+        try:
+            _operator_pause.validate_sealed(cfg)
         except ValueError as exc:
             raise _reject(str(exc)) from None
     if "publication_zstd_library" in cfg:
@@ -491,10 +510,15 @@ def validate(run: dict, *, allow_legacy_unmarked: bool = False) -> dict:
         if "sync_compact" in cfg:
             raise _reject("legacy_trunk_home.router_additive cannot be sealed with sync_compact "
                           "(a chain of additive updates is not composed)")
-    for bkey in ("publication_direct_fallback", "router_gate_bf16"):
+    for bkey in ("publication_direct_fallback", "router_gate_bf16", "offers_stay_compact"):
         # yes or no; read by the home from the sealed run object (no environment variable is derived)
         if bkey in cfg:
             _check_bool(cfg[bkey], bkey)
+    if cfg.get("offers_stay_compact") is True and cfg.get("offer_coding") != "compact1":
+        # The relays keep, copy and hand on an offer frame in the coding it was uploaded in, and the home
+        # expands it when it reads it (server.py TrunkSubmitEnvelope, trunk_transport.py). There is nothing
+        # to keep unless learners upload the compact coding.
+        raise _reject("legacy_trunk_home.offers_stay_compact needs offer_coding compact1")
     if "offer_send_min_kbps" in cfg:
         # The learner's send deadline grows with the size of the offer: n bytes may take n * 8 / (this many
         # kbit/s) seconds when that is longer than the fixed deadline. Read by the learner from the sealed
@@ -533,6 +557,18 @@ def validate(run: dict, *, allow_legacy_unmarked: bool = False) -> dict:
         # installs a version, as the fragment's home relay does when it commits one. Read by the relay
         # from the sealed run object (no environment variable). Absent: a mirror keeps every blob.
         _check_bool(cfg["relay_mirror_evict"], "relay_mirror_evict")
+    if "relay_offer_hold_s" in cfg or "relay_offer_hold_max_mib" in cfg:
+        # An accepted offer that a fragment's replicated checkpoint has covered is kept by the relay for
+        # this many seconds more, out of the home's and the learners' sight, for the independent checker's
+        # copy (without it an offer accepted in the round before a checkpoint is deleted within that round).
+        # relay_offer_hold_max_mib bounds what one relay keeps this way (the oldest go first when it is
+        # passed; absent: 4096). Read by the relay from the sealed run object (no environment variable).
+        # Absent: an offer is deleted as soon as a replicated checkpoint covers it, as before.
+        if "relay_offer_hold_s" not in cfg:
+            raise _reject("legacy_trunk_home.relay_offer_hold_max_mib needs relay_offer_hold_s")
+        _check_positive_int(cfg["relay_offer_hold_s"], "relay_offer_hold_s", max_value=86400)
+        if "relay_offer_hold_max_mib" in cfg:
+            _check_positive_int(cfg["relay_offer_hold_max_mib"], "relay_offer_hold_max_mib", max_value=4194304)
     if "trunk_swarm" in cfg:
         # Peer-assisted fetch of published blobs (TRUNK_SWARM.md): a map of limits and the public keys
         # of the seeds on the trusted relay hosts. Absent: every blob comes from the relay RPC as before.
@@ -705,6 +741,15 @@ def validate(run: dict, *, allow_legacy_unmarked: bool = False) -> dict:
     for _cap_key, _cap_max in SEALED_INTAKE_CAP_MAX.items():
         if _cap_key in cfg:
             _check_nonneg_int(cfg[_cap_key], _cap_key, max_value=_cap_max)
+    # What a trunk home keeps in memory per version and per offer for the life of its process: the version
+    # records, checkpoint descriptions and alarm lines of each fragment (max_retained_records) and the ids of
+    # the offers it has seen (max_seen_offers). The home's loop has had both caps; only a variable of the
+    # home's environment could set them, and unset they are unlimited. Absent: unlimited, as before.
+    for _cap_key, (_cap_min, _cap_max) in SEALED_HOME_MEMORY_CAP_RANGE.items():
+        if _cap_key in cfg:
+            _check_positive_int(cfg[_cap_key], _cap_key, max_value=_cap_max)
+            if cfg[_cap_key] < _cap_min:
+                raise _reject(f"legacy_trunk_home.{_cap_key} must be at least {_cap_min}")
     for dkey, hi in (
         ("fixed_round_clock_s", 600.0),
         ("respawn_delay_s", 600.0),
@@ -972,6 +1017,7 @@ _SEALED_SCALE_FLAG_TO_ENV: tuple[tuple[str, str], ...] = (
     ("fold_at_intake", "MESH_TRUNK_FOLD_AT_INTAKE"),
     ("paged_ingest", "MESH_TRUNK_PAGED_INGEST"),
     ("compact_record_stats", "MESH_TRUNK_COMPACT_RECORD_STATS"),
+    ("guard_windows_live_only", "MESH_TRUNK_GUARD_WINDOWS_LIVE_ONLY"),
     ("dynamic_homes", "MESH_TRUNK_DYNAMIC_HOMES"),
     ("multi_fragment_poll", "MESH_TRUNK_MULTI_FRAGMENT_POLL"),
     ("streaming_intake_decode", "MESH_TRUNK_STREAMING_INTAKE_DECODE"),
@@ -1005,6 +1051,19 @@ _SEALED_INTAKE_CAP_TO_ENV: tuple[tuple[str, str], ...] = (
     ("max_pending_bytes", "MESH_TRUNK_HOME_MAX_PENDING_BYTES"),
 )
 SEALED_INTAKE_CAP_KEYS: tuple[str, ...] = tuple(k for k, _ in _SEALED_INTAKE_CAP_TO_ENV)
+# The home's two memory caps a run may seal (see validate). The launcher hands a sealed value to its homes as
+# the variable the home's loop already reads; an UNSEALED key says nothing about the variable, as with the
+# intake caps. The floors keep a sealed cap above what the home's own readers of its record list look back
+# over (a coverage rotation, the newest update) and above one round's offers of a large cohort.
+_SEALED_HOME_MEMORY_CAP_TO_ENV: tuple[tuple[str, str], ...] = (
+    ("max_retained_records", "MESH_TRUNK_MAX_RETAINED_RECORDS"),
+    ("max_seen_offers", "MESH_TRUNK_MAX_SEEN_OFFERS"),
+)
+SEALED_HOME_MEMORY_CAP_KEYS: tuple[str, ...] = tuple(k for k, _ in _SEALED_HOME_MEMORY_CAP_TO_ENV)
+SEALED_HOME_MEMORY_CAP_RANGE: dict[str, tuple[int, int]] = {
+    "max_retained_records": (64, 1 << 20),
+    "max_seen_offers": (4096, 1 << 28),
+}
 SEALED_INTAKE_CAP_MAX: dict[str, int] = {
     "max_bytes_per_learner_round": 1 << 36,
     "max_pending_envelopes": 1 << 24,
@@ -1032,7 +1091,7 @@ SEALED_SCALE_MAP_KEYS: tuple[str, ...] = ("trunk_swarm", "relay_egress_budget", 
 # Opt-in keys whose value is a name. They derive NO environment variable either.
 SEALED_SCALE_NAME_KEYS: tuple[str, ...] = ("offer_coding", "publication_zstd_library")
 # Opt-in keys that are a yes or no and that the HOME reads from the sealed run object (no environment variable).
-SEALED_SCALE_HOME_FLAG_KEYS: tuple[str, ...] = ("publication_direct_fallback", "router_gate_bf16")
+SEALED_SCALE_HOME_FLAG_KEYS: tuple[str, ...] = ("publication_direct_fallback", "router_gate_bf16", "offers_stay_compact")
 # Opt-in integer keys the LEARNER reads from the sealed policy (no environment variable).
 SEALED_SCALE_LEARNER_INT_KEYS: tuple[str, ...] = ("offer_send_min_kbps",)
 # Opt-in keys that are a yes or no and that the LEARNER reads from the sealed policy (no environment variable).
@@ -1047,6 +1106,21 @@ _SEALED_RELAY_STORAGE_TO_ENV: tuple[tuple[str, str], ...] = (
 SEALED_RELAY_STORAGE_KEYS: tuple[str, ...] = tuple(k for k, _ in _SEALED_RELAY_STORAGE_TO_ENV) + ("relay_offer_copies",)
 # Opt-in keys that are a yes or no and that the RELAY reads from the sealed run object (no environment variable).
 SEALED_RELAY_FLAG_KEYS: tuple[str, ...] = ("relay_mirror_evict",)
+# Opt-in integer keys that the RELAY reads from the sealed run object (no environment variable).
+SEALED_RELAY_INT_KEYS: tuple[str, ...] = ("relay_offer_hold_s", "relay_offer_hold_max_mib")
+DEFAULT_RELAY_OFFER_HOLD_MAX_MIB = 4096
+
+
+def sealed_relay_offer_hold(run_or_policy: dict | None) -> tuple[int, int]:
+    """(seconds, bytes) of the sealed offer hold of a relay; (0, 0) when none is sealed."""
+    if not isinstance(run_or_policy, dict):
+        return 0, 0
+    pol = run_or_policy.get("legacy_trunk_home") if "legacy_trunk_home" in run_or_policy else run_or_policy
+    if not isinstance(pol, dict) or type(pol.get("relay_offer_hold_s")) is not int or pol["relay_offer_hold_s"] <= 0:
+        return 0, 0
+    cap = pol.get("relay_offer_hold_max_mib")
+    cap = int(cap) if type(cap) is int and cap > 0 else DEFAULT_RELAY_OFFER_HOLD_MAX_MIB
+    return int(pol["relay_offer_hold_s"]), cap * 1024 * 1024
 
 
 def sealed_relay_storage_env(run_or_policy: dict | None) -> dict[str, str]:
@@ -1088,6 +1162,9 @@ def sealed_scale_env(run_or_policy: dict | None) -> dict[str, str]:
         if key in pol and pol[key] is not None:
             out[env_name] = str(float(pol[key]))
     for key, env_name in _SEALED_INTAKE_CAP_TO_ENV:
+        if key in pol and pol[key] is not None:
+            out[env_name] = str(int(pol[key]))
+    for key, env_name in _SEALED_HOME_MEMORY_CAP_TO_ENV:
         if key in pol and pol[key] is not None:
             out[env_name] = str(int(pol[key]))
     return out
@@ -1136,7 +1213,7 @@ def verify_env_against_sealed_policy(run_or_policy: dict | None, env: dict[str, 
         else:
             if actual_i and actual_i != "0":
                 mismatches.append(f"{env_name}: not sealed in RunObject (default 0), env={actual_i!r}")
-    for key, env_name in _SEALED_INTAKE_CAP_TO_ENV:
+    for key, env_name in _SEALED_INTAKE_CAP_TO_ENV + _SEALED_HOME_MEMORY_CAP_TO_ENV:
         if key in pol and pol[key] is not None:
             want_c = str(int(pol[key]))
             actual_c = str(env.get(env_name, "") or "").strip()

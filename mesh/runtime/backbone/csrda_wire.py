@@ -472,7 +472,9 @@ def _decode_packet(
         )
         if int(indices.max(initial=0)) >= block_size:
             raise CsrdaWireError(f"{field}: index >= block_size")
-        if k > 1:
+        # A block whose indices rise strictly cannot hold one twice (the in-tree codec writes them
+        # so): one comparison pass settles it.  Any other order is sorted and judged as before.
+        if k > 1 and not bool(np.all(indices[:, 1:] > indices[:, :-1])):
             ordered = np.sort(indices, axis=1)
             if np.any(ordered[:, 1:] == ordered[:, :-1]):
                 raise CsrdaWireError(

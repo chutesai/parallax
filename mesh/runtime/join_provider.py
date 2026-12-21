@@ -771,6 +771,10 @@ class SupervisorJoinService:
                 lp = k._learner_proof_provider()
                 if lp:
                     extra['learner_proof'] = lp
+            # sealed validator rotation only: the links this supervisor holds, for the rank's own check of the
+            # admission record (empty, and the answer unchanged, in every other run)
+            from mesh.control import validator_set as _validator_set
+            extra.update(_validator_set.describe_extra(k.run_object))
             return dict(participant_id=k.pid, incarnation=k.inc,
                 composer_ids=list(k.composer_ids), run_object_cid=k.run_object_cid,
                 run_object_env=blob(k.session.keeper.fetch, k.run_object_cid),
@@ -1384,7 +1388,10 @@ class RankDataProvider:
         # Refuse an incomplete dynamic run; never invent unsigned defaults.
         require(all(k in ro for k in ('lead_fleet_tokens', 'lead_young_tokens',
                                      'lead_young_inc_tokens')), D.REFUSED_BINDING)
-        from mesh.control import learner_tier as _LT, open_admission as _OA
+        from mesh.control import learner_tier as _LT, open_admission as _OA, validator_set as _validator_set
+        # sealed validator rotation only: the links the supervisor handed over, each verified from the sealed
+        # set, BEFORE this process judges the learner's own admission record
+        _validator_set.take_delivered_links(ro, delivery)
         if not delivery['join_reply_env'] and _LT.is_enabled(ro) and delivery.get('learner_proof'):
             proof_doc = cbor.decode(delivery['learner_proof'])
             admit_raw = bytes(proof_doc['admission_record_bytes'])

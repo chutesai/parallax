@@ -63,6 +63,7 @@ def publish_mlx_export(
     optimized_recipe: bool = True,
     ordered_reductions: bool = False,
     sr_run_seed: int | None = None,
+    join_transport: tuple = (),
 ) -> bytes:
     """Publish a bit-exact mlx-main-v2 export from the step-zero Spark model and runtimes.
 
@@ -437,6 +438,7 @@ def publish_mlx_export(
         common_recipe=common_recipe,
         owner_state=mlx_owner_state,
         run=owner_run,
+        join_transport=tuple(join_transport),
     )
     _layer_cache.clear()
     root_cid = writer.finish(

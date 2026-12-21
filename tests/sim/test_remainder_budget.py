@@ -129,7 +129,7 @@ SEALED = {"v": 1, "per_block": 8, "value_bits": 1}
 
 
 def _home_run(tmp_path, bound: dict | None, rounds: int = 8):
-    sc = SC.Scene(tmp_path, NODES, owner=1001, run_id="fx-sec5-budget")
+    sc = SC.Scene(tmp_path, NODES, owner=1001, run_id="sec5-budget")
     sc.lth["publication_additive"] = dict(SEALED)
     sc.home.engine.exact_publication = "add:8:1"
     if bound is not None:

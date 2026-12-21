@@ -45,6 +45,8 @@ TOOLS = [
     ("Reference worker", "python -m mesh.guards.reference_worker", ["-m", "mesh.guards.reference_worker"]),
     ("Validator set", "python -m mesh.control.validator_set", ["-m", "mesh.control.validator_set"]),
     ("Bootstrap record", "python -m mesh.control.bootstrap_record", ["-m", "mesh.control.bootstrap_record"]),
+    ("Store recovery", "python -m mesh.control.store_recovery", ["-m", "mesh.control.store_recovery"]),
+    ("Store replica", "ops/launch/fine3/store_replica.py", ["ops/launch/fine3/store_replica.py"]),
     ("Simulator", "python -m mesh.sim", ["-m", "mesh.sim"]),
 ]
 

@@ -31,13 +31,13 @@ flowchart LR
   O -->|expert versions| R
 ```
 
-## Status
+## Status (2026-12-20)
 
 | | |
 | --- | --- |
-| Runs today | Every trusted role and two learners, started from the operator procedure on one machine (CPU, small proof shape), training the trunk and the experts. The same roles run on two GB10 machines with a GPU learner. |
-| Verified scale | The simulator has run 1,024 simulated learners against real relays, homes and validators. With a relay killed mid-run it passed every check in 8 of 10 runs. On hardware the largest run used two machines. |
-| Not done | No production run has been started. The Apple MLX learner has not completed a step on the production shape. Guards layers 3 and 4 have no reference backend. A thousand learners have run only in the simulator. |
+| Runs today | Every trusted role and two learners run from the operator procedure on one machine (CPU, small proof shape; 14 of 14 matrix checks pass on macOS and Linux), training trunk and experts. Earlier hardware runs exercised two GB10 machines with a GPU learner. `reference_worker --backend native_cpu` screens cohorts 1 to 10 across 10 real CPU learners. |
+| Verified scale | Simulator runs pass 256 learners under production defaults and 1,024 learners across 10 of 10 seeds under a PROOF-ONLY relay capacity profile (1,536 failed twice). Owner-host takeover with standby replication completed in 41.2 s with an exact fold check; killed heads leader survived 200 of 200 macOS and 205 of 205 Linux trials. Largest hardware run: two machines. |
+| Not done | The launch checklist reads NO-GO at internal, invited and public stages; no production run has launched from the full procedure. The Apple MLX learner has not completed a step on the production shape. The reference worker has no `spark` or `mlx` GPU backend. `small_cohort_reference_*`, `spot_*`, `join_transport`, `relay_capacity`, `attestation` and `learner_protection` stay PROOF-ONLY. |
 
 ## Quick start: volunteer
 
@@ -76,7 +76,7 @@ uv run python ops/launch/fine3/prodshape_ctl.py start --help      # 4. each role
 | `ops/` (other) | Helpers the launch tooling imports |
 | `pxp2p/` | The sidecar (Rust): the network process beside every relay and learner |
 | `mesh_native/` | Native kernels (Rust) for hashing, signatures and canonical encoding |
-| `px/`, `scripts/` | A few modules and checkers the package still imports |
+| `scripts/` | Checkers, calibration derivation and native build helpers |
 | `tests/` | Tests of the included modules |
 | `docs/` | Documentation; builds as a site with `mkdocs.yml` |
 

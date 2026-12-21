@@ -65,6 +65,14 @@ def _on_disk(servicer) -> int:
     return sum(p.stat().st_size for p in Path(servicer.store.blobs.root).rglob("*") if p.is_file())
 
 
+def _absolute(home, fragment: int, rec) -> None:
+    """The home relay's other leg: the absolute of a version just published (16 bytes here). A mirror
+    releases nothing above the newest absolute it holds (the security lane's sixth shift: a joiner needs
+    every blob after an absolute), so a fixture that sends versions alone releases nothing."""
+    if int(rec.version) % KEEP == 0:      # the cadence of these scenes: within keep_blobs, so keep decides
+        assert home.put_absolute(RUN, fragment, int(rec.version), rec.digest, b"a" * 16, term=int(rec.term), from_peer=True)["accepted"]
+
+
 def _mirror_versions(servicer, home, count: int, *, fragment: int = 0, sample_every: int = 10) -> list[int]:
     """The home relay's push leg, ``count`` times: one UPDATE version with a new blob each. Returns the
     bytes of the blob files on disk after every ``sample_every`` versions."""
@@ -74,6 +82,7 @@ def _mirror_versions(servicer, home, count: int, *, fragment: int = 0, sample_ev
         rec, blob = _record(fragment, v, prev_digest=prev, blob=os.urandom(BLOB), contributors=_row(fragment, v))
         ack = home.install_mirror_record(RUN, rec, blob)
         assert ack["accepted"], ack
+        _absolute(home, fragment, rec)
         prev = rec.digest
         if v % sample_every == 0:
             sizes.append(_on_disk(servicer))
@@ -120,6 +129,7 @@ def test_sealed_many_days_of_versions_reach_a_plateau_on_every_mirrored_fragment
             for f in frags:
                 rec, blob = _record(f, v, prev_digest=prev[f], blob=os.urandom(4096), contributors=_row(f, v))
                 assert home.install_mirror_record(RUN, rec, blob)["accepted"]
+                _absolute(home, f, rec)
                 prev[f] = rec.digest
             if v % 96 == 0:                       # once a simulated day
                 samples.append(_on_disk(servicer))
@@ -158,12 +168,12 @@ def test_the_key_is_a_yes_or_no_and_proof_only():
     assert LC._parse_trunk_home_flag("relay_mirror_evict") == {"relay_mirror_evict": True}
     with pytest.raises(SystemExit, match="REFUSED_TRUNK_TRANSPORT_FLAG"):
         LC._parse_trunk_home_flag("relay_mirror_evict=3")
-    assert "relay_mirror_evict" in LC._PROOF_ONLY_TRANSPORT_FLAG_KEYS      # refused with --production
+    assert "relay_mirror_evict" not in LC._PROOF_ONLY_TRANSPORT_FLAG_KEYS  # ALLOWED since the ruling on an internal lane
     # ... and the launch tool carries it from the template into the sealed map (a CPU kit run of this task
     # sealed the flag and found the run object without the key: the copy was missing)
     assert LC._apply_sealed_trunk_scale_policy({}, {"relay_mirror_evict": True}, explicit_trunk_homes=None, n_homes=3) == {"relay_mirror_evict": True}
     assert LC._apply_sealed_trunk_scale_policy({}, {}, explicit_trunk_homes=None, n_homes=3) == {}
-    assert PP.classify_key("legacy_trunk_home.relay_mirror_evict").policy_class is PP.PolicyClass.PROOF_ONLY
+    assert PP.classify_key("legacy_trunk_home.relay_mirror_evict").policy_class is PP.PolicyClass.ALLOWED
     # no environment variable is derived from it for any process
     assert TA.sealed_relay_storage_env({"relay_mirror_evict": True}) == {}
     assert TA.sealed_scale_env(_run(relay_mirror_evict=True)) == TA.sealed_scale_env(_run())

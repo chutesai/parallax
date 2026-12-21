@@ -11,8 +11,12 @@ With the key sealed the ledger has no input that is not in a signed record:
     record holds a refusal of the identity that the rule counts (a `rejected:guard_*` row that is not a
     retry and not a quarantine refusal; `nonfinite`, `bounds`, `malformed`, `auth_failed`; a reference
     machine strike named in the record's statistics, `guard.ref.<node>` = how many: `x01`, `x02`, ...,
-    each its own round), `a` when an UPDATE record accepted an offer of the identity. A FINAL record is no event. Nothing else enters the ledger: a
-    refusal that is in no record does not count.
+    each its own round; a spot validation mismatch named in the record's statistics,
+    `guard.spot.<node>.<verdict id>` = the sealed number of strikes of that verdict: `s<verdict id>.01`,
+    ..., each its own round: unlike a reference strike it names the signed verdict that caused it, so a
+    checker holding the verdicts verifies every one of them, `mesh/guards/spot_verdict.py`), `a` when an
+    UPDATE record accepted an offer of the identity. A FINAL record is no event. Nothing else enters the
+    ledger: a refusal that is in no record does not count.
   * TIME. Every record carries the ledger time its home stamped on the round, `guard.t_ms`: the home's
     clock, forced above every time the home had stamped or ingested. All expiry is by this signed time.
   * WHAT A ROUND READ. Every record carries the frontier its merge read: per fragment the newest version
@@ -42,11 +46,18 @@ from mesh.guards.reputation import GuardReputationTracker
 STAT_T = "guard.t_ms"
 STAT_UPTO = "guard.upto."
 STAT_REF = "guard.ref."
+STAT_SPOT = "guard.spot."
+SPOT_KIND = "s"
+_VID_CHARS = frozenset("0123456789abcdef")
 
 _ACCEPTED = "accepted"
 _KIND_UPDATE = "UPDATE"
 _REASON_FINAL = "final"
 _UNCOUNTED_PREFIXES = ("guard_retry_", "guard_quarantined")
+# The hourly submission cap is a transport throttle, not evidence of a bad update: it is no strike. (No
+# checker can verify it, since the hour is the home's wall clock, and a learner can cause it: as a strike
+# it let one learner make an honest home fail the check.)
+_UNCOUNTED_KINDS = frozenset({"guard_hourly_cap"})
 _COUNTED_PLAIN = frozenset({"nonfinite", "bounds", "malformed", "auth_failed"})
 
 Event = tuple[int, int, int, str]          # (ledger time ms, fragment, version, "r" | "a")
@@ -66,7 +77,7 @@ def refusal_is_counted(disposition: Any) -> bool:
     if not d.startswith("rejected:"):
         return False
     kind = d.split("rejected:", 1)[1].split(":", 1)[0]
-    if kind.startswith(_UNCOUNTED_PREFIXES):
+    if kind.startswith(_UNCOUNTED_PREFIXES) or kind in _UNCOUNTED_KINDS:
         return False
     return kind.startswith("guard_") or kind in _COUNTED_PLAIN
 
@@ -94,7 +105,51 @@ def record_stamp(record: Any) -> tuple[int | None, dict[int, int]]:
     return (None if t is None else int(t)), upto
 
 
-def record_events(record: Any) -> tuple[dict[str, set[str]], dict[str, int]]:
+def spot_stat_key(node_id: Any, vid: str) -> str:
+    return f"{STAT_SPOT}{int(node_id)}.{str(vid)}"
+
+
+def record_spot_strikes(record: Any) -> dict[tuple[str, str], int]:
+    """(identity, verdict id) -> strikes, for every spot validation mismatch a record names."""
+    out: dict[tuple[str, str], int] = {}
+    if bool(getattr(record, "final", False)) or str(getattr(record, "reason", "")) == _REASON_FINAL:
+        return out
+    stats = getattr(record, "stats", None)
+    if not isinstance(stats, Mapping):
+        return out
+    for k, v in stats.items():
+        key = str(k)
+        if not key.startswith(STAT_SPOT):
+            continue
+        nid, _, vid = key[len(STAT_SPOT):].partition(".")
+        if not nid.isdigit() or not vid or not set(vid) <= _VID_CHARS or float(v or 0.0) < 1.0:
+            continue
+        out[(nid, vid)] = min(64, int(float(v)))
+    return out
+
+
+def accepted_row_is_empty(row: Any) -> bool:
+    """Whether an accepted contributor row carried an all-zero fresh packet on every class
+    (no non-zero update folded; router_avg snapshots are never empty; rows without per_class
+    are not treated as empty)."""
+    pc = getattr(row, "per_class", None)
+    if not isinstance(pc, Mapping) or not pc:
+        return False
+    if "router_avg" in pc:
+        return False
+    for entry in pc.values():
+        if not isinstance(entry, Mapping):
+            return False
+        has_n = "n_used" in entry
+        has_g = "g_norm" in entry
+        n_pos = float(entry["n_used"] or 0.0) > 0.0 if has_n else True
+        g_pos = float(entry["g_norm"] or 0.0) > 0.0 if has_g else True
+        if (has_n or has_g) and n_pos and g_pos:
+            return False
+    return True
+
+
+def record_events(record: Any, *, skip_empty_accepted: bool = False) -> tuple[dict[str, set[str]], dict[str, int]]:
     """(identity -> the kinds of event this record is for it, identity -> reference strikes it names)."""
     out: dict[str, set[str]] = {}
     refs: dict[str, int] = {}
@@ -105,6 +160,8 @@ def record_events(record: Any) -> tuple[dict[str, set[str]], dict[str, int]]:
         nid = str(int(getattr(c, "node_id", 0)))
         disp = str(getattr(c, "disposition", ""))
         if disp == _ACCEPTED and update:
+            if skip_empty_accepted and accepted_row_is_empty(c):
+                continue
             out.setdefault(nid, set()).add("a")
         elif refusal_is_counted(disp):
             out.setdefault(nid, set()).add("r")
@@ -117,6 +174,9 @@ def record_events(record: Any) -> tuple[dict[str, set[str]], dict[str, int]]:
                 for k_ref in range(1, n_ref + 1):
                     out.setdefault(nid, set()).add(f"x{k_ref:02d}")
                 refs[nid] = refs.get(nid, 0) + n_ref
+    for (nid, vid), n_spot in record_spot_strikes(record).items():
+        for k_spot in range(1, n_spot + 1):
+            out.setdefault(nid, set()).add(f"{SPOT_KIND}{vid}.{k_spot:02d}")
     return out, refs
 
 
@@ -138,6 +198,11 @@ def read_ledger(policy: Any, events: Iterable[Event], t_ms: int) -> LedgerRead:
         elif kind.startswith("x"):
             # a reference machine strike: each its own round, as the home counts them
             tracker.record_rejection("x", round_id=int(u) * 1000 + int(kind[1:]), reason="guard_reference", now_ms=int(t), dedup_round=False)
+        elif kind.startswith(SPOT_KIND):
+            # a spot validation mismatch: each of its sealed strikes its own round (the id is of the verdict)
+            vid, _, k_spot = kind[len(SPOT_KIND):].partition(".")
+            tracker.record_rejection("x", round_id=-(int(vid[:12], 16) * 100 + int(k_spot)), reason="guard_spot_mismatch",
+                                     now_ms=int(t), dedup_round=False)
         else:
             tracker.record_acceptance("x", round_id=int(u), now_ms=int(t))
     st = tracker.status("x", now_ms=int(t_ms))
@@ -160,7 +225,22 @@ class RecordedGuardLedger:
         self._stamps: dict[tuple[int, int], tuple[int, dict[int, int], int]] = {}   # (fragment, version) -> (t, frontier, n)
         self._read_cache: dict[tuple[int, int, str], LedgerRead] = {}
         self.pending_reference: dict[str, int] = {}
+        self._claimed_ref: dict[tuple[int, int], dict[str, int]] = {}    # round -> the strikes its record names
+        # (identity, verdict id) -> [strikes, the (fragment, version) whose record will name them or None].
+        # A verdict is named in ONE record: rounds of different fragments close side by side, so the round
+        # that first stamps a pending strike reserves it until a record of that fragment at or past that
+        # version is held (naming it: done; not naming it: the reservation ends and a later round names it).
+        self.pending_spot: dict[tuple[str, str], list] = {}
+        self.spot_recorded: dict[str, None] = {}                # verdict ids a held record names (bounded)
         self.gaps = 0
+        # set by the home once this process has read every fragment of the run to the relays' head (what
+        # the same holder had committed before a restart without its state is then held again)
+        self.own_history_read = False
+        # the one whole-run read while it waits to be entered (reused by the fragments adopted meanwhile)
+        import threading as _threading
+
+        self.whole_read_lock = _threading.Lock()
+        self.whole_read_cache: list | None = None
 
     # -- stamps --------------------------------------------------------------------------------------
 
@@ -174,8 +254,26 @@ class RecordedGuardLedger:
         for k in [k for k in self._read_cache if k[0] == key[0] and k[1] == key[1]]:
             self._read_cache.pop(k, None)
         while len(self._stamps) > 4096:
+            self._unclaim(next(iter(self._stamps)))
             self._stamps.pop(next(iter(self._stamps)))
+        # The reference strikes that wait for a record are CLAIMED by this round: its record names them
+        # and no other round's does. (Rounds of several fragments are stamped side by side before the
+        # first of them commits; read from the shared list, each of them named the same strike.) A round
+        # stamped again gets its own claim back; a claim whose version commits without it waits again.
+        self._unclaim(key)
+        claim = {sid: int(n) for sid, n in self.pending_reference.items() if int(n) > 0 and str(sid).isdigit()}
+        if claim:
+            self._claimed_ref[key] = claim
+            for sid in claim:
+                self.pending_reference.pop(sid, None)
         return t, dict(self._upto)
+
+    def _unclaim(self, key: tuple[int, int], named: Mapping[str, int] | None = None) -> None:
+        """The claim of a round goes back to the waiting strikes, less what a committed record named."""
+        for sid, n in (self._claimed_ref.pop(key, None) or {}).items():
+            left = int(n) - int((named or {}).get(sid, 0))
+            if left > 0:
+                self.pending_reference[sid] = min(64, int(self.pending_reference.get(sid, 0)) + left)
 
     def stamp(self, fragment_id: int, version: int) -> tuple[int, dict[int, int], int]:
         key = (int(fragment_id), int(version))
@@ -190,9 +288,14 @@ class RecordedGuardLedger:
         for g, u in sorted(upto.items()):
             if int(u) > 0:
                 out[f"{STAT_UPTO}{int(g)}"] = float(int(u))
-        for nid, n in sorted(self.pending_reference.items()):
+        for nid, n in sorted((self._claimed_ref.get((int(fragment_id), int(version))) or {}).items()):
             if n > 0 and str(nid).isdigit():
                 out[f"{STAT_REF}{nid}"] = float(n)
+        here = (int(fragment_id), int(version))
+        for (nid, vid), slot in sorted(self.pending_spot.items()):
+            if slot[0] > 0 and str(nid).isdigit() and slot[1] in (None, here):
+                slot[1] = here
+                out[spot_stat_key(nid, vid)] = float(slot[0])
         return out
 
     def read(self, fragment_id: int, version: int, identity: str) -> LedgerRead:
@@ -226,7 +329,9 @@ class RecordedGuardLedger:
             self.gaps += 1
         t, _upto = record_stamp(record)
         t = 0 if t is None else int(t)
-        events, refs = record_events(record)
+        events, refs = record_events(
+            record, skip_empty_accepted=bool(getattr(self.policy, "zero_fresh_guarded", False)),
+        )
         idx = self._n
         self._n += 1
         self._upto[g] = u
@@ -240,12 +345,18 @@ class RecordedGuardLedger:
                 ramp = self._ramp.setdefault(sid, {})
                 if u not in ramp and len(ramp) < max(1, r_max):
                     ramp[u] = idx
-        for sid, n in refs.items():
-            left = int(self.pending_reference.get(sid, 0)) - int(n)
-            if left > 0:
-                self.pending_reference[sid] = left
-            else:
-                self.pending_reference.pop(sid, None)
+        # the claim of this version (and of any older round of the fragment that never committed) is
+        # settled by the record that committed: what it named is done, the rest waits for a later round
+        for key in [k for k in self._claimed_ref if k[0] == g and k[1] <= u]:
+            self._unclaim(key, refs if key[1] == u else None)
+        for (sid, vid) in record_spot_strikes(record):
+            self.pending_spot.pop((sid, vid), None)
+            self.spot_recorded[vid] = None
+        for slot in self.pending_spot.values():
+            if slot[1] is not None and slot[1][0] == g and u >= slot[1][1]:
+                slot[1] = None                  # that round was committed without it (by another home, or closed again)
+        while len(self.spot_recorded) > 65536:
+            self.spot_recorded.pop(next(iter(self.spot_recorded)))
         self._prune()
         return True
 
@@ -253,11 +364,28 @@ class RecordedGuardLedger:
         sid = str(identity)
         self.pending_reference[sid] = min(64, int(self.pending_reference.get(sid, 0)) + 1)
 
+    def holds_acceptance(self, identity: str, fragment_id: int, version: int) -> bool:
+        """Whether a record this ledger holds accepted an offer of the identity at (fragment, version)."""
+        g, u = int(fragment_id), int(version)
+        return any(e[1] == g and e[2] == u and e[3] == "a" for e in (self._events.get(str(identity)) or {}))
+
+    def note_spot_strike(self, identity: str, vid: str, strikes: int) -> bool:
+        """A verified mismatch verdict: its strikes are named in the next record this home commits, and
+        count from that record on. A verdict a held record already names is not entered twice."""
+        sid, vid = str(identity), str(vid)
+        if vid in self.spot_recorded or (sid, vid) in self.pending_spot or not sid.isdigit():
+            return False
+        self.pending_spot[(sid, vid)] = [max(1, min(64, int(strikes))), None]
+        return True
+
     def _prune(self) -> None:
         hz = horizon_ms(self.policy)
         if hz is None or self._n % 64:
             return
-        cutoff = self._last_t - hz - 600_000        # a round stamped a while ago may still read
+        # a round stamped a while ago may still read: nothing inside the horizon of the oldest stamped
+        # round that has not committed is dropped, however far ingested records moved the ledger time on
+        open_t = [t for (g, u), (t, _f, _n) in self._stamps.items() if u > int(self._upto.get(g, 0))]
+        cutoff = min([self._last_t, *open_t]) - hz - 600_000
         for sid in list(self._events):
             per = self._events[sid]
             old = [e for e in per if e[0] < cutoff]
@@ -311,6 +439,10 @@ class RecordedGuardLedger:
             for kind, sids in row[3].items():
                 for sid in sids:
                     self._events.setdefault(str(sid), {}).setdefault((int(row[0]), int(row[1]), int(row[2]), str(kind)), idx)
+        for per in self._events.values():
+            for (_t, _g, _u, kind) in per:
+                if str(kind).startswith(SPOT_KIND):
+                    self.spot_recorded[str(kind)[len(SPOT_KIND):].partition(".")[0]] = None
         for sid, versions in (data.get("ramp") or {}).items():
             ramp = self._ramp.setdefault(str(sid), {})
             for u in versions:
@@ -328,6 +460,7 @@ class RecordedLedgerIndex:
         self.upto_of: dict[tuple[int, int], dict[int, int]] = {}
         self.max_version: dict[int, int] = {}
         self.reference: dict[str, int] = {}
+        self.spot: list[tuple[int, int, str, str, int]] = []     # (fragment, version, identity, verdict id, strikes)
         self._events: dict[str, list[Event]] = {}
         self._final: set[tuple[int, int]] = set()
         self._cache: dict[tuple[int, int, int], LedgerRead] = {}
@@ -340,12 +473,16 @@ class RecordedLedgerIndex:
                 self.t_of[(int(g), u)] = t
                 self.upto_of[(int(g), u)] = upto
                 self.max_version[int(g)] = max(u, self.max_version.get(int(g), 0))
-                events, refs = record_events(rec)
+                events, refs = record_events(
+                    rec, skip_empty_accepted=bool(getattr(self.policy, "zero_fresh_guarded", False)),
+                )
                 for sid, kinds in events.items():
                     for kind in kinds:
                         self._events.setdefault(sid, []).append((int(t or 0), int(g), u, kind))
                 for sid, n in refs.items():
                     self.reference[sid] = self.reference.get(sid, 0) + int(n)
+                for (sid, vid), n in sorted(record_spot_strikes(rec).items()):
+                    self.spot.append((int(g), u, sid, vid, int(n)))
 
     def read(self, fragment_id: int, version: int, node_id: int) -> LedgerRead:
         """What the sealed rule gives the identity in the round that became `version` of the fragment."""

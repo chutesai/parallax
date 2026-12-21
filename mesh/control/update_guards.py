@@ -37,6 +37,10 @@ PROFILES = ("custom", "public_v1", "public_v2")
 NEAR_DUP_ACTIONS = ("reject_cluster", "downweight_cluster", "flag_only")
 EXACT_DUP_ACTIONS = ("flag_and_downweight", "reject_later")
 MATH_VALIDATION_MODES = ("off", "redundant_assignment", "commitment_audit", "redundant_and_commit")
+# Spot validation of the math by the operator's own trusted machines (mesh/guards/spot_*.py). "record": the
+# sampled work is replayed and the signed verdicts are kept on the trusted side, nothing follows from them
+# (calibration); "enforce": a mismatch verdict is a strike named in the signed record chain.
+SPOT_VALIDATION_MODES = ("record", "enforce")
 
 DOMAIN_GUARD_REPUTATION_RECORD = b"mesh.update_guards.reputation.v1\x00"
 DOMAIN_GUARD_REVOKE_REC = b"mesh.update_guards.revoke_rec.v1\x00"
@@ -253,6 +257,26 @@ def public_v2_policy(**overrides: Any) -> dict[str, Any]:
     return validate_policy(raw)
 
 
+# The calibration of the guards to a real learner (an internal lane, ruling 2 of design ruling): the rule
+# keys described at OPTIONAL_KEYS. The first production run on hardware (a hardware run) had its one honest
+# learner refused, quarantined and recommended for revocation by the profile without them
+# (unpublished engineering notes). Design ruling of 2026-12-19: REQUIRED in production. Every boolean key of
+# this map is pinned True by the production profile below. physical_window_steps is a per-shape
+# calibration key (the learner's fragment period; 24 at the launch shape): production requires it in
+# 1..4096 and a launch seals the value of its shape's calibration record
+# (ops/launch/fine3/guard_calibration/<shape>.json) beside the record's priors and physical rate; it is
+# NOT part of the production profile, which is the same for every shape.
+GUARD_CALIBRATION_RULE_KEYS: dict[str, Any] = {
+    "norm_step_from_latest": True,
+    "norm_small_cohort_prior": True,
+    "e_norm_ratio_floor_prior": True,
+    "physical_window_steps": 24,
+    # not a calibration: the standing and weight rules reach an offer whose fresh packet is all zero (see
+    # OPTIONAL_KEYS). Here so that every run that seals this lane's rules seals it, production included.
+    "zero_fresh_guarded": True,
+}
+GUARD_PRODUCTION_PINNED_RULE_KEYS: dict[str, Any] = {k: True for k, v in GUARD_CALIBRATION_RULE_KEYS.items() if v is True}
+
 # The PRODUCTION profile: what a production run seals as its `update_guards` block, and what the production
 # policy (mesh/control/production_policy.py) holds every key of that block to. It is the named profile
 # `public_v2` plus the keys below. They are NOT part of `_PUBLIC_V2_OVERRIDES`: a sealed block that names
@@ -261,11 +285,29 @@ def public_v2_policy(**overrides: Any) -> dict[str, Any]:
 #   independent checker derive every ramp position, reputation factor and quarantine from the record chain;
 #   without it a ramp position claimed early from rounds of another fragment and the gain of an identity
 #   spared both reputation factors cannot be decided from the records.
-PUBLIC_V2_PRODUCTION_KEYS: dict[str, Any] = {"recorded_ledger": True}
+#   the boolean calibration rule keys (design ruling of 2026-12-19, an internal lane): REQUIRED True in
+#   production. A production run sealed without them repeats a hardware run: it refuses honest learners.
+# The profile alone is not a complete production block: the per-shape calibration keys
+# (physical_window_steps, the priors, the physical rate) come from the shape's calibration record
+# (production_policy.production_update_guards_for_shape).
+PUBLIC_V2_PRODUCTION_KEYS: dict[str, Any] = {"recorded_ledger": True, **GUARD_PRODUCTION_PINNED_RULE_KEYS}
+
+
+def public_v2_production_calibrated_policy(**overrides: Any) -> dict[str, Any]:
+    """The production profile plus `physical_window_steps` of the launch shape (and the per-model keys
+    given). A launch takes the per-shape keys from the shape's calibration record instead
+    (production_policy.production_update_guards_for_shape)."""
+    raw = dict(_DEFAULTS)
+    raw.update(_PUBLIC_V2_OVERRIDES)
+    raw.update(PUBLIC_V2_PRODUCTION_KEYS)
+    raw.update(GUARD_CALIBRATION_RULE_KEYS)
+    raw.update(overrides)
+    return validate_policy(raw)
 
 
 def public_v2_production_policy(**overrides: Any) -> dict[str, Any]:
-    """Return the validated production profile: `public_v2_policy()` plus `PUBLIC_V2_PRODUCTION_KEYS`."""
+    """Return the validated production profile: `public_v2_policy()` plus `PUBLIC_V2_PRODUCTION_KEYS`
+    (the ledger key and the boolean calibration rule keys)."""
     raw = dict(_DEFAULTS)
     raw.update(_PUBLIC_V2_OVERRIDES)
     raw.update(PUBLIC_V2_PRODUCTION_KEYS)
@@ -298,6 +340,14 @@ _BOOL_FIELDS = frozenset({
     "loss_probe_enabled",
     "redundant_wrong_quarantines",
     "recorded_ledger",
+    "spot_exact",
+    "spot_state_commitment",
+    "norm_step_from_latest",
+    "norm_small_cohort_prior",
+    "e_norm_ratio_floor_prior",
+    "zero_fresh_guarded",
+    "spot_data_span",
+    "spot_continuation",
 })
 
 # (min_val, max_val) inclusive bounds for every unsigned integer field
@@ -305,6 +355,7 @@ _UINT_BOUNDS: dict[str, tuple[int, int]] = {
     "v": (1, 1),
     "physical_inner_lr_ppm": (0, 10_000_000),
     "physical_norm_safety_ppm": (1_000_000, 100_000_000),
+    "physical_window_steps": (0, 4096),
     "max_elem_abs_ppm": (1, 10**12),
     "max_g_norm_ppm": (1, 10**12),
     "g_norm_consistency_ppm": (1_000_000, 10**9),
@@ -364,6 +415,23 @@ _UINT_BOUNDS: dict[str, tuple[int, int]] = {
     "loss_probe_every_rounds": (1, 10_000),
     "loss_probe_expected_gain_ppm": (0, 10**9),
     "loss_probe_blame_shortfall_ppm": (1_000, 10_000_000),
+    "spot_sample_rate_ppm": (1, PPM),
+    "spot_weight_young_ppm": (PPM, 1_000 * PPM),
+    "spot_weight_unattested_ppm": (PPM, 1_000 * PPM),
+    "spot_weight_distrusted_ppm": (PPM, 1_000 * PPM),
+    "debt_weight_unattested_ppm": (0, PPM),
+    "spot_min_cosine_ppm": (0, PPM),
+    "spot_min_jaccard_ppm": (0, PPM),
+    "spot_max_norm_ratio_ppm": (PPM, 1_000 * PPM),
+    "spot_min_sign_ppm": (0, PPM),
+    "spot_min_paired_cosine_ppm": (0, PPM),
+    "spot_min_probe_gain_ppm": (-PPM, PPM),
+    "spot_audit_every": (2, 4096),
+    "spot_audit_steps": (1, 4096),
+    "spot_strikes_per_mismatch": (1, 64),
+    "small_cohort_reference_max_cohort": (0, 64),
+    "small_cohort_reference_min_cosine_ppm": (-PPM, PPM),
+    "small_cohort_reference_timeout_ms": (500, 120_000),
 }
 
 _CHOICE_FIELDS: dict[str, tuple[str, ...]] = {
@@ -373,6 +441,7 @@ _CHOICE_FIELDS: dict[str, tuple[str, ...]] = {
     "near_dup_action": NEAR_DUP_ACTIONS,
     "exact_dup_action": EXACT_DUP_ACTIONS,
     "math_validation_mode": MATH_VALIDATION_MODES,
+    "spot_validation": SPOT_VALIDATION_MODES,
 }
 
 # Keys that are NOT in `_DEFAULTS`: a sealed block that does not name one is byte for byte what it was
@@ -382,7 +451,124 @@ _CHOICE_FIELDS: dict[str, tuple[str, ...]] = {
 #   and the frontier of records its merge read, refusals count when their row is committed, expiry is by
 #   the recorded time, the reputation factor acts once (in the merge), and an independent checker derives
 #   every ramp position, factor and quarantine refusal exactly.
-OPTIONAL_KEYS = frozenset({"recorded_ledger"})
+#   ledger_clock_bound_ms (design ruling 5 of design ruling; PROOF-ONLY in production_policy): only
+#   with recorded_ledger. The independent checkers then hold the ledger time of every record against the
+#   times the learners signed in the offers of its round (`ledger_time_anchor`): a home that moves its
+#   ledger clock further than this many ms from them is reported. It changes nothing a home, a relay or a
+#   learner does. Not below the sealed max_clock_skew_ms (a learner's signed time may be that far off).
+#   reference_verdicts (design ruling 1 of design ruling, second half; PROOF-ONLY): true, only with
+#   recorded_ledger => the independent checkers verify every reference machine strike and refusal by a
+#   verdict signed with a sealed spot validator key (mesh/guards/reference_verdict.py), and report every one
+#   that has none. It changes nothing a home does: the signer and the home's naming of the verdicts are not
+#   built, so a run that seals it today has every reference strike reported.
+#   spot_*: spot validation of the math (mesh/guards/spot_validator.py). `spot_validation` absent: nothing
+#   is sampled, replayed or recorded, and no other spot key may be sealed. Sealed, it needs
+#   `spot_validator_pubkeys` (whose verdicts count) and `spot_sample_rate_ppm` (the base probability that
+#   an accepted contribution is replayed); "enforce" also needs `recorded_ledger` (a strike nobody can
+#   recompute from records is not introduced) and a test: `spot_exact` (the decoded offer must equal the
+#   replay: only where the learner's backend is deterministic) or at least one tolerance
+#   (`spot_min_cosine_ppm`, `spot_min_jaccard_ppm`, `spot_max_norm_ratio_ppm`).
+#   `spot_weight_*_ppm` multiply the base probability for identities still on the new-identity ramp, of a
+#   class without attestation, and with refusals in the recorded ledger; `spot_strikes_per_mismatch` is
+#   how many strikes of the reputation rule one mismatch verdict is. `spot_min_sign_ppm` (sign agreement
+#   on the common support) and `spot_min_paired_cosine_ppm` (cosine with a replay of the GRANTED tokens
+#   minus cosine with a replay of tokens that were not granted: needs a second replay) are two more
+#   tolerances. `spot_state_commitment: true`: every trunk offer of a learner carries, inside what it
+#   signs, a 32-byte commitment to its local state at the start of the window (`Envelope.state_root`); a
+#   home refuses (retryably, no strike) an offer without one. Nothing checks the state behind it yet: the
+#   commitment exists so that a later audit can demand that state and the learner cannot make one up
+#   afterwards.
+SPOT_KEYS = frozenset({
+    "spot_validation", "spot_validator_pubkeys", "spot_sample_rate_ppm", "spot_weight_young_ppm",
+    "spot_weight_unattested_ppm", "spot_weight_distrusted_ppm", "spot_exact", "spot_min_cosine_ppm",
+    "spot_min_jaccard_ppm", "spot_max_norm_ratio_ppm", "spot_strikes_per_mismatch",
+    "spot_min_sign_ppm", "spot_min_paired_cosine_ppm", "spot_state_commitment",
+    "spot_min_probe_gain_ppm", "spot_audit_every", "spot_data_span", "spot_audit_steps", "spot_continuation",
+})
+# Keys of this family that are rules for LEARNERS and may be sealed without a spot validator: the state
+# commitment (a field of the signed offer) and the audit cadence (`spot_audit_every: N`: every learner
+# starts one window in N of each fragment from the published version with zero optimizer moments and a zero
+# residual, so that an offer of that window is a function of public data; mesh/guards/spot_audit.py).
+# `spot_data_span: true`: every trunk offer names, inside what the learner signs, the exact batches its
+# window trained on (grant range ids of the data authority, cursors inside them, steps, a digest of the
+# batch bytes: `Envelope.data_span`, mesh/guards/spot_span.py); a home refuses an offer without one
+# (retryably), with one that names a grant not issued to the author, leaves the grant, overlaps a span the
+# author already had merged on that fragment, or holds fewer batches than the steps claimed.
+# `spot_audit_steps: L` (only with the span and the cadence): an audit window ends L steps after its reset instead
+# of after a whole fragment window (H), and every fragment that can still offer is captured at that step
+# (mesh/guards/spot_window.py). Absent: H.
+# `spot_continuation: true` (only with the span and the cadence): every offer of a learner is either an audit
+# offer or CHAINED to its last audit reset: it signs, in its span, the journal of what happened since an
+# offer of the chain it knows was accepted (the installs it took and the step after which it took each, its
+# captures, the rate of each step, the batches of the steps its own span does not cover) and a running
+# digest of that journal, so that a validator can replay ON from the reset through as many ordinary windows
+# as it privately chooses and judge each of their offers exactly. A learner may anchor itself (a reset
+# nobody selected) and does so when its journal breaks (mesh/guards/spot_chain.py).
+SPOT_LEARNER_RULE_KEYS = frozenset({"spot_state_commitment", "spot_audit_every", "spot_data_span", "spot_audit_steps", "spot_continuation"})
+SPOT_MAX_VALIDATOR_KEYS = 8
+#   debt_weight_unattested_ppm (0..1000000; absent = 1000000 = the behaviour before the key): at the merge of
+#   a trunk round, for every accepted contributor whose attestation class (the lookup the class ceilings
+#   use) is not rooted in hardware, the values of its DEBT lane are multiplied by ppm / 1e6 before they are
+#   summed, in every class (0: its debt lane is not merged at all). Its fresh lane and its weight are
+#   untouched. The record carries `<cls>.merge.guard.debtw.<node>` = ppm for each capped contributor; a
+#   successor home and the independent checkers fold with it. Below 1000000 it needs the guards enabled
+#   (checked here) and sealed attestation in the same run (`check_run`): without classes nobody is attested.
+DEBT_CAP_KEY = "debt_weight_unattested_ppm"
+DEBT_CAP_KEYS = frozenset({DEBT_CAP_KEY})
+# the statistic of a capped contributor inside one class's merge statistics, and as a record carries it
+DEBT_CAP_STAT_PREFIX = "guard.debtw."
+DEBT_CAP_RECORD_INFIX = ".merge." + DEBT_CAP_STAT_PREFIX
+#   The four keys below are the calibration of the guards to a real learner (run a hardware run, the first
+#   production run on hardware: unpublished engineering notes, an unpublished measurement/). Absent: the rule before them.
+#   norm_step_from_latest: True => the per-round UPWARD step of a norm baseline is taken from the newest
+#   entry of its history, as the downward step already is. The baseline is the median of a window of
+#   rounds; a step taken from that median moves it about one percent a round whatever the sealed step
+#   ratio says, and a learning-rate warm-up raises every honest norm faster than that.
+#   norm_small_cohort_prior: True => a round with fewer than three screened offers is screened against the
+#   sealed prior of its class where the history's baseline is below that prior: one or two offers have no
+#   median to be an outlier of, and they cannot move the history either. It never tightens a screen.
+#   Such a round also leaves the history as it is (without the key it appends a copy of the baseline,
+#   which holds the baseline back in a fleet whose rounds are often that small).
+#   physical_window_steps: N > 0 => the physical norm bound counts at least N steps. An offer under
+#   grant-bound weights claims the steps of the one grant it cites, while the update it carries is the
+#   learner's whole window since the fragment's last install (the learner's period H).
+#   e_norm_ratio_floor_prior: True => the error-memory ratio is measured against max(g_norm, the sealed
+#   rda prior). The error memory does not shrink with the learning rate (it holds the rounding of the
+#   published state and the unsent work of earlier windows); g_norm does, so e_norm / g_norm has no
+#   bound at the start of a warm-up or of a re-warm.
+#   zero_fresh_guarded: True => an offer whose fresh packet in a class is all zero (nothing to screen, but
+#   its debt lane is folded at the offer's weight) meets the standing and weight rules of the merge like
+#   any other offer of the class: refused there when its identity is quarantined, its weight multiplied by
+#   the reputation factor and by the new-identity ramp, counted in the cap on all new identities and in
+#   the per-identity share cap together with the other kept offers, dropped with guard_zero_weight when
+#   its weight ends at zero, and its row carries the pins of an accepted row. It still meets no norm,
+#   duplicate or direction screen and enters no norm history. Absent: such an offer skips all of that and
+#   is folded at the weight it was admitted with (a quarantined, held back, new or over-share identity
+#   then has its debt lane folded as an established one's).
+GUARD_CALIBRATION_KEYS = frozenset({
+    "norm_step_from_latest", "norm_small_cohort_prior", "physical_window_steps",
+    "e_norm_ratio_floor_prior", "zero_fresh_guarded",
+})
+#   calibration_record_sha256 (64 lowercase hex; absent = no record named = the behaviour before the key): the
+#   sha256 of the guard calibration record (ops/launch/fine3/guard_calibration/<shape>.json) the priors, the
+#   window and the physical rate of this block were sealed from. It is a NAME: no rule of a home, a relay or
+#   a learner reads it (`UpdateGuardsPolicy` is the same with and without it). The production policy
+#   (mesh/control/production_policy.py) requires it and holds a production run object to the record of that
+#   digest and to the record's scope, so that a sealed run object alone shows which record it was sealed from.
+CALIBRATION_RECORD_KEY = "calibration_record_sha256"
+#   small_cohort_reference_*: synchronous pre-merge reference screening for small cohorts (1..N offers).
+#   Absent / max_cohort = 0: off, identical to base commit. When > 0 and the home has a reference spool,
+#   every offer in a cohort of 1..max_cohort surviving non-zero offers is screened by the trusted reference
+#   worker before merging: same-window recomputation (direction cosine + norm scale) when the offer cites a
+#   granted block window, or held-out loss probe + reference window scale when no window interval is present.
+SMALL_COHORT_REF_KEYS = frozenset({
+    "small_cohort_reference_max_cohort",
+    "small_cohort_reference_min_cosine_ppm",
+    "small_cohort_reference_timeout_ms",
+})
+OPTIONAL_KEYS = (frozenset({"recorded_ledger", "ledger_clock_bound_ms", "reference_verdicts"}) | SPOT_KEYS | DEBT_CAP_KEYS
+                 | GUARD_CALIBRATION_KEYS | SMALL_COHORT_REF_KEYS | frozenset({CALIBRATION_RECORD_KEY}))
+LEDGER_CLOCK_BOUND_MS_RANGE = (1_000, 7 * 86_400_000)
 ALLOWED_KEYS = frozenset(_DEFAULTS.keys()) | OPTIONAL_KEYS
 
 
@@ -420,8 +606,30 @@ def validate_policy(raw: Mapping[str, Any]) -> dict[str, Any]:
         raise DynError(DynStatus.UNKNOWN_FIELD, f"update_guards has unknown fields: {sorted(unknown)}")
 
     out: dict[str, Any] = {}
+    if "ledger_clock_bound_ms" in raw:
+        _b = raw["ledger_clock_bound_ms"]
+        _lo, _hi = LEDGER_CLOCK_BOUND_MS_RANGE
+        if type(_b) is not int or not (_lo <= _b <= _hi):
+            raise _reject(f"update_guards.ledger_clock_bound_ms must be an int in {_lo}..{_hi} (got {_b!r})")
+        if raw.get("recorded_ledger") is not True:
+            raise _reject("update_guards.ledger_clock_bound_ms needs recorded_ledger: True (it bounds the recorded ledger's time)")
+        _skew = raw.get("max_clock_skew_ms", _DEFAULTS["max_clock_skew_ms"])
+        if type(_skew) is int and _b < _skew:
+            raise _reject(f"update_guards.ledger_clock_bound_ms ({_b}) must not be below max_clock_skew_ms ({_skew})")
+    if "reference_verdicts" in raw:
+        if type(raw["reference_verdicts"]) is not bool:
+            raise _reject("update_guards.reference_verdicts must be bool")
+        if raw["reference_verdicts"] and raw.get("recorded_ledger") is not True:
+            raise _reject("update_guards.reference_verdicts needs recorded_ledger: True (a record names the verdicts it counts)")
     for k, v in raw.items():
-        if k in _BOOL_FIELDS:
+        if k in ("ledger_clock_bound_ms", "reference_verdicts"):
+            out[k] = v
+        elif k == CALIBRATION_RECORD_KEY:
+            if type(v) is not str or len(v) != 64 or any(c not in "0123456789abcdef" for c in v):
+                raise _reject(f"update_guards.{CALIBRATION_RECORD_KEY} must be 64 lowercase hex characters "
+                              "(the sha256 of the guard calibration record the block was sealed from)")
+            out[k] = v
+        elif k in _BOOL_FIELDS:
             if type(v) is not bool:
                 raise _reject(f"update_guards.{k} must be bool")
             out[k] = v
@@ -437,6 +645,21 @@ def validate_policy(raw: Mapping[str, Any]) -> dict[str, Any]:
             if type(v) is not str or v not in choices:
                 raise _reject(f"update_guards.{k} must be one of {choices} (got {v!r})")
             out[k] = v
+        elif k == "spot_validator_pubkeys":
+            if not isinstance(v, (list, tuple)) or not (1 <= len(v) <= SPOT_MAX_VALIDATOR_KEYS):
+                raise _reject(f"update_guards.spot_validator_pubkeys must be a list of 1..{SPOT_MAX_VALIDATOR_KEYS} keys")
+            keys_hex: list[str] = []
+            for item in v:
+                if type(item) is not str or len(item) != 64 or item != item.lower():
+                    raise _reject("update_guards.spot_validator_pubkeys entries must be 64 lowercase hex characters (an Ed25519 public key)")
+                try:
+                    bytes.fromhex(item)
+                except ValueError as exc:
+                    raise _reject("update_guards.spot_validator_pubkeys entries must be hex") from exc
+                keys_hex.append(item)
+            if len(set(keys_hex)) != len(keys_hex):
+                raise _reject("update_guards.spot_validator_pubkeys must not repeat a key")
+            out[k] = sorted(keys_hex)
         elif k == "norm_stage_boundaries":
             if not isinstance(v, (list, tuple)):
                 raise _reject("update_guards.norm_stage_boundaries must be a list of positive ints")
@@ -476,6 +699,90 @@ def validate_policy(raw: Mapping[str, Any]) -> dict[str, Any]:
     if not (thr <= quar <= rev):
         raise _reject("update_guards requires throttle <= quarantine <= revoke rejection thresholds")
 
+    # Spot validation: all of it or none of it, and nothing that cannot be decided from signed records.
+    spot_named = sorted(k for k in out if k in SPOT_KEYS and k not in SPOT_LEARNER_RULE_KEYS)
+    if spot_named:
+        mode = out.get("spot_validation")
+        if mode is None:
+            raise _reject(f"update_guards.{spot_named[0]} is sealed without update_guards.spot_validation")
+        for need in ("spot_validator_pubkeys", "spot_sample_rate_ppm"):
+            if need not in out:
+                raise _reject(f"update_guards.spot_validation={mode!r} requires update_guards.{need}")
+        if mode == "enforce":
+            if out.get("recorded_ledger") is not True:
+                raise _reject(
+                    "update_guards.spot_validation='enforce' requires update_guards.recorded_ledger=True: a mismatch "
+                    "verdict is a strike named in a signed record, and only the recorded ledger makes a strike "
+                    "something an independent checker can count")
+            if not out.get("reputation_enabled", base["reputation_enabled"]):
+                raise _reject("update_guards.spot_validation='enforce' requires reputation_enabled (a strike with no rule that reads it decides nothing)")
+            if not (out.get("spot_exact") is True or any(
+                    t in out for t in ("spot_min_cosine_ppm", "spot_min_jaccard_ppm", "spot_max_norm_ratio_ppm",
+                                       "spot_min_sign_ppm", "spot_min_paired_cosine_ppm", "spot_min_probe_gain_ppm"))):
+                raise _reject(
+                    "update_guards.spot_validation='enforce' requires a test: spot_exact=True or at least one of "
+                    "spot_min_cosine_ppm, spot_min_jaccard_ppm, spot_max_norm_ratio_ppm, spot_min_sign_ppm, spot_min_probe_gain_ppm, "
+                    "spot_min_paired_cosine_ppm")
+
+    if int(out.get(DEBT_CAP_KEY, PPM)) < PPM and out.get("enabled") is not True:
+        raise _reject(
+            f"update_guards.{DEBT_CAP_KEY} below {PPM} requires update_guards.enabled=True: the cap is applied "
+            "by the guards' merge plan, and a sealed cap that nothing applies is not sealed")
+
+    if out.get("spot_state_commitment") is True and out.get("require_bound_scalars", base["require_bound_scalars"]) is not True:
+        raise _reject(
+            "update_guards.spot_state_commitment requires require_bound_scalars=True: a commitment outside what the "
+            "learner signs binds nothing (a relay could replace it)")
+
+    if out.get("spot_data_span") is True:
+        if out.get("require_bound_scalars", base["require_bound_scalars"]) is not True:
+            raise _reject(
+                "update_guards.spot_data_span requires require_bound_scalars=True: a span outside what the learner "
+                "signs binds nothing (a relay could replace it)")
+        if out.get("enforce_grant_scope", base["enforce_grant_scope"]) is not True:
+            raise _reject(
+                "update_guards.spot_data_span requires enforce_grant_scope=True: a home checks a span against the "
+                "data authority's grant records, which only grant scope reads")
+
+    if out.get("spot_continuation") is True and not (out.get("spot_data_span") is True and int(out.get("spot_audit_every", 0) or 0) >= 2):
+        raise _reject(
+            "update_guards.spot_continuation requires spot_data_span=True and spot_audit_every: a continuation "
+            "starts at an audit reset and is replayed from signed spans")
+
+    return out
+
+
+def check_run(run_object: Mapping[str, Any] | None) -> None:
+    """What a sealed `update_guards` block needs from the REST of its run object (the block by itself is
+    judged by `validate_policy`). `debt_weight_unattested_ppm` below 1000000 needs sealed, enabled
+    attestation: the cap falls on every contributor whose class is not a hardware class, and a run without
+    attestation classes has no contributor of any class."""
+    pol = optional(run_object)
+    if pol is None or int(pol.get(DEBT_CAP_KEY, PPM)) >= PPM:
+        return
+    att = run_object.get("attestation") if isinstance(run_object, Mapping) else None
+    if not (isinstance(att, Mapping) and att.get("enabled") is True and att.get("classes")):
+        raise _reject(
+            f"update_guards.{DEBT_CAP_KEY}={int(pol[DEBT_CAP_KEY])} requires sealed attestation with its classes "
+            "in the same run (attestation.enabled=True and attestation.classes): the debt-lane cap falls on the "
+            "contributors whose attestation class is not a hardware class, and without sealed classes nobody is attested")
+
+
+def debt_cap_stamps_of_stats(stats: Mapping[str, Any] | None) -> dict[tuple[str, int], int]:
+    """The debt-lane factors a record's statistics carry: (class, node id) -> parts per million. Raises
+    ValueError for a statistic of this name that is not `<cls>.merge.guard.debtw.<node>` with a whole number
+    of parts per million in 0..1000000 (a record is read strictly: 250000.5 is not 250000)."""
+    out: dict[tuple[str, int], int] = {}
+    for key, value in (stats or {}).items():
+        cls_name, sep, node = str(key).partition(DEBT_CAP_RECORD_INFIX)
+        if not sep:
+            continue
+        val = float(value)
+        if not (cls_name and node.isdigit() and str(int(node)) == node):
+            raise ValueError(f"malformed debt-lane factor statistic {key!r}")
+        if not (val.is_integer() and 0 <= int(val) <= PPM):
+            raise ValueError(f"debt-lane factor {key!r} must be a whole number 0..{PPM}, the record says {val!r}")
+        out[(cls_name, int(node))] = int(val)
     return out
 
 
@@ -583,6 +890,37 @@ class UpdateGuardsPolicy:
     loss_probe_expected_gain: float = 0.0
     loss_probe_blame_shortfall: float = 0.5
     recorded_ledger: bool = False
+    # parts per million kept of the debt lane of a contributor whose class is not a hardware class
+    debt_weight_unattested_ppm: int = PPM
+
+    # Spot validation (absent = "off": nothing is sampled). Probabilities and tolerances as fractions.
+    spot_validation: str = "off"
+    spot_validator_pubkeys: tuple[str, ...] = ()
+    spot_sample_rate: float = 0.0
+    spot_weight_young: float = 1.0
+    spot_weight_unattested: float = 1.0
+    spot_weight_distrusted: float = 1.0
+    spot_exact: bool = False
+    spot_min_cosine: float | None = None
+    spot_min_jaccard: float | None = None
+    spot_max_norm_ratio: float | None = None
+    spot_strikes_per_mismatch: int = 1
+    spot_min_sign: float | None = None
+    spot_min_paired_cosine: float | None = None
+    spot_state_commitment: bool = False
+    spot_data_span: bool = False
+    spot_min_probe_gain: float | None = None
+    spot_audit_every: int = 0
+    norm_step_from_latest: bool = False
+    norm_small_cohort_prior: bool = False
+    physical_window_steps: int = 0
+    e_norm_ratio_floor_prior: bool = False
+    zero_fresh_guarded: bool = False
+    spot_audit_steps: int = 0
+    spot_continuation: bool = False
+    small_cohort_reference_max_cohort: int = 0
+    small_cohort_reference_min_cosine: float = 0.25
+    small_cohort_reference_timeout_ms: int = 15_000
 
     @property
     def effective_expert_aggregation_mode(self) -> str:
@@ -698,6 +1036,34 @@ class UpdateGuardsPolicy:
             loss_probe_expected_gain=merged["loss_probe_expected_gain_ppm"] / PPM,
             loss_probe_blame_shortfall=merged["loss_probe_blame_shortfall_ppm"] / PPM,
             recorded_ledger=bool(merged.get("recorded_ledger", False)),
+            debt_weight_unattested_ppm=int(merged.get(DEBT_CAP_KEY, PPM)),
+            spot_validation=str(merged.get("spot_validation", "off")),
+            spot_validator_pubkeys=tuple(str(x) for x in (merged.get("spot_validator_pubkeys") or ())),
+            spot_sample_rate=int(merged.get("spot_sample_rate_ppm", 0)) / PPM,
+            spot_weight_young=int(merged.get("spot_weight_young_ppm", PPM)) / PPM,
+            spot_weight_unattested=int(merged.get("spot_weight_unattested_ppm", PPM)) / PPM,
+            spot_weight_distrusted=int(merged.get("spot_weight_distrusted_ppm", PPM)) / PPM,
+            spot_exact=bool(merged.get("spot_exact", False)),
+            spot_min_cosine=(None if "spot_min_cosine_ppm" not in merged else int(merged["spot_min_cosine_ppm"]) / PPM),
+            spot_min_jaccard=(None if "spot_min_jaccard_ppm" not in merged else int(merged["spot_min_jaccard_ppm"]) / PPM),
+            spot_max_norm_ratio=(None if "spot_max_norm_ratio_ppm" not in merged else int(merged["spot_max_norm_ratio_ppm"]) / PPM),
+            spot_strikes_per_mismatch=int(merged.get("spot_strikes_per_mismatch", 1)),
+            spot_min_sign=(None if "spot_min_sign_ppm" not in merged else int(merged["spot_min_sign_ppm"]) / PPM),
+            spot_min_paired_cosine=(None if "spot_min_paired_cosine_ppm" not in merged else int(merged["spot_min_paired_cosine_ppm"]) / PPM),
+            spot_state_commitment=bool(merged.get("spot_state_commitment", False)),
+            spot_data_span=bool(merged.get("spot_data_span", False)),
+            spot_min_probe_gain=(None if "spot_min_probe_gain_ppm" not in merged else int(merged["spot_min_probe_gain_ppm"]) / PPM),
+            spot_audit_every=int(merged.get("spot_audit_every", 0)),
+            norm_step_from_latest=bool(merged.get("norm_step_from_latest", False)),
+            norm_small_cohort_prior=bool(merged.get("norm_small_cohort_prior", False)),
+            physical_window_steps=int(merged.get("physical_window_steps", 0)),
+            e_norm_ratio_floor_prior=bool(merged.get("e_norm_ratio_floor_prior", False)),
+            zero_fresh_guarded=bool(merged.get("zero_fresh_guarded", False)),
+            spot_audit_steps=int(merged.get("spot_audit_steps", 0)),
+            spot_continuation=bool(merged.get("spot_continuation", False)),
+            small_cohort_reference_max_cohort=int(merged.get("small_cohort_reference_max_cohort", 0)),
+            small_cohort_reference_min_cosine=int(merged.get("small_cohort_reference_min_cosine_ppm", 250_000)) / PPM,
+            small_cohort_reference_timeout_ms=int(merged.get("small_cohort_reference_timeout_ms", 15_000)),
         )
 
     @classmethod

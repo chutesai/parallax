@@ -17,6 +17,7 @@ GIB = 1 << 30
 ADMISSION_BYTES = 100 * GIB
 DEVICE_CAP_BYTES = 96 * GIB
 HOST_RESERVE_BYTES = 8 * GIB
+CACHE_RELEASE_MARGIN_BYTES = 4 * GIB
 
 _ORIG_CHECK_OUTPUT = subprocess.check_output
 _HOST_VM_INFO64 = 4
@@ -89,11 +90,20 @@ def available_bytes():
 
 
 class NativeMemoryGuard:
-    def __init__(self, *, min_available_bytes: int = ADMISSION_BYTES):
+    def __init__(self, *, min_available_bytes: int = ADMISSION_BYTES, sealed_for_class: str | None = None):
         require(type(min_available_bytes) is int and min_available_bytes >= HOST_RESERVE_BYTES,
                 'M5 admission threshold must be at least the 8 GiB host reserve')
-        require(available_bytes() >= min_available_bytes,
-                f'M5 admission requires {min_available_bytes // GIB} GiB available')
+        if sealed_for_class is None:
+            require(available_bytes() >= min_available_bytes,
+                    f'M5 admission requires {min_available_bytes // GIB} GiB available')
+        else:
+            # The threshold is the run's sealed value for this class: the refusal names the class,
+            # the sealed requirement and what this host measured.
+            measured = available_bytes()
+            require(measured >= min_available_bytes,
+                    f'M5 admission refused for class {sealed_for_class}: the run seals '
+                    f'open_admission.class_min_available_gib[{sealed_for_class}] = {min_available_bytes // GIB} GiB '
+                    f'of available memory and this host has {measured / GIB:.1f} GiB available')
         from .mlx_native.native import preflight_environment
         preflight_environment()
         import mlx.core as mx
@@ -102,6 +112,23 @@ class NativeMemoryGuard:
         mx.set_memory_limit(DEVICE_CAP_BYTES)
         self.mx = mx
         self.check()
+
+    def relieve(self):
+        """Give back what the device allocator keeps only for reuse, when the host is near the reserve.
+
+        The allocator's cache is free buffers held to make the next allocation cheap (several GiB
+        at the launch shape).  Far from the reserve it stays, because it is speed; within
+        ``CACHE_RELEASE_MARGIN_BYTES`` of the reserve it is released before the reserve is
+        checked.  The check below is unchanged and runs on what the host then reports."""
+        if available_bytes() >= HOST_RESERVE_BYTES + CACHE_RELEASE_MARGIN_BYTES:
+            return 0
+        cached = int(self.mx.get_cache_memory())
+        if cached <= 0:
+            return 0
+        self.mx.clear_cache()
+        self.cache_releases = getattr(self, 'cache_releases', 0) + 1
+        self.cache_released_bytes = getattr(self, 'cache_released_bytes', 0) + cached
+        return cached
 
     def check(self):
         require(self.mx.get_active_memory() <= DEVICE_CAP_BYTES,

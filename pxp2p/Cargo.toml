@@ -42,3 +42,8 @@ sha2 = "0.10"
 [[test]]
 name = "r0_discovery_responder"
 path = "../tests/dyn/r0/discovery_responder.rs"
+
+# Test client of the relay admission gate (tests/pq/test_sidecar_admission_gate_*.py). Not a shipped binary.
+[[example]]
+name = "gate_probe"
+path = "../tests/pq/gate_probe.rs"
