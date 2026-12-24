@@ -1,4 +1,4 @@
-"""Runtime block state transfer, failover reconstruction, and epoch transition (s56_own).
+"""Runtime block state transfer, failover reconstruction, and epoch transition.
 
 Handles both planned warm handoffs (zero folds lost: exact fp32 masters + Fleet Muon
 momentum + published ternary bank transferred and verified by SHA-256 digest) and

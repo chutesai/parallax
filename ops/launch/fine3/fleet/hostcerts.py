@@ -53,6 +53,8 @@ SCHEMA_V = 1
 HOSTS = "hosts"
 CC_DIR = "pki/control_client"
 CC_NAME = "control-client"
+ADMIN_NAME = "store-admin"
+ROLE_DIR = "roles"
 TLS_DIR = "tls"
 ORIGIN_NAME = "canon-origin"
 REPLICA_NAME = "canon-replica"
@@ -124,16 +126,18 @@ def _sans(addresses: list[str]) -> tuple[list[str], list[str]]:
 
 
 def _issue(out_dir: Path, *, file_name: str, common_name: str, role: str, pki: dict, ips: list[str], dns: list[str],
-           server: bool) -> dict:
+           server: bool, validity_seconds: int | None = None) -> dict:
     """One leaf under the run CA, written as ``<out_dir>/<file_name>.{crt,key}``; the certificate's own name says
     the host."""
     from mesh.runtime.backbone.tls import issue_run_cert
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    rg_hex = str(pki.get("run_genesis_digest_hex") or pki.get("run_genesis_id_hex") or "")
     got = issue_run_cert(out_dir, name=common_name, role=role,
-                         run_genesis_id=bytes.fromhex(str(pki["run_genesis_digest_hex"])),
+                         run_genesis_id=bytes.fromhex(rg_hex),
                          ca_cert_path=pki["ca_cert_path"], ca_key_path=pki["ca_key_path"],
-                         san_ips=ips, san_dns=dns, is_server=server, is_client=True)
+                         san_ips=ips, san_dns=dns, is_server=server, is_client=True,
+                         validity_seconds=validity_seconds)
     crt, key = out_dir / f"{file_name}.crt", out_dir / f"{file_name}.key"
     if Path(got["cert_path"]) != crt:
         os.replace(got["cert_path"], crt)
@@ -143,6 +147,64 @@ def _issue(out_dir: Path, *, file_name: str, common_name: str, role: str, pki: d
     except OSError:
         pass
     return dict(got, cert_path=str(crt), key_path=str(key), name=common_name)
+
+
+def issue_voter_tls(work: str | Path, index: int, *, addresses: list[str], valid_s: int | None = None) -> tuple[str, str]:
+    """Issue and atomically install a fresh TLS server/peer leaf for control-store voter ``index`` under the run CA.
+
+    etcd v3.5 automatically reloads ``--cert-file``/``--key-file`` and ``--peer-cert-file``/``--peer-key-file``
+    on new connections when replaced atomically on disk (zero voter restart needed).
+    """
+    w = Path(work)
+    pki = None
+    for info_name, key in (("cluster_info.json", "tls_pki"), ("prep_info.json", "pki")):
+        p = w / info_name
+        if p.is_file():
+            try:
+                doc = json.loads(p.read_text(encoding="utf-8"))
+                cand = doc.get(key)
+                if isinstance(cand, dict) and cand.get("ca_cert_path") and cand.get("ca_key_path"):
+                    pki = cand
+                    break
+            except (OSError, ValueError):
+                pass
+    if pki is None:
+        raise _refuse(f"{w}: missing cluster_info.json/prep_info.json with run CA paths")
+    existing = (pki.get("etcd_voters") or {}).get(str(int(index))) if isinstance(pki.get("etcd_voters"), dict) else None
+    if isinstance(existing, dict) and existing.get("cert_path") and existing.get("key_path"):
+        dst_crt = Path(str(existing["cert_path"]))
+        dst_key = Path(str(existing["key_path"]))
+    else:
+        dst_dir = w / "pki" / "etcd_voters"
+        dst_crt = dst_dir / f"v{int(index)}.crt"
+        dst_key = dst_dir / f"v{int(index)}.key"
+    dst_crt.parent.mkdir(parents=True, exist_ok=True)
+    ips, dns = _sans(list(addresses))
+    tmp_dir = dst_crt.parent / f".renew-v{int(index)}-{os.getpid()}"
+    try:
+        got = _issue(
+            tmp_dir,
+            file_name=f"v{int(index)}",
+            common_name=f"etcd-voter-{int(index)}",
+            role="etcd_voter",
+            pki=pki,
+            ips=ips,
+            dns=dns,
+            server=True,
+            validity_seconds=int(valid_s) if valid_s is not None else None,
+        )
+        # Write key first then cert atomically via os.replace so etcd sees a consistent pair.
+        tmp_key = dst_key.with_name(f".{dst_key.name}.{os.getpid()}.tmp")
+        tmp_crt = dst_crt.with_name(f".{dst_crt.name}.{os.getpid()}.tmp")
+        shutil.copyfile(got["key_path"], tmp_key)
+        os.chmod(tmp_key, 0o600)
+        shutil.copyfile(got["cert_path"], tmp_crt)
+        os.chmod(tmp_crt, 0o644)
+        os.replace(tmp_key, dst_key)
+        os.replace(tmp_crt, dst_crt)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return str(dst_crt), str(dst_key)
 
 
 def _copy_pair(src_dir: Path, dst_dir: Path, file_name: str) -> None:
@@ -234,6 +296,55 @@ def revoke_cert(work: str | Path, pki: dict, host: str, cert_path: str | Path, w
     return row
 
 
+def issue_store_admin(work: str | Path, pki: dict) -> dict:
+    """Issue the ceremony-only etcd root admin client certificate (``pki/control_client/store-admin.{crt,key}``).
+
+    Its CN (``mesh-store-root``) maps to etcd's ``root`` role when ``store_role_auth`` is sealed.
+    Never leaves the ceremony host (``NEVER_NAMES`` / ``CEREMONY_ONLY``).
+    """
+    from mesh.control import store_role_auth as SRA
+
+    base = Path(work) / CC_DIR
+    return _issue(
+        base,
+        file_name=ADMIN_NAME,
+        common_name=SRA.ROOT_USER,
+        role="store_admin",
+        pki=pki,
+        ips=["127.0.0.1"],
+        dns=["localhost"],
+        server=False,
+    )
+
+
+def issue_role_client(work: str | Path, pki: dict, *, host: str, role: str, is_self: bool = False) -> dict:
+    """Issue one per-host role-scoped control-store client certificate under ``pki/control_client/roles/<host>/``.
+
+    Used for roles that have no dedicated TLS leaf of their own (e.g. ``owner`` -> CN ``store-owner-<host>``).
+    When ``is_self`` is True (ceremony host), also installs the pair at ``pki/control_client/role-<role>.{crt,key}``.
+    """
+    if not _HOST.match(host):
+        raise _refuse(f"host name {host!r}")
+    r = str(role).strip()
+    if r not in ("owner", "home"):
+        raise _refuse(f"unsupported role client cert {role!r}")
+    rdir = Path(work) / CC_DIR / ROLE_DIR / host
+    fname = f"role-{r}"
+    got = _issue(
+        rdir,
+        file_name=fname,
+        common_name=f"store-{r}-{host}",
+        role=f"store_{r}",
+        pki=pki,
+        ips=["127.0.0.1"],
+        dns=["localhost"],
+        server=False,
+    )
+    if is_self:
+        _copy_pair(rdir, Path(work) / CC_DIR, fname)
+    return got
+
+
 def issue_control_clients(work: Path, pki: dict, spec: dict) -> dict:
     """``prepare``: this host's own client certificate at the standard path, every other host's under ``hosts/``.
     Returns the standard one (what ``prep_info.json`` records as ``pki.control_client``)."""
@@ -293,6 +404,8 @@ def install_pairs(host: str) -> list[tuple[str, str]]:
     out = []
     for ext in (".crt", ".key"):
         out.append((f"{CC_DIR}/{HOSTS}/{host}/{CC_NAME}{ext}", f"{CC_DIR}/{CC_NAME}{ext}"))
+        out.append((f"{CC_DIR}/{ROLE_DIR}/{host}/role-owner{ext}", f"{CC_DIR}/role-owner{ext}"))
+        out.append((f"{CC_DIR}/{ROLE_DIR}/{host}/role-home{ext}", f"{CC_DIR}/role-home{ext}"))
         out.append((f"{TLS_DIR}/{HOSTS}/{host}/{REPLICA_NAME}{ext}", f"{TLS_DIR}/{REPLICA_NAME}{ext}"))
     return out
 
@@ -441,12 +554,32 @@ def revoke_host(work: str | Path, name: str, certs: list[str] | None = None) -> 
     if not _HOST.match(name):
         raise _refuse(f"host name {name!r}")
     crt = (work / CC_DIR if name == rec.get("self") else work / CC_DIR / HOSTS / name) / f"{CC_NAME}.crt"
-    paths = ([crt] if crt.is_file() else []) + [Path(c) for c in certs or []]
+    role_crts = sorted((work / CC_DIR / ROLE_DIR / name).glob("role-*.crt")) if (work / CC_DIR / ROLE_DIR / name).is_dir() else []
+    paths = ([crt] if crt.is_file() else []) + role_crts + [Path(c) for c in certs or []]
+    paths = list(dict.fromkeys(p.resolve() for p in paths))
     if not paths:
         raise _refuse(f"no client certificate of a host named {name!r} in this tree and no --cert given")
     for p in paths:                      # every file is judged before anything is listed
         _run_leaf(pki, p)
     return [revoke_cert(work, pki, name, p, "host lost or retired") for p in paths]
+
+
+def issue_standby_cert(work: str | Path, name: str, addresses: list[str]) -> dict:
+    """Issue a store_voter TLS pair for the non-voting standby store member (e.g. standby-0) on the ceremony host
+    and record it under ``prep_info.json['pki']['etcd_voters'][name]`` so role_exec finds it like any voter."""
+    work = Path(work).resolve()
+    pki = _pki_of(work)
+    ips, dns = _sans(list(dict.fromkeys(a.strip() for a in addresses if a.strip())))
+    got = _issue(work / "pki" / "etcd_voters", file_name=name, common_name=name, role="store_voter", pki=pki,
+                 ips=ips, dns=dns, server=True)
+    prep_path = work / "prep_info.json"
+    if prep_path.is_file():
+        prep = json.loads(prep_path.read_text(encoding="utf-8"))
+        prep.setdefault("pki", {}).setdefault("etcd_voters", {})[name] = got
+        tmp = prep_path.with_name(prep_path.name + ".tmp")
+        tmp.write_text(json.dumps(prep, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, prep_path)
+    return got
 
 
 def spec_of_plan(plan: dict, addresses: dict[str, list[str]]) -> dict:
@@ -479,7 +612,15 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("install", help="on a host: put its own pairs at the standard paths")
     p.add_argument("--work-dir", required=True)
     p.add_argument("--host", required=True)
+    p = sub.add_parser("standby-cert", help="on the ceremony host: issue a store TLS pair for the standby store member")
+    p.add_argument("--work-dir", required=True)
+    p.add_argument("--name", default="standby-0")
+    p.add_argument("--addresses", required=True, help="comma separated private IP and standby DNS hostname")
     a = ap.parse_args(argv)
+    if a.cmd == "standby-cert":
+        got = issue_standby_cert(a.work_dir, a.name, [x for x in a.addresses.split(",") if x.strip()])
+        print("STANDBY_CERT_ISSUED " + json.dumps({"name": a.name, "cert_path": got["cert_path"], "key_path": got["key_path"]}, sort_keys=True))
+        return 0
     if a.cmd == "issue":
         got = issue_host(a.work_dir, a.host, [x for x in a.addresses.split(",") if x.strip()], a.corpus, replace=a.replace)
         gone = got.pop("revoked", None)

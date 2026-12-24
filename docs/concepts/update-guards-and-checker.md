@@ -27,9 +27,9 @@ A production launch also requires a calibration record for the shape under
 `legacy_trunk_home.guard_windows_live_only` is ALLOWED and sealed true by the production-shape template so
 fragment checkpoints store only live pending and disputed duplicate-assignment windows.
 
-Two further guard features live in the tree and stay **PROOF-ONLY** (refused in production): synchronous
-small-cohort screening (`update_guards.small_cohort_reference_*`) and data-span spot auditing
-(`update_guards.spot_data_span`, `update_guards.spot_audit_steps`, `update_guards.spot_continuation`).
+Production policy allows synchronous small-cohort screening (`update_guards.small_cohort_reference_*`)
+and `update_guards.spot_data_span`. The audit controls `update_guards.spot_audit_steps` and
+`update_guards.spot_continuation` remain **PROOF-ONLY**.
 
 ## The layers
 
@@ -108,8 +108,7 @@ The home writes requests into a spool directory (`--reference-spool`) and the re
 
 With a `spark` or `mlx` backend the worker starts and answers, the home leaves each check open, and nobody is
 struck. In a run on real GPU hardware layers 3 and 4 therefore catch nothing: an update that stays inside the
-bounds of layers 1 and 2 is merged. `update_guards.small_cohort_reference_*` is PROOF-ONLY until GPU
-reference backends exist and are calibrated on hardware rounds.
+bounds of layers 1 and 2 is merged. Use a supported reference backend for small-cohort screening.
 
 ## The recorded ledger
 

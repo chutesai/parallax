@@ -1,0 +1,128 @@
+{
+ "schema": "fine3-fleet-inventory:1",
+ "run_name": "fine3-pilot",
+ "shape": "fine3_p20_e96_k10_f7168",
+ "production": true,
+ "private_cidrs": [
+  "10.0.0.0/16"
+ ],
+ "mgmt_cidrs": [
+  "198.51.100.7/32"
+ ],
+ "validator_quorum": 3,
+ "paths": {
+  "owner_state_shared": "/mnt/mesh-owner-state"
+ },
+ "trunk_homes": 24,
+ "owner_slots": 32,
+ "voters_on_one_host": true,
+ "corpus": {
+  "replica_cache_gib": 2048,
+  "hot_window_blocks": 0
+ },
+ "operator_keys": {
+  "revocation_operator_pub": "<64 hex characters, or the path of the .pub file from your vault>",
+  "halt_resume_operator_pub": "<64 hex characters, or the path of the .pub file from your vault>"
+ },
+ "python": {
+  "mode": "uv"
+ },
+ "hosts": [
+  {
+   "name": "hosta",
+   "roles": [
+    "relay",
+    "validator",
+    "home",
+    "owner",
+    "dist",
+    "voter",
+    "gateway"
+   ],
+   "public_addr": "203.0.113.10",
+   "private_addr": "10.0.140.2",
+   "region": "asia-northeast1",
+   "arch": "x86_64",
+   "cores": 32,
+   "memory_gib": 125,
+   "data_dir": "/mnt/data/mesh",
+   "ssh": "ubuntu@203.0.113.10",
+   "relay_slots": 4,
+   "home_slots": 6,
+   "voter_slots": 3
+  },
+  {
+   "name": "hostb",
+   "roles": [
+    "relay",
+    "validator",
+    "home",
+    "owner",
+    "dist"
+   ],
+   "public_addr": "203.0.113.11",
+   "private_addr": "10.0.141.2",
+   "region": "europe-north1",
+   "arch": "x86_64",
+   "cores": 32,
+   "memory_gib": 125,
+   "data_dir": "/mnt/data/mesh",
+   "ssh": "ubuntu@203.0.113.11",
+   "relay_slots": 4,
+   "home_slots": 6
+  },
+  {
+   "name": "hostc",
+   "roles": [
+    "relay",
+    "validator",
+    "home",
+    "owner",
+    "dist",
+    "ceremony"
+   ],
+   "public_addr": "203.0.113.12",
+   "private_addr": "10.0.142.2",
+   "region": "us-west1",
+   "arch": "x86_64",
+   "cores": 32,
+   "memory_gib": 125,
+   "data_dir": "/mnt/data/mesh",
+   "ssh": "ubuntu@203.0.113.12",
+   "relay_slots": 4,
+   "home_slots": 6
+  },
+  {
+   "name": "hostd",
+   "roles": [
+    "relay",
+    "validator",
+    "home",
+    "owner",
+    "dist"
+   ],
+   "public_addr": "203.0.113.13",
+   "private_addr": "10.0.143.2",
+   "region": "asia-east2",
+   "arch": "x86_64",
+   "cores": 32,
+   "memory_gib": 125,
+   "data_dir": "/mnt/data/mesh",
+   "ssh": "ubuntu@203.0.113.13",
+   "relay_slots": 4,
+   "home_slots": 6
+  },
+  {
+   "name": "corpus",
+   "roles": [
+    "corpus-origin"
+   ],
+   "public_addr": "203.0.113.90",
+   "arch": "x86_64",
+   "cores": 16,
+   "data_dir": "/data/mesh",
+   "ssh": "ubuntu@203.0.113.90"
+  }
+ ],
+ "notes": "Replace the example addresses, management network, SSH targets and public keys before preflight. All three voters share one host."
+}

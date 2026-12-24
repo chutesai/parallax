@@ -881,6 +881,8 @@ class CanonCorpusStore:
                     self._cidx_cache.move_to_end(key)
                     entry.refs += 1
                     cpath_hit = entry.mm.path
+                    with self._metrics_lock:
+                        self.cidx_hits += 1
                     hit = True
             if hit:
                 self._cidx_disk.touch(cpath_hit)

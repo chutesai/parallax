@@ -1,4 +1,4 @@
-"""Deterministic capacity-class-aware expert block assignment planner (s56_own).
+"""Deterministic capacity-class-aware expert block assignment planner.
 
 Assigns logical expert blocks ``0..B-1`` across heterogeneous fleets of size
 ``N = 1..1,000`` (e.g. ``spark-gb10-128`` and ``m5max-128``):

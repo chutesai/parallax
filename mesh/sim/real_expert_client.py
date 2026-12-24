@@ -164,6 +164,7 @@ class RealExpertClient:
             "client": "real", "evidence_items": 0, "evidence_bytes": 0, "evidence_batches": 0, "deliver_errors": 0,
             "deliver_refused": {}, "last_accept_ts": 0.0, "sync_bytes": 0, "sync_calls": 0, "sync_items": 0,
             "versions_installed": 0, "boundaries": 0, "boundary_ms": [], "send_wait_s": [],
+            "installs_per_step": [],
         }
         self.code_hashes: dict[str, dict[str, str]] = {}
         self.routed: set[tuple[int, int]] = set()
@@ -175,12 +176,14 @@ class RealExpertClient:
         self.routed_only = os.environ.get("MESH_SIM_REAL_EXPERT_TRAIN_ROUTED_ONLY", "0") == "1"
         self._last_boundary = 0.0
         self._captured_at: dict[str, float] = {}
+        _elc = ((ro.get("legacy_trunk_home") or {}).get("expert_lane_config") or {}) if isinstance(ro, dict) else {}
         self.adapter = attach_legacy_expert_adapter(
             target, run_object=ro, composer_id=self.cid, node_id=int(learner.telemetry.node_id),
             world_size=self.cid + 1,
             controller_config=FederatedReLoRAControllerConfig(
                 evidence_bytes_per_step=64 << 20, state_bytes_per_step=64 << 20, activation_delay_steps=1,
                 max_publish_workers=2,
+                max_prepare_pending=int(_elc.get("max_prepare_pending", 2)),
             ),
             start=False,
             learner_proof_provider=client.proof, learner_seed=self.seed, learner_participant_id=self.pid,
@@ -290,10 +293,20 @@ class RealExpertClient:
         for k in self.adapter.controller._pending_keys:
             if str(k.wire_key) not in pending_before:
                 self._captured_at.setdefault(str(k.wire_key), now)
+        prev_inst = int(self.stats["versions_installed"])
         self._note_versions()
         st = self.stats
         st["boundaries"] += 1
-        st["boundary_ms"] = st["boundary_ms"][-255:] + [round((time.perf_counter() - t0) * 1000.0, 2)]
+        b_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        st["boundary_ms"] = st["boundary_ms"][-255:] + [b_ms]
+        v1_plus = sum(
+            1 for rt in self.runtimes for e in range(int(rt.n_experts)) if int(rt.base_versions[e]) > 0
+        )
+        delta_inst = int(st["versions_installed"]) - prev_inst
+        st["installs_per_step"] = st["installs_per_step"][-127:] + [{
+            "step": int(self.step), "ts": round(time.time(), 3),
+            "installed": delta_inst, "experts_v1_plus": int(v1_plus), "boundary_ms": b_ms,
+        }]
 
     def _note_versions(self) -> None:
         import torch

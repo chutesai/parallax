@@ -2577,6 +2577,9 @@ class ValidatorSignerHTTPServer(_BoundedThreadingHTTPServer):
             # Only in a run that seals validator rotation (the signer then holds a link signer), and never
             # on the revocation listener; otherwise the path does not exist: 404 at the headers, no body read.
             return "sign" if (getattr(self.signer, "link_signer", None) is not None and self.role != "revocation") else None
+        if method == "POST" and path == HEAD_SIGNER_PATH:
+            from mesh.control import head_signer_order as _HSO
+            return "sign" if (_HSO.gate(getattr(self.signer, "ro", None)) and self.role != "revocation") else None
         if method == "POST" and path.startswith("/v1/content-key/"):
             # sealed transport_security.content_keys only (signer.content_keys is None without it: 404 as before)
             _ck = getattr(self.signer, "content_keys", None)
@@ -2607,6 +2610,7 @@ class ValidatorSignerHTTPServer(_BoundedThreadingHTTPServer):
 # else the caller brought is read; it is not a coordinator call and carries no coordinator signature.
 VALIDATOR_SET_PATH = "/sign-validator-set"
 VALIDATOR_SET_MAX_BODY = 4 * 1024 * 1024
+HEAD_SIGNER_PATH = "/sign-head-signer"
 
 
 class _ValidatorSignerHandler(http.server.BaseHTTPRequestHandler):
@@ -2678,6 +2682,33 @@ class _ValidatorSignerHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "error": f"bad_request: {type(exc).__name__}"})
                 return
             self._send_json(200, answer)
+            return
+        if self.path == HEAD_SIGNER_PATH:
+            from mesh.control import head_signer_order as _HSO
+            if not _HSO.gate(signer.ro) or length > VALIDATOR_SET_MAX_BODY:
+                self._send_json(404 if not _HSO.gate(signer.ro) else 400, {"ok": False, "error": "not_found"})
+                return
+            try:
+                doc = json.loads(raw_body.decode("utf-8"))
+                body_bytes = base64.b64decode(str(doc["order_body_cbor_b64"]))
+                order_body = _HSO.HEAD_SIGNER_ORDER_SCHEMA.decode(body_bytes)
+                op_raw = doc.get("operator") or {}
+                op_sig = {
+                    "pubkey": bytes.fromhex(str(op_raw["pubkey_hex"])),
+                    "sig": bytes.fromhex(str(op_raw["sig_hex"])),
+                }
+                root_pub = bytes(getattr(signer, "root_pubkey", b"") or b"")
+                _HSO.verify_order_operator_sig(order_body, op_sig, run_object=signer.ro, root_pubkey=root_pub)
+                sig = _HSO.sign_order_validator(order_body, signer._seed)
+            except DynError as exc:
+                with signer._lock:
+                    signer._refused += 1
+                self._send_json(403, {"ok": False, "status": exc.status.name, "error": str(exc)})
+                return
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(400, {"ok": False, "error": f"bad_request: {type(exc).__name__}"})
+                return
+            self._send_json(200, {"ok": True, "validator_id": signer.validator_id, "sig_hex": sig.hex()})
             return
         try:
             now_ms = int(signer.clock())

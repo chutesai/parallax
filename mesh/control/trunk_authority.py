@@ -113,6 +113,7 @@ _OPTIONAL_CONFIG_KEYS = frozenset({
     "checkpoint_every_seconds",
     "checkpoint_min_free_gib",
     "checkpoint_keep_count",
+    "checkpoint_free",
     "expert_lane_config",
     "accum_rows",
     "microbatch_rows",
@@ -698,6 +699,20 @@ def validate(run: dict, *, allow_legacy_unmarked: bool = False) -> dict:
     if "checkpoint_keep_count" in cfg:
         # how many completed local checkpoints a learner keeps (absent: two, as before the key existed)
         _check_positive_int(cfg["checkpoint_keep_count"], "checkpoint_keep_count", max_value=8)
+    if "checkpoint_free" in cfg:
+        _check_bool(cfg["checkpoint_free"], "checkpoint_free")
+        if cfg["checkpoint_free"] is True:
+            for ck_key in (
+                "checkpoint_every_steps",
+                "checkpoint_every_tokens",
+                "checkpoint_every_seconds",
+                "checkpoint_min_free_gib",
+                "checkpoint_keep_count",
+            ):
+                if int(cfg.get(ck_key, 0) or 0) != 0:
+                    raise _reject(
+                        f"legacy_trunk_home.checkpoint_free=True forbids nonzero {ck_key} (got {cfg.get(ck_key)!r})"
+                    )
     if "accum_rows" in cfg:
         _check_positive_int(cfg["accum_rows"], "accum_rows", max_value=256)
     if "microbatch_rows" in cfg:
@@ -880,6 +895,7 @@ def lambda_profile_policy(
     checkpoint_every_seconds: int = 0,
     checkpoint_min_free_gib: int = 0,
     checkpoint_keep_count: int = 0,
+    checkpoint_free: bool = False,
     run_epoch: int = 0,
     expert_profile: str | None = None,
     outage: dict | None = None,
@@ -954,16 +970,28 @@ def lambda_profile_policy(
         policy["home_pubkeys"] = {str(k): str(v) for k, v in home_pubkeys.items()}
     if genesis_sha256:
         policy["genesis_sha256"] = str(genesis_sha256)
-    if checkpoint_every_steps:
-        policy["checkpoint_every_steps"] = int(checkpoint_every_steps)
-    if checkpoint_every_tokens:
-        policy["checkpoint_every_tokens"] = int(checkpoint_every_tokens)
-    if checkpoint_every_seconds:
-        policy["checkpoint_every_seconds"] = int(checkpoint_every_seconds)
-    if checkpoint_min_free_gib:
-        policy["checkpoint_min_free_gib"] = int(checkpoint_min_free_gib)
-    if checkpoint_keep_count:
-        policy["checkpoint_keep_count"] = int(checkpoint_keep_count)
+    if checkpoint_free:
+        for ck_name, ck_val in (
+            ("checkpoint_every_steps", checkpoint_every_steps),
+            ("checkpoint_every_tokens", checkpoint_every_tokens),
+            ("checkpoint_every_seconds", checkpoint_every_seconds),
+            ("checkpoint_min_free_gib", checkpoint_min_free_gib),
+            ("checkpoint_keep_count", checkpoint_keep_count),
+        ):
+            if int(ck_val or 0) != 0:
+                raise ValueError(f"checkpoint_free=True forbids nonzero {ck_name}={ck_val!r}")
+        policy["checkpoint_free"] = True
+    else:
+        if checkpoint_every_steps:
+            policy["checkpoint_every_steps"] = int(checkpoint_every_steps)
+        if checkpoint_every_tokens:
+            policy["checkpoint_every_tokens"] = int(checkpoint_every_tokens)
+        if checkpoint_every_seconds:
+            policy["checkpoint_every_seconds"] = int(checkpoint_every_seconds)
+        if checkpoint_min_free_gib:
+            policy["checkpoint_min_free_gib"] = int(checkpoint_min_free_gib)
+        if checkpoint_keep_count:
+            policy["checkpoint_keep_count"] = int(checkpoint_keep_count)
     if outage:
         policy["outage"] = dict(outage)
     if expert_lane:
@@ -979,6 +1007,14 @@ def lambda_profile_policy(
         else:
             policy["expert_lane_config"] = signed_expert_lane_config()
     return policy
+
+
+def is_checkpoint_free(run: Mapping[str, Any] | None) -> bool:
+    """True when the sealed run object selects checkpoint-free learners (no local training checkpoints)."""
+    if not isinstance(run, Mapping):
+        return False
+    lth = run.get("legacy_trunk_home")
+    return isinstance(lth, Mapping) and lth.get("checkpoint_free") is True
 
 
 def optional(run: dict, *, allow_legacy_unmarked: bool = False) -> dict | None:

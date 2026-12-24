@@ -22,6 +22,7 @@ import base64
 import http.client
 import json
 import logging
+import os
 import socket
 import threading
 import codecs
@@ -257,6 +258,16 @@ class EtcdControlStore:
         self._verified_at: dict[str, float] = {}
         self._quarantined: set[str] = set()
         self._active_sockets = {}
+        # Native etcd v3 gRPC mTLS pool (activated automatically when etcd RBAC rejects HTTP gateway CN certs).
+        self._use_grpc: bool = False
+        self._grpc_pool = None
+        self._tls_paths: tuple[str, str, str] | None = getattr(self._ssl_context, "_mesh_tls_paths", None)
+        if self._tls_paths is None and any(str(ep).startswith("https://") for ep in self.endpoints):
+            self._tls_paths = (
+                os.environ.get("MESH_ETCD_TLS_CA", "").strip(),
+                os.environ.get("MESH_ETCD_TLS_CERT", "").strip(),
+                os.environ.get("MESH_ETCD_TLS_KEY", "").strip(),
+            )
         # The endpoint the last watch of this store was opened on (None: none yet, the first of the list).
         self._watch_endpoint: str | None = None
 
@@ -420,15 +431,107 @@ class EtcdControlStore:
         try:
             self._post("/v3/kv/range", {"key": _b64("\x00"), "count_only": True}, mutating=False,
                        endpoints=[ep], timeout=timeout, deadline=deadline)
-        except (StoreUnavailable, StoreError):
+        except StoreError as exc:
+            if exc.code == 7:
+                # Under role-based etcd RBAC, roles hold exact-key read on "__probe__" instead of "\x00".
+                try:
+                    self._post("/v3/kv/range", {"key": _b64("__probe__"), "count_only": True}, mutating=False,
+                               endpoints=[ep], timeout=timeout, deadline=deadline)
+                except (StoreUnavailable, StoreError):
+                    return False
+            else:
+                return False
+        except StoreUnavailable:
             return False
         return ep in self._verified
+
+    def _get_grpc_pool(self):
+        with self._lock:
+            if self._grpc_pool is None:
+                from mesh.control.etcd_grpc import GrpcPool
+                self._grpc_pool = GrpcPool(self._tls_paths)
+            return self._grpc_pool
+
+    def _post_grpc(self, path: str, body: dict, *, mutating: bool, endpoints: Sequence[str] | None = None,
+                   timeout: float | None = None, deadline: float | None = None) -> dict:
+        import grpc
+
+        scoped = getattr(self._local, "deadline", None)
+        cancelled = getattr(self._local, 'cancelled', None)
+        if cancelled is not None and cancelled.is_set():
+            raise StoreUnavailable('request cancelled before dispatch')
+        if scoped is not None:
+            deadline = scoped if deadline is None else min(scoped, deadline)
+        pool = self._get_grpc_pool()
+        errors: list[str] = []
+        conns = self._conns()
+        for ep in list(endpoints if endpoints is not None else self.endpoints):
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    errors.append(f"{ep}: deadline reached before send")
+                    break
+                timeout = remaining
+            if ep in self._quarantined:
+                errors.append(f"{ep}: quarantined (foreign cluster)")
+                continue
+            if mutating and not self._verify_endpoint(ep, conns, timeout, deadline):
+                if deadline is not None:
+                    timeout = max(0.001, deadline - time.monotonic())
+                errors.append(f"{ep}: cluster identity not verified")
+                continue
+            call_to = timeout or self.timeout
+            if self.attempt_timeout is not None and not mutating:
+                call_to = min(call_to, self.attempt_timeout)
+            try:
+                self._count(path)
+                result = pool.call(ep, path, body, timeout=max(0.05, float(call_to)))
+            except grpc.RpcError as exc:
+                code_obj = exc.code()
+                code_num = int(code_obj.value[0]) if hasattr(code_obj, "value") and isinstance(code_obj.value, tuple) else None
+                detail = exc.details() or str(exc)
+                if code_num in _DEFINITE_CODES:
+                    if code_num == 11 and "compacted" in detail.lower():
+                        raise Compacted(0) from None
+                    raise StoreError(f"{path}: {detail}", code_num) from None
+                pool.drop(ep)
+                if mutating:
+                    raise AmbiguousCommit(f"{ep}{path}: gRPC {code_obj}: {detail}") from None
+                errors.append(f"{ep}: gRPC {code_obj}: {detail}")
+                continue
+            except Exception as exc:
+                pool.drop(ep)
+                if mutating:
+                    raise AmbiguousCommit(f"{ep}{path}: {exc}") from None
+                errors.append(f"{ep}: {exc}")
+                continue
+            cid = self._cluster_of(result)
+            if not self._accept_cluster(ep, cid):
+                pool.drop(ep)
+                if mutating:
+                    raise AmbiguousCommit(f"{ep}{path}: reply from a foreign or unidentified etcd cluster")
+                errors.append(f"{ep}: foreign or unidentified cluster")
+                continue
+            try:
+                self._validate_reply(path, body, result)
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                pool.drop(ep)
+                if mutating:
+                    raise AmbiguousCommit(f'{ep}{path}: malformed reply: {exc}') from None
+                errors.append(f'{ep}: malformed reply')
+                continue
+            self.last_reply_monotonic = time.monotonic()
+            return result
+        raise mark_read_deadline(StoreUnavailable("; ".join(errors) or "no endpoints"),
+                                 mutating=mutating, errors=errors)
 
     def _post(self, path: str, body: dict, *, mutating: bool, endpoints: Sequence[str] | None = None,
               timeout: float | None = None, deadline: float | None = None) -> dict:
         """``deadline`` (monotonic seconds) bounds the WHOLE call: verification, connect, send and reply."""
         if mutating and getattr(self._local, 'read_only', False):
             raise StoreError('control mutation attempted by a read-only request')
+        if self._use_grpc:
+            return self._post_grpc(path, body, mutating=mutating, endpoints=endpoints, timeout=timeout, deadline=deadline)
         scoped = getattr(self._local, "deadline", None)
         cancelled = getattr(self._local, 'cancelled', None)
         if cancelled is not None and cancelled.is_set():
@@ -552,6 +655,11 @@ class EtcdControlStore:
                     self._active_sockets.pop(threading.get_ident(), None)
                 if watchdog is not None:
                     watchdog.cancel()
+            if resp.status == 400 and b"CommonName of client" in data:
+                conn.close()
+                conns.pop(ep, None)
+                self._use_grpc = True
+                return self._post_grpc(path, body, mutating=mutating, endpoints=endpoints, timeout=timeout, deadline=deadline)
             try:
                 result = json.loads(data) if data else {}
                 if not isinstance(result, dict) or ('result' in result and not isinstance(result['result'], dict)):
@@ -937,6 +1045,9 @@ class EtcdControlStore:
         for conn in self._conns().values():
             conn.close()
         self._conns().clear()
+        pool = self._grpc_pool
+        if pool is not None:
+            pool.close_all()
 
 
 def follow_members_if_sealed(store, run_object, *, interval_s: float = 10.0):
@@ -978,9 +1089,17 @@ class Watch:
         self._conn: http.client.HTTPConnection | None = None
         self._closed = False
         self._sock = None
+        self._grpc_stop = threading.Event()
+        self._grpc_call = None
 
     def close(self) -> None:
         self._closed = True
+        self._grpc_stop.set()
+        if self._grpc_call is not None:
+            try:
+                self._grpc_call.cancel()
+            except Exception:
+                pass
         self._close_stream()
 
     def _close_stream(self) -> None:
@@ -992,10 +1111,85 @@ class Watch:
                 pass
             self._conn.close()
 
+    def _iter_grpc(self, req: dict) -> Iterator[WatchBatch]:
+        import grpc
+
+        pool = self.store._get_grpc_pool()
+        passed_over: list[str] = []
+        try:
+            for attempt, endpoint in enumerate(self.candidates):
+                if self._closed:
+                    break
+                self.endpoint = endpoint
+                frames = 0
+                try:
+                    self.store._verified.discard(self.endpoint)
+                    self._grpc_stop.clear()
+                    call_obj, resp_iter = pool.watch_stream(endpoint, req, stop_event=self._grpc_stop)
+                    self._grpc_call = call_obj
+                    for res in resp_iter:
+                        if self._closed:
+                            break
+                        if not self.store._accept_cluster(self.endpoint, self.store._cluster_of(res)):
+                            raise StoreUnavailable('watch reply from a foreign or unidentified cluster')
+                        frames += 1
+                        if frames == 1 and len(self.candidates) > 1:
+                            self.store._watch_opened(self.endpoint, self.prefix, passed_over)
+                        if int(res.get("compact_revision", 0) or 0):
+                            raise Compacted(int(res["compact_revision"]))
+                        if res.get("canceled"):
+                            raise StoreError(f"watch canceled: {res.get('cancel_reason', '')}")
+                        events = res.get("events") or []
+                        if not events:
+                            continue
+                        by_rev: dict[int, list[WatchEvent]] = {}
+                        for ev in events:
+                            row = _row(ev["kv"])
+                            prev = _row(ev["prev_kv"]) if ev.get("prev_kv") else None
+                            by_rev.setdefault(row.mod_revision, []).append(
+                                WatchEvent(ev.get("type", "PUT"), row, prev))
+                        for rev in sorted(by_rev):
+                            yield WatchBatch(rev, by_rev[rev])
+                except (Compacted, StoreError):
+                    raise
+                except grpc.RpcError as exc:
+                    pool.drop(endpoint)
+                    if not self._closed:
+                        code_obj = exc.code()
+                        code_num = int(code_obj.value[0]) if hasattr(code_obj, "value") and isinstance(code_obj.value, tuple) else None
+                        detail = exc.details() or str(exc)
+                        if code_num in _DEFINITE_CODES:
+                            raise StoreError(f"/v3/watch: {detail}", code_num) from None
+                        if frames == 0 and attempt + 1 < len(self.candidates):
+                            passed_over.append(endpoint)
+                            continue
+                        self.error = StoreUnavailable(f"gRPC watch {code_obj}: {detail}")
+                except Exception as exc:
+                    if not self._closed:
+                        if frames == 0 and attempt + 1 < len(self.candidates):
+                            passed_over.append(endpoint)
+                            continue
+                        self.error = exc
+                finally:
+                    self._grpc_stop.set()
+                    if self._grpc_call is not None:
+                        try:
+                            self._grpc_call.cancel()
+                        except Exception:
+                            pass
+                        self._grpc_call = None
+                break
+        except BaseException as exc:
+            self.error = exc
+            raise
+
     def __iter__(self) -> Iterator[WatchBatch]:
         req = {"create_request": {"key": _b64(self.prefix), "range_end": _b64(prefix_end(self.prefix.encode())),
                                   "start_revision": str(self.start_revision), "prev_kv": self.prev_kv,
                                   "progress_notify": True}}
+        if self.store._use_grpc:
+            yield from self._iter_grpc(req)
+            return
         passed_over: list[str] = []
         try:
             for attempt, endpoint in enumerate(self.candidates):
@@ -1029,6 +1223,11 @@ class Watch:
                     self._conn.request("POST", url.path.rstrip("/") + "/v3/watch", json.dumps(req).encode(),
                                        {"Content-Type": "application/json"})
                     resp = self._conn.getresponse()
+                    if resp.status == 400 and b"CommonName of client" in resp.read():
+                        self._close_stream()
+                        self.store._use_grpc = True
+                        yield from self._iter_grpc(req)
+                        return
                     if resp.status != 200:
                         raise StoreError('watch HTTP status '+str(resp.status))
                     decoder = json.JSONDecoder()

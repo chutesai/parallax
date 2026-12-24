@@ -183,6 +183,7 @@ _OPTIONAL_KEYS = frozenset({
     "activation_delay_steps",
     "publish_deadline_steps",
     "max_publish_workers",
+    "max_prepare_pending",
 })
 _ALL_KEYS = _REQUIRED_KEYS | _OPTIONAL_KEYS
 
@@ -226,6 +227,7 @@ def scale_1k_expert_lane_config(
     evidence_semantics: str = "absolute",
     evidence_error_feedback: bool = False,
     ternary_hysteresis: float | None = None,
+    max_prepare_pending: int | None = None,
 ) -> dict[str, Any]:
     """Return a validated 1k-fleet ``expert_lane_config`` profile (W8).
 
@@ -296,6 +298,8 @@ def scale_1k_expert_lane_config(
             raise ValueError("owner_host_fold_lean needs owner_host_slots (the lean fold is the owner slots')")
         env["MESH_EVL_OWNER_HOST_FOLD_LEAN"] = "1"
     cfg["env"] = env
+    if max_prepare_pending is not None:
+        cfg["max_prepare_pending"] = int(max_prepare_pending)
     return validate_expert_lane_config(cfg)
 
 
@@ -340,6 +344,7 @@ def validate_expert_lane_config(cfg: Any) -> dict[str, Any]:
         ("activation_delay_steps", 4096),
         ("publish_deadline_steps", 100_000),
         ("max_publish_workers", 32),
+        ("max_prepare_pending", 256),
     ):
         if ikey in cfg:
             val = cfg[ikey]

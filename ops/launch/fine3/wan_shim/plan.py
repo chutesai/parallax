@@ -15,8 +15,8 @@ namespace) with its own hosts file, its peers are named ``v<i>.wan``, and the na
 site resolves to that voter's site address, where the proxy listens on the peer's port.
 
 ASSUMPTIONS (not measured here):
-  * round trip times between regions, ms: Relay_a-Relay_d 90, Relay_a-Hong Kong 50, Relay_a-Relay_c 230,
-    Relay_d-Relay_c 160, Relay_d-Hong Kong 140, Relay_c-Hong Kong 190; symmetric, half each way;
+  * round trip times between regions, ms: hosta-hostc 90, hosta-Hong Kong 50, hosta-hostb 230,
+    hostc-hostb 160, hostc-Hong Kong 140, hostb-Hong Kong 190; symmetric, half each way;
     jitter 2 ms per chunk on trusted links;
   * a learner worker's round trip to EVERY trusted endpoint is one value drawn once per worker process,
     uniform in 30 to 150 ms (seeded), jitter 10 ms: the distance of a learner to a relay in another
@@ -24,9 +24,9 @@ ASSUMPTIONS (not measured here):
   * no loss, no bandwidth limit, no reordering.
 
 Spec (``--wan-regions``), items separated by ``;``:
-    voters=relay_a,hongkong,relay_d      one region per control store voter (3 or 5 voters); default: the
+    voters=hosta,hostd,hostc      one region per control store voter (3 or 5 voters); default: the
                                       regions of h0, h1, h2
-    hosts=relay_a,hongkong,relay_d,relay_c   region of h0..h3 (default as shown)
+    hosts=hosta,hostd,hostc,hostb   region of h0..h3 (default as shown)
     learner_rtt_ms=30-150   edge_rtt_ms=90   jitter_ms=2   learner_jitter_ms=10
     scale=1.0               multiplies every delay (0 = proxies in the path, no delay: the control run)
     relay_hosts=stripe      stripe: relay i (with its home) on host i mod 4; block: the first quarter of the relays
@@ -38,7 +38,7 @@ Spec (``--wan-regions``), items separated by ``;``:
                             host core sets are given (0, the default: none)
     leader=0                after the voters are ready, hand the control store's leadership to this voter once
                             (absent: whichever voter won the first election keeps it)
-    rtt=relay_a-relay_d:90,... overrides single pairs
+    rtt=hosta-hostc:90,... overrides single pairs
     learner_loss_pct=0      loss on every learner worker's links, modelled as stalls (delay_proxy.py has the model)
     capped_share=0          this share of the learner workers (drawn per worker, seeded) has a home uplink:
     capped_up_kbps=20000    one rate limit per direction shared by ALL the worker's links (its 16 or 32 simulated
@@ -66,18 +66,18 @@ from pathlib import Path
 from typing import Any, Sequence
 
 HERE = Path(__file__).resolve().parent
-REGIONS = ("relay_a", "hongkong", "relay_d", "relay_c")
+REGIONS = ("hosta", "hostd", "hostc", "hostb")
 DEFAULT_RTT_MS = {
-    frozenset(("relay_a", "relay_d")): 90.0, frozenset(("relay_a", "hongkong")): 50.0,
-    frozenset(("relay_a", "relay_c")): 230.0, frozenset(("relay_d", "relay_c")): 160.0,
-    frozenset(("relay_d", "hongkong")): 140.0, frozenset(("relay_c", "hongkong")): 190.0,
+    frozenset(("hosta", "hostc")): 90.0, frozenset(("hosta", "hostd")): 50.0,
+    frozenset(("hosta", "hostb")): 230.0, frozenset(("hostc", "hostb")): 160.0,
+    frozenset(("hostc", "hostd")): 140.0, frozenset(("hostb", "hostd")): 190.0,
 }
 # ASSUMED round trips (ms) from places without a trusted host to the four regions; not measured.
 LEARNER_PLACES: dict[str, dict[str, float]] = {
-    "saopaulo": {"relay_d": 180.0, "relay_c": 230.0, "relay_a": 270.0, "hongkong": 310.0},
-    "johannesburg": {"relay_c": 180.0, "hongkong": 280.0, "relay_d": 290.0, "relay_a": 350.0},
-    "mumbai": {"hongkong": 90.0, "relay_a": 120.0, "relay_c": 150.0, "relay_d": 220.0},
-    "sydney": {"relay_a": 110.0, "hongkong": 130.0, "relay_d": 140.0, "relay_c": 300.0},
+    "saopaulo": {"hostc": 180.0, "hostb": 230.0, "hosta": 270.0, "hostd": 310.0},
+    "johannesburg": {"hostb": 180.0, "hostd": 280.0, "hostc": 290.0, "hosta": 350.0},
+    "mumbai": {"hostd": 90.0, "hosta": 120.0, "hostb": 150.0, "hostc": 220.0},
+    "sydney": {"hosta": 110.0, "hostd": 130.0, "hostc": 140.0, "hostb": 300.0},
 }
 LISTEN_PORT_BASE = 61000      # above the kernel's ephemeral range and the simulator's own port range
 REAL_HOST = "127.0.0.1"

@@ -176,13 +176,24 @@ def library_path() -> Path:
     return Path(_cbor_native.__file__).with_name(LIBRARY)
 
 
-def _install_native_encoder(block: Mapping) -> str:
-    """Returns what this process encodes with now: 'native', 'native (already)' or 'pure'."""
+def _install_native_encoder(block: Mapping, *, require_digest: bool = False) -> str:
+    """Returns what this process encodes with now: 'native', 'native (already)' or 'pure'.
+
+    When ``require_digest`` is True (production runs), refuses to load without a sealed
+    ``native_encoder_sha256``. Always refuses symlinks and mismatched SHA-256 digests.
+    """
     from mesh.wire import _cbor_native, cbor
     if cbor._native_container_encode is not None:
         return "native (already)"
     path = library_path()
     want = block.get("native_encoder_sha256")
+    if require_digest and not want:
+        log.error("RELAY_CAPACITY native_encoder: sealed without native_encoder_sha256 in production; "
+                  "refusing unpinned library (the pure encoder stays)")
+        return "pure"
+    if path.is_symlink():
+        log.error("RELAY_CAPACITY native_encoder: %s is a symlink; refusing to load (the pure encoder stays)", path)
+        return "pure"
     if want is not None:
         try:
             have = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -209,8 +220,9 @@ def activate(run_object) -> dict | None:
     if block is None:
         return None
     applied = {}
+    is_prod = isinstance(run_object, Mapping) and not bool(run_object.get("proof_run"))
     if block.get("native_encoder") is True:
-        applied["native_encoder"] = _install_native_encoder(block)
+        applied["native_encoder"] = _install_native_encoder(block, require_digest=is_prod)
     if block.get("store_deadline_watch") is True:
         applied["store_deadline_watch"] = _install_store_deadline_watch()
     if "forward_close_grace_ms" in block:

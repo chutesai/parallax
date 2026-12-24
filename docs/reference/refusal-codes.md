@@ -112,7 +112,7 @@ Defined in [mesh/node_supervisor/status_codes.py](../../mesh/node_supervisor/sta
 
 ## Refusal and retry tokens
 
-264 tokens.
+270 tokens.
 
 | Token | Files |
 | --- | --- |
@@ -126,18 +126,18 @@ Defined in [mesh/node_supervisor/status_codes.py](../../mesh/node_supervisor/sta
 | `REFUSED_ACCEPTANCE_EVIDENCE_REQUIRED` | [production_launch.py](../../ops/launch/fine3/production_launch.py) |
 | `REFUSED_ACCUM_ROWS_MISMATCH` | [production_launch.py](../../ops/launch/fine3/production_launch.py) |
 | `REFUSED_ADDRESS` | [launch_common.py](../../ops/launch/fine3/launch_common.py) |
-| `REFUSED_ADMISSION` | [learner_join.py](../../ops/launch/fine3/learner_join.py) |
+| `REFUSED_ADMISSION` | [learner_tool.py](../../ops/launch/fine3/fleet/volunteer/learner_tool.py), [learner_join.py](../../ops/launch/fine3/learner_join.py) |
 | `REFUSED_ADMISSION_TLS` | [open_admission_cli.py](../../mesh/control/open_admission_cli.py) |
 | `REFUSED_ALREADY_RUNNING` | [prodshape_ctl.py](../../ops/launch/fine3/prodshape_ctl.py) |
 | `REFUSED_ATTEMPT` | [schema.py](../../mesh/control/schema.py), [cpu_handoff_source.py](../../mesh/control/services/cpu_handoff_source.py), [placement.py](../../mesh/control/services/placement.py) and 22 more |
 | `REFUSED_ATTESTATION` | [client.py](../../mesh/participant/attest/client.py) |
-| `REFUSED_AUTH` | [attestation.py](../../mesh/control/attestation.py), [attestation_service.py](../../mesh/control/attestation_service.py), [blackout_resume.py](../../mesh/control/blackout_resume.py) and 222 more |
+| `REFUSED_AUTH` | [attestation.py](../../mesh/control/attestation.py), [attestation_service.py](../../mesh/control/attestation_service.py), [blackout_resume.py](../../mesh/control/blackout_resume.py) and 224 more |
 | `REFUSED_BAD_SIGNATURE` | [halt_resume.py](../../mesh/runtime/trunk_syncer/halt_resume.py), [operator_pause.py](../../mesh/runtime/trunk_syncer/operator_pause.py) |
 | `REFUSED_BINARY_TOO_OLD` | [production_policy.py](../../mesh/control/production_policy.py), [sidecar.py](../../mesh/runtime/backbone/dyn_relay/sidecar.py), [launch_common.py](../../ops/launch/fine3/launch_common.py) |
-| `REFUSED_BINDING` | [checkpoint.py](../../mesh/backends/spark_gb10/checkpoint.py), [export_transport.py](../../mesh/backends/spark_gb10/export_transport.py), [numerics.py](../../mesh/backends/spark_gb10/numerics.py) and 409 more |
+| `REFUSED_BINDING` | [checkpoint.py](../../mesh/backends/spark_gb10/checkpoint.py), [export_transport.py](../../mesh/backends/spark_gb10/export_transport.py), [numerics.py](../../mesh/backends/spark_gb10/numerics.py) and 411 more |
 | `REFUSED_BLACKOUT_RESUME` | [production_launch.py](../../ops/launch/fine3/production_launch.py) |
 | `REFUSED_BOOTSTRAP_INCOMPLETE` | [bootstrap.py](../../ops/launch/fine3/fleet/bootstrap.py) |
-| `REFUSED_BUNDLE` | [learner_join.py](../../ops/launch/fine3/learner_join.py) |
+| `REFUSED_BUNDLE` | [learner_tool.py](../../ops/launch/fine3/fleet/volunteer/learner_tool.py), [learner_join.py](../../ops/launch/fine3/learner_join.py) |
 | `REFUSED_CANON_FILE_ROOTS_MISMATCH` | [production_launch.py](../../ops/launch/fine3/production_launch.py) |
 | `REFUSED_CANON_FILE_ROOTS_MISSING` | [production_launch.py](../../ops/launch/fine3/production_launch.py) |
 | `REFUSED_CANON_FILE_ROOTS_SOURCE_MISSING` | [production_launch.py](../../ops/launch/fine3/production_launch.py) |
@@ -152,7 +152,7 @@ Defined in [mesh/node_supervisor/status_codes.py](../../mesh/node_supervisor/sta
 | `REFUSED_CANON_MIX_WITH_PRESEALED_MANIFEST` | [launch_common.py](../../ops/launch/fine3/launch_common.py), [production_launch.py](../../ops/launch/fine3/production_launch.py) |
 | `REFUSED_CANON_ROOT_MISSING` | [production_launch.py](../../ops/launch/fine3/production_launch.py) |
 | `REFUSED_CANON_SCHEDULE_EXCEEDS_STAGE_TOKENS` | [production_launch.py](../../ops/launch/fine3/production_launch.py) |
-| `REFUSED_CAPACITY` | [capability_pages.py](../../mesh/control/capability_pages.py), [members.py](../../mesh/control/members.py), [native_capability_policy.py](../../mesh/control/native_capability_policy.py) and 74 more |
+| `REFUSED_CAPACITY` | [capability_pages.py](../../mesh/control/capability_pages.py), [members.py](../../mesh/control/members.py), [native_capability_policy.py](../../mesh/control/native_capability_policy.py) and 75 more |
 | `REFUSED_CEREMONY_HOST_LOST` | [fleetctl.py](../../ops/launch/fine3/fleet/fleetctl.py) |
 | `REFUSED_CEREMONY_VALUE` | [fleetctl.py](../../ops/launch/fine3/fleet/fleetctl.py) |
 | `REFUSED_CIDX_CACHE_IN_WORK_DIR` | [production_launch.py](../../ops/launch/fine3/production_launch.py) |
@@ -189,7 +189,7 @@ Defined in [mesh/node_supervisor/status_codes.py](../../mesh/node_supervisor/sta
 | `REFUSED_DEADLINE` | [attestation_service.py](../../mesh/control/attestation_service.py), [controls.py](../../mesh/control/controls.py), [liveness.py](../../mesh/control/liveness.py) and 175 more |
 | `REFUSED_DIFFERENT_RUN_KEY_BACKUP` | [production_launch.py](../../ops/launch/fine3/production_launch.py) |
 | `REFUSED_DIFFERENT_RUN_NAS` | [production_launch.py](../../ops/launch/fine3/production_launch.py) |
-| `REFUSED_DIGEST` | [backend.py](../../mesh/backends/spark_gb10/backend.py), [checkpoint.py](../../mesh/backends/spark_gb10/checkpoint.py), [export_transport.py](../../mesh/backends/spark_gb10/export_transport.py) and 325 more |
+| `REFUSED_DIGEST` | [backend.py](../../mesh/backends/spark_gb10/backend.py), [checkpoint.py](../../mesh/backends/spark_gb10/checkpoint.py), [export_transport.py](../../mesh/backends/spark_gb10/export_transport.py) and 327 more |
 | `REFUSED_DUPLICATE` | [native_capability_policy.py](../../mesh/control/native_capability_policy.py), [native_checkpoint_metadata.py](../../mesh/control/native_checkpoint_metadata.py), [cpu_execution.py](../../mesh/control/services/cpu_execution.py) and 30 more |
 | `REFUSED_EMPTY_RELAY` | [expert_owner_host.py](../../mesh/runtime/expert_owner_host.py) |
 | `REFUSED_EMPTY_VALUE` | [prodshape_ctl.py](../../ops/launch/fine3/prodshape_ctl.py) |
@@ -235,7 +235,7 @@ Defined in [mesh/node_supervisor/status_codes.py](../../mesh/node_supervisor/sta
 | `REFUSED_LEAD` | [canon_authority_state.py](../../mesh/data/canon_authority_state.py), [canon_stream.py](../../mesh/data/canon_stream.py), [fleet_stream.py](../../mesh/data/fleet_stream.py) and 6 more |
 | `REFUSED_LEARNER_PEER_PATH` | [production_policy.py](../../mesh/control/production_policy.py), [trunk_authority.py](../../mesh/control/trunk_authority.py) |
 | `REFUSED_LEGACY_CANON_CURSOR` | [canon_stream.py](../../mesh/data/canon_stream.py) |
-| `REFUSED_LIFETIME` | [relay_renew.py](../../ops/launch/fine3/fleet/relay_renew.py) |
+| `REFUSED_LIFETIME` | [control_member_renewal.py](../../mesh/control/control_member_renewal.py), [relay_renew.py](../../ops/launch/fine3/fleet/relay_renew.py) |
 | `REFUSED_LIMIT` | [attestation.py](../../mesh/control/attestation.py), [blackout_resume.py](../../mesh/control/blackout_resume.py), [capability_pages.py](../../mesh/control/capability_pages.py) and 183 more |
 | `REFUSED_LOOPED_SLICE_IN_PRODUCTION` | [production_launch.py](../../ops/launch/fine3/production_launch.py) |
 | `REFUSED_LOW_DISK` | [production_launch.py](../../ops/launch/fine3/production_launch.py) |
@@ -262,8 +262,10 @@ Defined in [mesh/node_supervisor/status_codes.py](../../mesh/node_supervisor/sta
 | `REFUSED_MISSING_REQUIRED_FLAG` | [production_policy.py](../../mesh/control/production_policy.py) |
 | `REFUSED_MISSING_REQUIRED_KEY` | [production_policy.py](../../mesh/control/production_policy.py) |
 | `REFUSED_MISSING_RUN_OBJECT` | [production_policy.py](../../mesh/control/production_policy.py), [run_syncer_home.py](../../ops/a1/run_syncer_home.py), [launch_common.py](../../ops/launch/fine3/launch_common.py) and 1 more |
+| `REFUSED_MISSING_SIDECAR` | [build_learner_release.py](../../ops/launch/fine3/fleet/volunteer/build_learner_release.py) |
 | `REFUSED_MODE` | [production_launch.py](../../ops/launch/fine3/production_launch.py) |
 | `REFUSED_MTLS_CONTROL` | [validator_admission_service.py](../../mesh/control/validator_admission_service.py), [tls.py](../../mesh/runtime/backbone/tls.py) |
+| `REFUSED_MTLS_RESUME` | [launch_common.py](../../ops/launch/fine3/launch_common.py) |
 | `REFUSED_MULTI_KEY_DIR` | [validator_admission_service.py](../../mesh/control/validator_admission_service.py), [launch_common.py](../../ops/launch/fine3/launch_common.py) |
 | `REFUSED_MULTI_SEED_COMMAND` | [open_admission_cli.py](../../mesh/control/open_admission_cli.py) |
 | `REFUSED_MULTI_SEED_HOME_MAP` | [launch_common.py](../../ops/launch/fine3/launch_common.py) |
@@ -276,8 +278,9 @@ Defined in [mesh/node_supervisor/status_codes.py](../../mesh/node_supervisor/sta
 | `REFUSED_NOT_ADMITTED` | [production_policy.py](../../mesh/control/production_policy.py), [admitted.py](../../mesh/discovery/admitted.py) |
 | `REFUSED_NOT_HALTED` | [halt_resume.py](../../mesh/runtime/trunk_syncer/halt_resume.py), [syncer.py](../../mesh/runtime/trunk_syncer/syncer.py) |
 | `REFUSED_NOT_SEALED` | [operator_pause.py](../../mesh/runtime/trunk_syncer/operator_pause.py), [syncer.py](../../mesh/runtime/trunk_syncer/syncer.py), [renew.py](../../ops/launch/fine3/fleet/renew.py) |
-| `REFUSED_NOT_THE_OPERATOR_KEY` | [relay_renew.py](../../ops/launch/fine3/fleet/relay_renew.py) |
+| `REFUSED_NOT_THE_OPERATOR_KEY` | [control_member_renewal.py](../../mesh/control/control_member_renewal.py), [relay_renew.py](../../ops/launch/fine3/fleet/relay_renew.py) |
 | `REFUSED_NO_BINARIES` | [fleetctl.py](../../ops/launch/fine3/fleet/fleetctl.py) |
+| `REFUSED_NO_ETCDCTL` | [fleetctl.py](../../ops/launch/fine3/fleet/fleetctl.py) |
 | `REFUSED_NO_GUARD_CALIBRATION_RECORD` | [production_policy.py](../../mesh/control/production_policy.py) |
 | `REFUSED_NO_NEW_VALIDATOR_KEY` | [fleetctl.py](../../ops/launch/fine3/fleet/fleetctl.py) |
 | `REFUSED_NO_OPERATOR_KEY` | [halt_resume.py](../../mesh/runtime/trunk_syncer/halt_resume.py), [syncer.py](../../mesh/runtime/trunk_syncer/syncer.py) |
@@ -286,14 +289,15 @@ Defined in [mesh/node_supervisor/status_codes.py](../../mesh/node_supervisor/sta
 | `REFUSED_NO_RENEWAL_IN_TREE` | [renew.py](../../ops/launch/fine3/fleet/renew.py) |
 | `REFUSED_NO_REPLICA_LISTEN` | [expert_owner_host.py](../../mesh/runtime/expert_owner_host.py) |
 | `REFUSED_NO_RUN_OBJECT` | [opsglue.py](../../ops/launch/fine3/fleet/opsglue.py) |
+| `REFUSED_NO_TARGET_HOST` | [fleetctl.py](../../ops/launch/fine3/fleet/fleetctl.py) |
 | `REFUSED_NO_VALIDATOR_CERTIFICATE` | [role_exec.py](../../ops/launch/fine3/fleet/role_exec.py) |
 | `REFUSED_ONE_HOST_OPERATOR_SEEDS` | [production_policy.py](../../mesh/control/production_policy.py) |
 | `REFUSED_ONE_HOST_VALIDATOR_KEYS` | [production_policy.py](../../mesh/control/production_policy.py), [launch_common.py](../../ops/launch/fine3/launch_common.py) |
-| `REFUSED_OPERATOR_CERT_ENDS_FIRST` | [relay_renew.py](../../ops/launch/fine3/fleet/relay_renew.py) |
+| `REFUSED_OPERATOR_CERT_ENDS_FIRST` | [control_member_renewal.py](../../mesh/control/control_member_renewal.py), [relay_renew.py](../../ops/launch/fine3/fleet/relay_renew.py) |
 | `REFUSED_PACKAGE` | [controls.py](../../mesh/control/controls.py), [members.py](../../mesh/control/members.py), [schema.py](../../mesh/control/schema.py) and 18 more |
 | `REFUSED_PAGES_OLD` | [opsglue.py](../../ops/launch/fine3/fleet/opsglue.py) |
 | `REFUSED_PAUSE_NOT_SEALED` | [opsglue.py](../../ops/launch/fine3/fleet/opsglue.py) |
-| `REFUSED_POLICY` | [export_transport.py](../../mesh/backends/spark_gb10/export_transport.py), [attestation.py](../../mesh/control/attestation.py), [attestation_backends.py](../../mesh/control/attestation_backends.py) and 308 more |
+| `REFUSED_POLICY` | [export_transport.py](../../mesh/backends/spark_gb10/export_transport.py), [attestation.py](../../mesh/control/attestation.py), [attestation_backends.py](../../mesh/control/attestation_backends.py) and 314 more |
 | `REFUSED_PQ_KEX_CONFIG` | [pq_kex.py](../../mesh/runtime/backbone/pq_kex.py) |
 | `REFUSED_PQ_KEX_REQUIRED` | [pq_kex.py](../../mesh/runtime/backbone/pq_kex.py), [tls.py](../../mesh/runtime/backbone/tls.py), [public_params.py](../../ops/launch/fine3/public_params.py) |
 | `REFUSED_PQ_KEX_RUNTIME` | [pq_kex.py](../../mesh/runtime/backbone/pq_kex.py), [tls.py](../../mesh/runtime/backbone/tls.py), [public_params.py](../../ops/launch/fine3/public_params.py) |
@@ -308,7 +312,7 @@ Defined in [mesh/node_supervisor/status_codes.py](../../mesh/node_supervisor/sta
 | `REFUSED_PROOF_RUN_PROFILE` | [production_policy.py](../../mesh/control/production_policy.py), [scale_profile_kit.py](../../ops/launch/fine3/scale_profile_kit.py) |
 | `REFUSED_PROTECTION` | [client.py](../../mesh/participant/attest/client.py) |
 | `REFUSED_PROVISIONAL_GUARD_CALIBRATION` | [production_policy.py](../../mesh/control/production_policy.py) |
-| `REFUSED_QUORUM` | [quorum.py](../../mesh/control/quorum.py), [registry.py](../../mesh/control/registry.py), [trunk.py](../../mesh/runtime/backbone/dyn_handlers/trunk.py) and 5 more |
+| `REFUSED_QUORUM` | [head_signer_order.py](../../mesh/control/head_signer_order.py), [quorum.py](../../mesh/control/quorum.py), [registry.py](../../mesh/control/registry.py) and 7 more |
 | `REFUSED_RAM_CHECK` | [production_launch.py](../../ops/launch/fine3/production_launch.py) |
 | `REFUSED_RECEIPT` | [heads.py](../../mesh/control/heads.py), [liveness.py](../../mesh/control/liveness.py), [members.py](../../mesh/control/members.py) and 229 more |
 | `REFUSED_REENTRY` | [launch_common.py](../../ops/launch/fine3/launch_common.py) |
@@ -323,7 +327,9 @@ Defined in [mesh/node_supervisor/status_codes.py](../../mesh/node_supervisor/sta
 | `REFUSED_REPLICA_UNVERIFIED` | [canon_server.py](../../mesh/data/canon_server.py), [launch_common.py](../../ops/launch/fine3/launch_common.py) |
 | `REFUSED_RETRY_MIN_S` | [session.py](../../mesh/participant/session.py) |
 | `REFUSED_ROLE` | [capability_pages.py](../../mesh/control/capability_pages.py), [controls.py](../../mesh/control/controls.py), [members.py](../../mesh/control/members.py) and 71 more |
+| `REFUSED_ROOT_OPERATOR` | [head_signer_order.py](../../mesh/control/head_signer_order.py) |
 | `REFUSED_ROOT_PIN_MISMATCH` | [fleetctl.py](../../ops/launch/fine3/fleet/fleetctl.py), [prodshape_ctl.py](../../ops/launch/fine3/prodshape_ctl.py) |
+| `REFUSED_ROOT_SIGNATURE` | [head_signer_order.py](../../mesh/control/head_signer_order.py) |
 | `REFUSED_ROTATE_ARGUMENTS` | [fleetctl.py](../../ops/launch/fine3/fleet/fleetctl.py) |
 | `REFUSED_ROTATION_DRY_RUN` | [fleetctl.py](../../ops/launch/fine3/fleet/fleetctl.py) |
 | `REFUSED_ROTATION_NOT_SEALED` | [fleetctl.py](../../ops/launch/fine3/fleet/fleetctl.py) |
@@ -331,12 +337,12 @@ Defined in [mesh/node_supervisor/status_codes.py](../../mesh/node_supervisor/sta
 | `REFUSED_SCHEDULE_DIGEST_CONFIRMATION_REQUIRED` | [production_launch.py](../../ops/launch/fine3/production_launch.py) |
 | `REFUSED_SEALED_BOUNDS` | [run_syncer_home.py](../../ops/a1/run_syncer_home.py) |
 | `REFUSED_SHAPE` | [production_launch.py](../../ops/launch/fine3/production_launch.py) |
-| `REFUSED_SIGNATURE` | [blackout_quorum.py](../../mesh/control/blackout_quorum.py), [bootstrap_record.py](../../mesh/control/bootstrap_record.py), [capability_pages.py](../../mesh/control/capability_pages.py) and 43 more |
+| `REFUSED_SIGNATURE` | [blackout_quorum.py](../../mesh/control/blackout_quorum.py), [bootstrap_record.py](../../mesh/control/bootstrap_record.py), [capability_pages.py](../../mesh/control/capability_pages.py) and 44 more |
 | `REFUSED_SIGNED_TERMS_NOT_PLANNED` | [plan.py](../../ops/launch/fine3/fleet/plan.py) |
 | `REFUSED_SIGNERS_NOT_REACHABLE` | [fleetctl.py](../../ops/launch/fine3/fleet/fleetctl.py) |
 | `REFUSED_STALE_OWNER_STATE` | [expert_owner_host.py](../../mesh/runtime/expert_owner_host.py) |
 | `REFUSED_STALL_TIMEOUT` | [production_launch.py](../../ops/launch/fine3/production_launch.py) |
-| `REFUSED_STATE` | [backend.py](../../mesh/backends/spark_gb10/backend.py), [blackout_quorum.py](../../mesh/control/blackout_quorum.py), [blackout_resume.py](../../mesh/control/blackout_resume.py) and 215 more |
+| `REFUSED_STATE` | [backend.py](../../mesh/backends/spark_gb10/backend.py), [blackout_quorum.py](../../mesh/control/blackout_quorum.py), [blackout_resume.py](../../mesh/control/blackout_resume.py) and 217 more |
 | `REFUSED_STATES` | [attestation_guard.py](../../mesh/control/attestation_guard.py) |
 | `REFUSED_STORE_RESTORE` | [store_recovery.py](../../mesh/control/store_recovery.py) |
 | `REFUSED_STREAK_ALARM` | [learner.py](../../mesh/runtime/trunk_syncer/learner.py) |
@@ -379,4 +385,4 @@ Defined in [mesh/node_supervisor/status_codes.py](../../mesh/node_supervisor/sta
 | `RETRY_LIMITED_STATUS_NAMES` | [outage.py](../../mesh/runtime/backbone/outage.py) |
 | `RETRY_NOT_LEADER` | [controls.py](../../mesh/control/controls.py), [heads.py](../../mesh/control/heads.py), [lease.py](../../mesh/control/lease.py) and 82 more |
 | `RETRY_S` | [member_directory.py](../../mesh/control/member_directory.py), [tls.py](../../mesh/runtime/backbone/tls.py) |
-| `RETRY_UNAVAILABLE` | [attestation_service.py](../../mesh/control/attestation_service.py), [blackout_resume.py](../../mesh/control/blackout_resume.py), [bootstrap_record.py](../../mesh/control/bootstrap_record.py) and 252 more |
+| `RETRY_UNAVAILABLE` | [attestation_service.py](../../mesh/control/attestation_service.py), [blackout_resume.py](../../mesh/control/blackout_resume.py), [bootstrap_record.py](../../mesh/control/bootstrap_record.py) and 255 more |

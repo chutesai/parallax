@@ -1800,6 +1800,7 @@ def verify_fleet_independent(
     grant_identities: Mapping[int, str] | None = None,
     span_records: Mapping[str, Mapping[str, Any]] | None = None,
     state_out: dict | None = None,
+    initial_states: Mapping[int, Mapping[str, Any]] | None = None,
     require_whole_record_signatures: bool = False,
     served_record_fields: Mapping[str, Any] | None = None,
     require_learner_signatures: bool = False,
@@ -2084,8 +2085,9 @@ def verify_fleet_independent(
                         detail=f"fault offer {oid} ({sub_by_offer[oid].get('fault_mode')}) accepted",
                     ))
                 sub = sub_by_offer.get(oid)
-                if sub is None and oid in retained:
-                    pass                                   # judged from the bytes the relays hold
+                _init_v = int(((initial_states or {}).get(int(fid)) or {}).get("version", 0) or 0)
+                if sub is None and (oid in retained or v <= _init_v):
+                    pass                                   # judged from the bytes the relays hold (or verified before resume_v)
                 elif sub is None:
                     _fail(OracleDivergence(
                         kind="unknown_accepted_offer",
@@ -2309,20 +2311,74 @@ def verify_fleet_independent(
         if not recs:
             return fid, False, 0, local_divs
         lay = layouts[fid]
-        pub_path = gdir / str(pub_files.get(str(fid), f"pub_{fid:03d}.bf16"))
-        machine = _IndependentFragmentMachine(layout=lay, pub_raw=pub_path.read_bytes(), policy=policy)
-        if machine.digest != genesis_digests[fid]:
-            local_divs.append(OracleDivergence(
-                kind="genesis_digest_mismatch",
-                fragment_id=fid, version=0,
-                expected=genesis_digests[fid], actual=machine.digest,
-            ))
-            return fid, False, 0, local_divs
+        init_st = (initial_states or {}).get(int(fid))
+        resume_v = 0
+        if init_st is not None:
+            resume_v = int(init_st.get("version", 0) or 0)
+            init_pub_raw = bytes(init_st["pub_raw"])
+            init_digest = str(init_st["digest"])
+            machine = _IndependentFragmentMachine(layout=lay, pub_raw=init_pub_raw, policy=policy)
+            if resume_v < 1 or resume_v > len(recs) or str(recs[resume_v - 1].digest) != init_digest or machine.digest != init_digest:
+                local_divs.append(OracleDivergence(
+                    kind="verified_state_tampered",
+                    fragment_id=fid, version=resume_v,
+                    expected=(str(recs[resume_v - 1].digest) if 1 <= resume_v <= len(recs) else "valid resume version"),
+                    actual=f"state_digest={machine.digest} meta_digest={init_digest}",
+                ))
+                return fid, False, 0, local_divs
+            machine.residual = np.array(init_st["residual"], dtype=np.float32, copy=True)
+            init_u = init_st.get("u") or {}
+            init_cls_meta = init_st.get("cls_meta") or {}
+            for c_name, cs_ in getattr(machine, "cls_state", {}).items():
+                if c_name in init_u:
+                    cs_.u = np.array(init_u[c_name], dtype=np.float32, copy=True)
+                cm = init_cls_meta.get(c_name)
+                if isinstance(cm, Mapping):
+                    cs_.versions = int(cm.get("versions", 0) or 0)
+                    stages_raw = cm.get("stages") or {}
+                    if isinstance(stages_raw, Mapping):
+                        cs_.stages = {
+                            str(sk): _StageTracker(
+                                r0=float(sv.get("r0", 0.0)),
+                                count=int(sv.get("count", 0)),
+                                frozen=bool(sv.get("frozen", False)),
+                            )
+                            for sk, sv in stages_raw.items()
+                            if isinstance(sv, Mapping)
+                        }
+            if init_st.get("router_carry") is not None:
+                machine.router_carry = np.array(init_st["router_carry"], dtype=np.float32, copy=True)
+            if guard_policy is not None:
+                for cls_name, gb in (init_st.get("guard_baselines") or {}).items():
+                    bl = _GuardNormBaseline(guard_policy, float(gb.get("sealed_prior", guard_policy.norm_prior(cls_name))))
+                    bl.anchor = gb.get("anchor")
+                    bl.hist = [float(x) for x in (gb.get("hist") or ())]
+                    bl.maxlen = int(gb.get("maxlen", bl.maxlen))
+                    bl.not_modelled = str(gb.get("not_modelled", ""))
+                    bl.consecutive_all_refused = int(gb.get("consecutive_all_refused", 0))
+                    guard_baselines[(fid, str(cls_name))] = bl
+                for cls_name, dh in (init_st.get("guard_dup_history") or {}).items():
+                    guard_dup_history[(fid, str(cls_name))] = [
+                        (int(r_id), {bytes.fromhex(str(dhx)): int(nid) for dhx, nid in entries})
+                        for r_id, entries in (dh or ())
+                    ]
+        else:
+            pub_path = gdir / str(pub_files.get(str(fid), f"pub_{fid:03d}.bf16"))
+            machine = _IndependentFragmentMachine(layout=lay, pub_raw=pub_path.read_bytes(), policy=policy)
+            if machine.digest != genesis_digests[fid]:
+                local_divs.append(OracleDivergence(
+                    kind="genesis_digest_mismatch",
+                    fragment_id=fid, version=0,
+                    expected=genesis_digests[fid], actual=machine.digest,
+                ))
+                return fid, False, 0, local_divs
 
         frag_ok = True
-        merged_debt_offers: set[str] = set()
+        merged_debt_offers: set[str] = set(str(x) for x in ((init_st or {}).get("merged_debt_offers") or ()))
         for rec in recs:
             v = int(rec.version)
+            if v <= resume_v:
+                continue
             grant_cited: dict[str, str] = {}
 
             def _row_of(oid: str, c: Any, accepted: bool) -> dict[str, Any] | None:
@@ -2824,10 +2880,47 @@ def verify_fleet_independent(
                     break
 
         if state_out is not None:
+            gb_ser: dict[str, dict[str, Any]] = {}
+            for (bfid, bcls), bl in guard_baselines.items():
+                if int(bfid) == int(fid):
+                    gb_ser[str(bcls)] = {
+                        "sealed_prior": float(bl.sealed_prior),
+                        "anchor": bl.anchor,
+                        "hist": [float(x) for x in bl.hist],
+                        "maxlen": int(bl.maxlen),
+                        "not_modelled": str(bl.not_modelled),
+                        "consecutive_all_refused": int(bl.consecutive_all_refused),
+                    }
+            dh_ser: dict[str, list[Any]] = {}
+            for (dfid, dcls), hist in guard_dup_history.items():
+                if int(dfid) == int(fid):
+                    dh_ser[str(dcls)] = [
+                        [int(r_id), [[bytes(d).hex(), int(nid)] for d, nid in dmap.items()]]
+                        for r_id, dmap in hist
+                    ]
+            cls_meta_ser = {
+                str(c): {
+                    "versions": int(cs_.versions),
+                    "stages": {
+                        str(sk): {"r0": float(st.r0), "count": int(st.count), "frozen": bool(st.frozen)}
+                        for sk, st in cs_.stages.items()
+                    },
+                }
+                for c, cs_ in getattr(machine, "cls_state", {}).items()
+            }
+            rcarry = getattr(machine, "router_carry", None)
             state_out[int(fid)] = {
+                "version": int(recs[-1].version) if (frag_ok and recs) else int(resume_v),
                 "u": {c: cs_.u.copy() for c, cs_ in getattr(machine, "cls_state", {}).items()},
+                "cls_meta": cls_meta_ser,
                 "residual": np.array(getattr(machine, "residual", np.zeros(0, dtype=np.float32)), dtype=np.float32, copy=True),
-                "pub": machine.pub_f32.copy(), "digest": machine.digest,
+                "pub": machine.pub_f32.copy(),
+                "pub_raw": bytes(machine.pub_raw),
+                "digest": machine.digest,
+                "guard_baselines": gb_ser,
+                "guard_dup_history": dh_ser,
+                "merged_debt_offers": sorted(merged_debt_offers),
+                **({"router_carry": np.asarray(rcarry, dtype=np.float32).copy()} if rcarry is not None else {}),
             }
         return fid, frag_ok, len(merged_debt_offers), local_divs
 

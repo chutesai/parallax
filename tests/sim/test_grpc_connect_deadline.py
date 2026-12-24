@@ -136,7 +136,7 @@ def test_the_same_link_connects_with_the_core_default(link):
 
 def test_a_kept_channel_gets_through_on_a_later_attempt(link):
     """The relays' failover routes keep their channel: the core gives every next attempt longer, so a 250 ms link
-    (Relay_a to Relay_c is 230) connects, late. Measured here: how long the first call waits."""
+    (hosta to hostb is 230) connects, late. Measured here: how long the first call waits."""
     from mesh.runtime.backbone.dyn_relay import failover
 
     t = time.monotonic()

@@ -2148,12 +2148,21 @@ def _sealed_view_handoff_budget(run_object) -> int | None:
 
 
 def _note_learner_health(state: "_State", rank: int, body: dict) -> None:
-    """The rank printed a ``LEARNER_HEALTH`` line: the status snapshot shows the last one per rank
-    (``learner_health``; the key appears with the first such line)."""
+    """The rank printed a ``LEARNER_HEALTH`` line: the status snapshot shows the merged last health per rank
+    (``learner_health``; the key appears with the first such line, preserving static mode fields such as
+    ``checkpoint_mode`` across subsequent trunk/control updates)."""
     if not isinstance(body, dict):
         return
     with state._lock:
-        state._body.setdefault("learner_health", {})[str(int(rank))] = body
+        ranks = state._body.setdefault("learner_health", {})
+        key = str(int(rank))
+        prev = ranks.get(key)
+        if isinstance(prev, dict):
+            merged = dict(prev)
+            merged.update(body)
+            ranks[key] = merged
+        else:
+            ranks[key] = dict(body)
 
 
 def _launch_ranks(**kwargs) -> None:

@@ -72,8 +72,14 @@ def measured_library_order() -> dict[str, int]:
     finally:
         torch.set_num_threads(before)
     if len(norm_fits) != 1 or len(mean_fits) != 1:
-        raise ValueError(f"the tensor library of this machine follows {norm_fits or 'none'} of the restated orders for a "
-                         f"norm and {mean_fits or 'none'} for a mean: its order cannot be named by one count")
+        import platform as _platform
+        raise ValueError(
+            f"the tensor library of this machine (torch={getattr(torch, '__version__', '?')}, "
+            f"arch={_platform.machine()}) follows {norm_fits or 'none'} of the restated orders for a "
+            f"norm and {mean_fits or 'none'} for a mean: its order cannot be named by one count "
+            f"(host production owner slots on a verified CPU build, pass --library-lanes when checking "
+            f"another host's folds, or use sealed MESH_EVL_OWNER_HOST_FOLD_ARITH=1 once promoted)"
+        )
     return {"norm_lanes": int(norm_fits[0]), "mean_lanes": int(mean_fits[0])}
 
 

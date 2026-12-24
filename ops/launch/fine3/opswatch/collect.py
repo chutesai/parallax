@@ -172,6 +172,33 @@ def _b64(s: bytes) -> str:
     return base64.b64encode(s).decode("ascii")
 
 
+def _etcd_v3_post(ep: str, path: str, payload: dict[str, Any], *, timeout: float,
+                  tls: dict[str, Any]) -> tuple[Optional[int], Any, str]:
+    """Call an etcd v3 RPC over HTTP JSON, falling back to native gRPC when mTLS client-cert CN RBAC
+    (`store_role_auth`) refuses the unauthenticated grpc-gateway HTTP hop."""
+    st, doc, err = http_json(ep.rstrip("/") + path, timeout=timeout, data=json.dumps(payload).encode("utf-8"), **tls)
+    if st == 200 and isinstance(doc, dict):
+        return st, doc, err
+    if not tls.get("cert") or not tls.get("key") or not tls.get("ca"):
+        return st, doc, err
+    try:
+        if str(REPO) not in sys.path:
+            sys.path.insert(0, str(REPO))
+        from mesh.control.client import EtcdControlStore, EtcdError  # noqa: PLC0415
+        from mesh.runtime.backbone import tls as _btls  # noqa: PLC0415
+        ctx = _btls.make_etcd_ssl_context(ca_path=tls["ca"], cert_path=tls["cert"], key_path=tls["key"])
+        store = EtcdControlStore([ep], timeout=timeout, ssl_context=ctx)
+        try:
+            gdoc = store._post(path, payload, mutating=False)
+            return 200, gdoc, ""
+        except EtcdError as exc:
+            return 400, {"error": str(exc)}, str(exc)
+        finally:
+            store.close()
+    except Exception:  # noqa: BLE001
+        return st, doc, err
+
+
 def collect_store(src: dict) -> dict:
     part = src.get("store")
     if not part or not part.get("endpoints"):
@@ -197,7 +224,7 @@ def collect_store(src: dict) -> dict:
             j.fail(f"/health says {str(doc)[:80]} (HTTP {st})")
         else:
             healthy_n += 1
-        st2, sdoc, err2 = http_json(ep.rstrip("/") + "/v3/maintenance/status", timeout=4.0, data=b"{}", **tls)
+        st2, sdoc, err2 = _etcd_v3_post(ep, "/v3/maintenance/status", {}, timeout=4.0, tls=tls)
         if st2 == 200 and isinstance(sdoc, dict):
             hdr = sdoc.get("header") or {}
             db, inuse = int(sdoc.get("dbSize") or 0), int(sdoc.get("dbSizeInUse") or 0)
@@ -233,7 +260,7 @@ def collect_store(src: dict) -> dict:
                 alarms_seen.extend(al)
                 j.fail(f"the store has raised {sorted(set(al))}: with NOSPACE it refuses every write until defragmented and disarmed")
         if members_listed is None:
-            st4, mdoc, _ = http_json(ep.rstrip("/") + "/v3/cluster/member/list", timeout=4.0, data=b"{}", **tls)
+            st4, mdoc, _ = _etcd_v3_post(ep, "/v3/cluster/member/list", {}, timeout=4.0, tls=tls)
             if st4 == 200 and isinstance(mdoc, dict):
                 members_listed = len(mdoc.get("members") or [])
         items.append(item(ep, j.state, j.why, **facts))
@@ -259,8 +286,8 @@ def collect_store(src: dict) -> dict:
     # the compaction floor: a read at revision 1 is refused once anything was compacted
     answering = [it["name"] for it in items if (it.get("facts") or {}).get("revision") is not None]
     for ep in answering[:1]:
-        body = json.dumps({"key": _b64(b"\x00"), "revision": 1, "limit": 1, "keys_only": True, "serializable": True}).encode()
-        st5, cdoc, _ = http_json(ep.rstrip("/") + "/v3/kv/range", timeout=4.0, data=body, **tls)
+        body = {"key": _b64(b"\x00"), "revision": 1, "limit": 1, "keys_only": True, "serializable": True}
+        st5, cdoc, _ = _etcd_v3_post(ep, "/v3/kv/range", body, timeout=4.0, tls=tls)
         if st5 is not None:
             msg = json.dumps(cdoc)[:200] if cdoc is not None else ""
             qfacts["compacted"] = "compacted" in msg
@@ -274,8 +301,8 @@ def collect_store(src: dict) -> dict:
         for domain in ("services", "members", "grants", "ownership"):
             pre = f"/{run_id}/{domain}/0/replay/archive/".encode()
             end = pre[:-1] + bytes([pre[-1] + 1])
-            body = json.dumps({"key": _b64(pre), "range_end": _b64(end), "count_only": True, "serializable": True}).encode()
-            st7, adoc2, _ = http_json(answering[0].rstrip("/") + "/v3/kv/range", timeout=4.0, data=body, **tls)
+            body = {"key": _b64(pre), "range_end": _b64(end), "count_only": True, "serializable": True}
+            st7, adoc2, _ = _etcd_v3_post(answering[0], "/v3/kv/range", body, timeout=4.0, tls=tls)
             if st7 == 200 and isinstance(adoc2, dict):
                 counted = True
                 total += int(adoc2.get("count") or 0)
@@ -429,10 +456,19 @@ def collect_owner(src: dict, *, stale_s: float = 120.0) -> dict:
         age = max(0.0, now - float(doc.get("ts") or 0.0))
         folds_now, replayed = int(doc.get("folds_total") or 0), int(doc.get("replayed_folds") or 0)
         refusals = {k: v for k, v in (doc.get("refusals") or {}).items() if v}
+        verified = int(doc.get("owner_guard_verified") or 0)
+        admitted_raw = doc.get("evidence_admitted")
+        admitted = int(admitted_raw) if admitted_raw is not None else folds_now
+        fenced = float(doc.get("quarantine_evidence_fenced") or refusals.get("quarantine_evidence_fenced") or 0.0)
+        rekeys = int(doc.get("keyframe_version_steps") or 0)
+        unchanged = int(doc.get("unchanged_digest_versions") if doc.get("unchanged_digest_versions") is not None else rekeys)
         facts = {"slot": doc.get("slot"), "term": doc.get("term"), "phase": doc.get("phase"), "fenced": bool(doc.get("fenced")),
                  "status_age_s": round(age, 1), "folds_since_this_start": folds_now, "folds_replayed_at_start": replayed,
                  "folds_all": folds_now + replayed, "uptime_s": round(now - float(doc.get("started_ts") or now), 1),
                  "evidence_received": doc.get("evidence_received"), "cursor": doc.get("cursor"),
+                 "owner_guard_verified": verified, "owner_guard_rejected": int(doc.get("owner_guard_rejected") or 0),
+                 "evidence_admitted": admitted, "quarantine_evidence_fenced": fenced,
+                 "keyframe_version_steps": rekeys, "unchanged_digest_versions": unchanged,
                  "pending_ack_rows": doc.get("pending_ack_rows"), "rss_bytes": doc.get("vm_rss_bytes"),
                  "checkpoints_written": doc.get("checkpoints_written"), "refusals": refusals,
                  "non_cohort_refused": doc.get("non_cohort_refused"),
@@ -447,6 +483,14 @@ def collect_owner(src: dict, *, stale_s: float = 120.0) -> dict:
             j.fail(f"its status file is {fmt_age(age)} old (written every few seconds while it lives): the slot is stalled or dead")
         elif doc.get("phase") != "serving":
             j.degrade(f"its phase is {doc.get('phase')!r}, not 'serving'")
+        if verified > 0 and admitted == 0 and folds_now == 0:
+            j.fail(f"ZERO ADMITTED EVIDENCE WITH VERIFIED FRAMES: owner_guard_verified={verified} evidence_admitted=0 "
+                   f"quarantine_evidence_fenced={fenced:.0f} (check slot log for evidence_batch_zero_admit / quarantine fencing)")
+        if unchanged > 0 or rekeys > 0:
+            j.fail(f"VERSIONS MINTED WITH UNCHANGED DIGESTS: unchanged_digest_versions={unchanged} "
+                   f"keyframe_version_steps={rekeys} quarantine_evidence_fenced={fenced:.0f}")
+        elif fenced > 0:
+            j.degrade(f"quarantine_evidence_fenced={fenced:.0f}: learner evidence was fenced by a quarantined expert")
         log = s.get("log")
         if log:
             text, _ = read_tail(log, 2 << 20)
@@ -473,14 +517,17 @@ def collect_validators(src: dict, *, stale_s: float = 120.0) -> dict:
     now = time.time()
     items = []
     up = 0
+    v_ca = part.get("ca")
+    v_cert = part.get("client_cert") or part.get("cert")
+    v_key = part.get("client_key") or part.get("key")
     signers = part.get("signers") or []
     for s in signers:
         j = Judge()
-        st, _body, err = http_get(str(s["url"]).rstrip("/") + "/healthz", timeout=4.0)
+        st, _body, err = http_get(str(s["url"]).rstrip("/") + "/healthz", ca=v_ca, cert=v_cert, key=v_key, timeout=4.0)
         facts: dict[str, Any] = {"url": s["url"], "healthz": st}
         if st == 200:
             up += 1
-            st2, stats, _ = http_json(str(s["url"]).rstrip("/") + "/stats", timeout=4.0)
+            st2, stats, _ = http_json(str(s["url"]).rstrip("/") + "/stats", ca=v_ca, cert=v_cert, key=v_key, timeout=4.0)
             if st2 == 200 and isinstance(stats, dict):
                 facts["stats"] = {k: v for k, v in stats.items() if isinstance(v, (int, float, str, bool))}
                 if stats.get("said"):
@@ -499,7 +546,7 @@ def collect_validators(src: dict, *, stale_s: float = 120.0) -> dict:
         n = len(signers)
         need = int(part.get("threshold") or 0)
         if not need and (part.get("coordinator") or {}).get("url"):   # the coordinator's own page names the sealed threshold
-            stc, cstats, _ = http_json(str(part["coordinator"]["url"]).rstrip("/") + "/stats", timeout=4.0)
+            stc, cstats, _ = http_json(str(part["coordinator"]["url"]).rstrip("/") + "/stats", ca=v_ca, cert=v_cert, key=v_key, timeout=4.0)
             if stc == 200 and isinstance(cstats, dict) and type(cstats.get("threshold")) is int:
                 need = int(cstats["threshold"])
         need = need or (n // 2 + 1)
@@ -511,10 +558,10 @@ def collect_validators(src: dict, *, stale_s: float = 120.0) -> dict:
     c = part.get("coordinator")
     if c:
         j = Judge()
-        st, _b, err = http_get(str(c["url"]).rstrip("/") + "/healthz", timeout=4.0)
+        st, _b, err = http_get(str(c["url"]).rstrip("/") + "/healthz", ca=v_ca, cert=v_cert, key=v_key, timeout=4.0)
         facts = {"url": c["url"], "healthz": st}
         if st == 200:
-            st2, stats, _ = http_json(str(c["url"]).rstrip("/") + "/stats", timeout=4.0)
+            st2, stats, _ = http_json(str(c["url"]).rstrip("/") + "/stats", ca=v_ca, cert=v_cert, key=v_key, timeout=4.0)
             if st2 == 200 and isinstance(stats, dict):
                 facts["stats"] = {k: v for k, v in stats.items() if isinstance(v, (int, float, str, bool))}
                 if stats.get("said"):
@@ -664,6 +711,7 @@ def learner_facts(work_dir: Any, *, now: Optional[float] = None) -> tuple[Option
     facts["loss_nan"] = bool(re.search(r'"loss": (NaN|nan|Infinity|inf)', text[-200000:]))
     trunk: dict = {}
     control: dict = {}
+    checkpoint_mode: Optional[str] = None
     for raw in _HEALTH.findall(text):
         try:
             d = json.loads(raw)
@@ -673,8 +721,13 @@ def learner_facts(work_dir: Any, *, now: Optional[float] = None) -> tuple[Option
             trunk = d["trunk"]
         if isinstance(d.get("control"), dict):
             control = d["control"]
+        if isinstance(d.get("checkpoint_mode"), str):
+            checkpoint_mode = d["checkpoint_mode"]
+    if checkpoint_mode is None and isinstance(trunk.get("checkpoint_mode"), str):
+        checkpoint_mode = trunk["checkpoint_mode"]
     facts["trunk_health"] = trunk
     facts["control_health"] = control
+    facts["checkpoint_mode"] = checkpoint_mode
     facts["trunk_state"] = trunk.get("state")
     facts["last_merge_age_s"] = trunk.get("last_accept_age_s")
     facts["refused_reasons"] = trunk.get("refused_reasons") or []

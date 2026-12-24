@@ -34,7 +34,8 @@ _PRIVATE_NAMES = ("id_ed25519", "id_rsa", "id_ecdsa")
 
 # never leave the ceremony host (the same names as fleetctl.NEVER_NAMES, kept here so that this file reads alone)
 CEREMONY_ONLY = ("tls_ca.key", "root.seed", "control-service.seed", "operator.seed", "qualifier.seed",
-                 "revocation_operator.seed", "revocation-operator.seed", "halt-resume-operator.seed")
+                 "revocation_operator.seed", "revocation-operator.seed", "halt-resume-operator.seed",
+                 "store-admin.key")
 
 # Every private file of a finished ceremony tree and of the hosts' own key directories.
 # (path, what it is, the role that reads it, the hosts that hold it under the kit, why)
@@ -49,14 +50,25 @@ KEY_TABLE = (
     ("volumes/relay-<i>/control.key", "the control service key", "relays 0 to 2 (head publication, relay registry)", "the hosts of relays 0, 1 and 2", "STILL SHARED between three hosts (THE TREE'S DESIGN: one key, three holders); a host with one of those relays can sign as the control service"),
     ("pki/relays/relay-<i>.key", "relay <i>'s TLS key", "relay <i>; the public parameters server on the gateway host (its first relay's)", "the host of relay <i>", ""),
     ("pki/etcd_voters/v<i>.key", "control store voter <i>'s TLS key", "voter <i>", "the host of voter <i>", ""),
+    ("pki/etcd_voters/standby-0.key", "standby store member's TLS key", "store-standby", "the standby store host", ""),
+    ("pki/admission/admission-signer-<id>.key", "TLS server key of validator <id>'s admission signer", "admission-signer <id>", "the host of validator <id>", ""),
+    ("pki/admission/admission-coordinator.key, admission-coordinator-client.key", "TLS server and mTLS client keys of the admission coordinator", "admission-coordinator", "the gateway host", ""),
+    ("attestation_releases/<name>/GUARD_SECRET", "signed protection-library release secret (when placed)", "relays and admission signers", "relay and validator hosts only", ""),
     ("pki/trunk_homes/home-<i>.key", "trunk home <i>'s TLS key", "home <i>", "the host of home <i>", ""),
     ("trunk_home_keys/home-<i>.key", "trunk home <i>'s signing key (fragment records)", "home <i>", "the host of home <i>", ""),
     ("pki/validators/<id>.key", "TLS key of validator <id>'s relay membership service (mobility)", "relay-validator <id>", "the host of validator <id>", "issued on the ceremony host after finalize"),
+    ("pki/admission/admission-signer-<id>.key", "TLS server key of validator <id>'s admission signer", "admission-signer <id>", "the host of validator <id>", "issued by `prepare` under the run CA"),
+    ("pki/admission/admission-coordinator.key", "TLS server key of the admission coordinator", "admission-coordinator", "the gateway host", "issued by `prepare` under the run CA"),
+    ("pki/admission/admission-coordinator-client.key", "mTLS client key the admission coordinator shows to signers", "admission-coordinator", "the gateway host", "issued by `prepare` under the run CA"),
     ("pki/control_client/control-client.key", "a host's control store CLIENT TLS key (the path every launcher reads)", "every trusted client of the control store ON THAT HOST: relay launcher, validators, coordinator, owner host, corpus servers, homes (fallback), the kit's store gate", "each host ITS OWN (a tree made by `prepare --per-host-certs-json`: the ceremony host's is issued here, every other host's is installed here from the next row)", "the control store accepts any certificate of the run CA: a key per host changes nobody's reach. A TREE MADE BEFORE per-host certificates has ONE key here for every host: the audit says SHARED_BETWEEN_HOSTS"),
     ("pki/control_client/hosts/<host>/control-client.key", "the control store client key of <host>", "nobody at this path (installed at the path above on <host>)", "<host>, and the ceremony tree", "issued by `prepare`, or by `fleet/hostcerts.py issue` for a host that joins later"),
+    ("pki/control_client/store-admin.key", "ceremony-only control store RBAC admin key (CN mesh-store-root)", "genesis RBAC setup and operator revocation", "the ceremony host only", "never leaves the ceremony host; only used when store_role_auth is sealed"),
+    ("pki/control_client/roles/<host>/role-owner.key, pki/control_client/role-owner.key", "owner-host role-scoped control store client key of <host>", "owner-host on <host>", "<host>, and the ceremony tree", "authorized in etcd only for owner-hosts/live/ and replica writes when store_role_auth is sealed"),
+    ("pki/control_client/roles/<host>/role-home.key, pki/control_client/role-home.key", "trunk-home role-scoped control store client key of <host>", "trunk-home on <host>", "<host>, and the ceremony tree", "authorized in etcd only for trunk/term_grant* and term_split writes when store_role_auth is sealed"),
     ("tls/canon-origin.key", "the corpus ORIGIN's TLS key", "the corpus origin", "the origin host only (a tree made before per-host certificates: the origin and every replica host, SHARED_BETWEEN_HOSTS)", "its certificate names the origin's addresses only"),
     ("tls/hosts/<host>/canon-replica.key, tls/canon-replica.key", "the corpus replica's TLS key of <host>", "the corpus replica on <host> (at tls/canon-replica.key)", "<host>, and the ceremony tree", "its certificate names that host's addresses only; verifiers pin the run CA and check the name they dialled"),
     ("keys/canon-replica.seed", "the replicas' key (a replica proves itself to the origin)", "corpus replicas; `verify-canon-servers`", "replica hosts only (NOT the origin: it reads canon-replica.pub)", "STILL SHARED by all replica hosts: the origin holds one public half for all replicas"),
+    ("keys/reference-corpus.seed", "the reference worker's corpus reader key (small-cohort reference screen)", "reference-worker (native_cpu)", "home hosts only (corpus servers hold only its public half canon-allow-reference.pub)", "allows the trusted reference worker on home hosts to fetch verified granted blocks without learner identity"),
     ("<keys>/validator/<id>/<id>.seed", "validator <id>'s key", "admission signer, ownership validator, owner map assigner, relay membership validator of <id>", "the host of validator <id>", "made ON that host by `fleetctl bootstrap`; never copied"),
     ("<keys>/admission_coordinator/admission_coordinator.seed", "admission coordinator key", "the admission coordinator", "the gateway host", "made ON that host; never copied"),
     ("<keys>/owner_host/key/host.seed", "expert owner host key", "the owner host", "each owner host its own", "made ON that host; never copied"),
@@ -90,13 +102,25 @@ def replica_hosts(plan: dict) -> list[str]:
     return sorted({d["host"] for d in plan["dist"] if d["kind"] == "replica"})
 
 
+def home_hosts(plan: dict) -> list[str]:
+    return sorted({h["host"] for h in plan.get("homes") or []})
+
+
 def refine_map(plan: dict, m: dict) -> dict:
     """The map of the ceremony host, corrected: the replicas' own key is the replicas' (the corpus origin reads
-    only its public half), owned by the distribution user."""
+    only its public half), owned by the distribution user; the reference worker's corpus reader key belongs to
+    home hosts only (owned by mesh-home); attestation_releases (when placed) goes to relay and validator hosts only."""
     m = dict(m, private=dict(m.get("private") or {}), users=dict(m.get("users") or {}))
     if "keys/canon-replica.seed" in (m.get("files") or []) or "keys/canon-replica.seed" in m["private"]:
         m["private"]["keys/canon-replica.seed"] = replica_hosts(plan)
         m["users"]["keys/canon-replica.seed"] = "mesh-dist"
+    if "keys/reference-corpus.seed" in (m.get("files") or []) or "keys/reference-corpus.seed" in m["private"]:
+        m["private"]["keys/reference-corpus.seed"] = home_hosts(plan)
+        m["users"]["keys/reference-corpus.seed"] = "mesh-home"
+    if any(f.startswith("attestation_releases/") for f in (m.get("files") or [])):
+        rel_val_hosts = sorted({r["host"] for r in plan.get("relays") or []} | {v["host"] for v in plan.get("validators") or []})
+        m["private"]["attestation_releases"] = rel_val_hosts
+        m["users"]["attestation_releases"] = ""
     return m
 
 
@@ -132,8 +156,8 @@ def ceremony_lines(plan: dict, m: dict) -> list[str]:
 AUDIT_PY = r'''
 import json, os, pwd, grp, re, stat, sys
 roots = json.loads(os.environ["AUDIT_ROOTS"]); users = json.loads(os.environ.get("AUDIT_USERS", "[]"))
-SKIP = {"etcd", "canon_cache", "trunk_genesis", "canon_stage", "owner_genesis_bank", "blobs", "release", "releases", "venv",
-        "__pycache__", "trunk_home_state", "canon_server_state", "canon_replica_state", "reference_spool", "logs"}
+SKIP = {"etcd", "canon_cache", "trunk_genesis", "canon_stage", "owner_genesis_bank", "export", "blobs", "release", "releases", "venv",
+        "__pycache__", "trunk_home_state", "canon_server_state", "canon_replica_state", "reference_spool", "reference_pub_cache", "logs"}
 suffix = re.compile(r"\.(key|seed|pem|p12|pfx)(\.[^/]+)?$"); pubpem = re.compile(r"(^|[-_.])(cert|chain|fullchain|ca)\.pem$")
 def by_name(n):
     if n.endswith((".pub", ".pub.json", ".crt")) or pubpem.search(n): return False
@@ -423,6 +447,18 @@ def cmd_revoke_host_certs(a) -> int:
     for ln in out.splitlines():
         if ln.startswith("HOST_CERT"):
             F.say("  " + ln)
+    if plan.get("store_role_auth"):
+        from pathlib import Path as _P
+        etcdctl = str(_P(plan["paths"]["etcd"]).with_name("etcdctl"))
+        _, out_rb = F.rsh(
+            ctx, plan["ceremony"],
+            f"\"$PY\" -m mesh.control.store_role_auth revoke --plan {_sh.quote(plan['paths']['plan'])} "
+            f"--work \"$WORK\" --etcdctl {_sh.quote(etcdctl)} --host {_sh.quote(a.host)}",
+            timeout=120,
+        )
+        for ln in out_rb.splitlines():
+            if "STORE_ROLE_AUTH_" in ln:
+                F.say("  " + ln)
     F.distribute(ctx)
     F.say("REVOKE_HOST_CERTS_DONE (the list is on every host)")
     return 0

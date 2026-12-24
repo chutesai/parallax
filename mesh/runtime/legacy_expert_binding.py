@@ -549,6 +549,7 @@ class SparkLegacyExpertAdapter(LegacyExpertAdapter):
                 activation_delay_steps=int(elc.get("activation_delay_steps", 1)),
                 publish_deadline_steps=int(elc.get("publish_deadline_steps", 3100)),
                 max_publish_workers=int(elc.get("max_publish_workers", 2)),
+                max_prepare_pending=int(elc.get("max_prepare_pending", 2)),
                 evidence_quorum=_owner_quorum,
             )
         self._controller_config = cfg
@@ -801,6 +802,10 @@ class SparkLegacyExpertAdapter(LegacyExpertAdapter):
             raise
         self.connection = conn
         self.mesh = mesh
+        _pub_cache_dir = getattr(self, "_published_blob_cache_dir", None)
+        if _pub_cache_dir and _ta.is_checkpoint_free(getattr(self, "_run_object", None)):
+            from mesh.runtime.published_blob_cache import PublishedBlobCache
+            mesh._published_blob_cache = PublishedBlobCache(_pub_cache_dir)
         from mesh.control.ownership_epoch import dynamic_ownership_epochs_enabled as _dyn_ep_conn
         if _dyn_ep_conn(self._run_object):
             mesh.writer_auth_fn = self._sign_writer_auth
@@ -1866,6 +1871,10 @@ class MLXLegacyExpertAdapter(LegacyExpertAdapter):
             evidence_guard=self._learner_evidence_guard,
             require_signed_evidence=bool(self._learner_evidence_guard is not None),
         )
+        _pub_cache_dir = getattr(self, "_published_blob_cache_dir", None)
+        if _pub_cache_dir and _ta.is_checkpoint_free(run_object):
+            from mesh.runtime.published_blob_cache import PublishedBlobCache
+            self.mesh._published_blob_cache = PublishedBlobCache(_pub_cache_dir)
         if _dyn_active_mlx:
             self.mesh.writer_auth_fn = self._sign_writer_auth
             self.mesh.record_recent_evidence_for_failover = True
@@ -1904,6 +1913,7 @@ class MLXLegacyExpertAdapter(LegacyExpertAdapter):
                 activation_delay_steps=int(elc.get("activation_delay_steps", 1)),
                 publish_deadline_steps=int(elc.get("publish_deadline_steps", 3100)),
                 max_publish_workers=int(elc.get("max_publish_workers", 2)),
+                max_prepare_pending=int(elc.get("max_prepare_pending", 2)),
                 evidence_quorum=_owner_quorum,
             )
         self.controller = FederatedReLoRAAsyncController(
@@ -2381,6 +2391,7 @@ def attach_legacy_expert_adapter(
     learner_incarnation: int = 1,
     learner_evidence_guard: LearnerEvidenceGuard | None = None,
     expert_state_dir: Any = None,
+    published_blob_cache_dir: Any = None,
 ) -> LegacyExpertAdapter:
     """Attach a native Spark or MLX learner to the legacy backbone expert sharing lane.
 
@@ -2439,6 +2450,7 @@ def attach_legacy_expert_adapter(
                 f"custom attach_legacy_expert_adapter must return LegacyExpertAdapter, got {type(adapter).__name__}",
             )
         adapter._author_floor_dir = expert_state_dir
+        adapter._published_blob_cache_dir = published_blob_cache_dir
         if start:
             adapter.start()
         return adapter
@@ -2472,6 +2484,7 @@ def attach_legacy_expert_adapter(
             learner_evidence_guard=learner_evidence_guard,
         )
         adapter._author_floor_dir = expert_state_dir
+        adapter._published_blob_cache_dir = published_blob_cache_dir
         if start:
             adapter.start()
         return adapter
@@ -2502,6 +2515,7 @@ def attach_legacy_expert_adapter(
         learner_evidence_guard=learner_evidence_guard,
     )
     adapter._author_floor_dir = expert_state_dir
+    adapter._published_blob_cache_dir = published_blob_cache_dir
     from mesh.guards.spot_experts import on_expert_adapter as _spot_experts; _spot_experts(adapter, run_object)  # update_guards hook: sealed spot_continuation (absent: nothing)
     if start:
         adapter.start()

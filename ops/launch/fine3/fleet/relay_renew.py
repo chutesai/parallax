@@ -43,6 +43,7 @@ if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
 
 STAGED_ROLE, STAGED_OPERATOR, STAGED_NOW = "relay-role-cert.cbor", "operator-cert.cbor", "install-now"
+STAGED_CONTROL_BUNDLE, STATUS_FILE = "control-member-bundle.cbor", "status.json"
 DUE_FRACTION = 1.0 / 3.0          # renew when this part of the certificate's life is left
 DEFAULT_ROLE_TTL_MS = 7 * 86_400_000
 LISTEN_WAIT_S = 500.0             # as fleet/replace.py: a relay admitted at run time may wait for a head first
@@ -157,6 +158,78 @@ def decide(*, current: dict, staged: dict | None, staged_error: str = "", now_ms
     return {**out, "action": "expired" if left <= 0 else "missing", "why": staged_error or "no certificate is staged"}
 
 
+def format_status_alarms(rows: list[dict]) -> dict:
+    """Format per-relay renewal status records into operator-visible alarm lines and exit code.
+
+    Returns ``{"exit_code": 0 | 2, "lines": [...]}`` surfacing ``ALARM RENEW_FAILED``,
+    ``ALARM RENEW_CERT_EXPIRED``, and ``ALARM RENEW_CERT_MISSING`` for any unhealthy relay.
+    """
+    lines: list[str] = []
+    exit_code = 0
+    for row in rows:
+        host = str(row.get("host") or "?")
+        relay = row.get("relay", "?")
+        kind = "control-member" if row.get("is_control_member") else "ordinary"
+        state = str(row.get("state") or "unknown")
+        step = str(row.get("last_step") or "")
+        err = str(row.get("last_error") or "")
+        fails = int(row.get("consecutive_failures") or 0)
+        exp_s = row.get("expires_in_s")
+        if state == "failed":
+            exit_code = 2
+            lines.append(
+                f"ALARM RENEW_FAILED host={host} relay={relay} kind={kind} step={step} "
+                f"failures={fails} expires_in_s={exp_s} error={err}"
+            )
+        elif state == "expired":
+            exit_code = 2
+            lines.append(
+                f"ALARM RENEW_CERT_EXPIRED host={host} relay={relay} kind={kind} "
+                f"expires_in_s={exp_s} error={err}"
+            )
+        elif state == "missing":
+            exit_code = 2
+            lines.append(
+                f"ALARM RENEW_CERT_MISSING host={host} relay={relay} kind={kind} "
+                f"expires_in_s={exp_s} error={err}"
+            )
+        else:
+            lines.append(
+                f"RENEW_OK host={host} relay={relay} kind={kind} state={state} expires_in_s={exp_s}"
+            )
+    return {"exit_code": exit_code, "lines": lines}
+
+
+def _write_status(h: "RelayHost", *, state: str, last_step: str = "", last_error: str = "",
+                  expires_in_s: int | None = None, consecutive_failures: int = 0) -> None:
+    try:
+        h.staged.mkdir(parents=True, exist_ok=True)
+        doc = {
+            "host": h.host,
+            "relay": h.index,
+            "is_control_member": h.is_control_member(),
+            "state": state,
+            "last_step": last_step,
+            "last_error": last_error,
+            "expires_in_s": expires_in_s,
+            "consecutive_failures": int(consecutive_failures),
+            "updated_unix_ms": _now_ms(),
+        }
+        _atomic(h.staged / STATUS_FILE, (json.dumps(doc, sort_keys=True) + "\n").encode("utf-8"), mode=0o644)
+    except OSError:
+        pass
+
+
+def _prev_failures(h: "RelayHost") -> int:
+    try:
+        p = h.staged / STATUS_FILE
+        if p.is_file():
+            return int(json.loads(p.read_text()).get("consecutive_failures") or 0)
+    except Exception:
+        pass
+    return 0
+
+
 # --------------------------------------------------------------------------------------------- one relay host
 class RelayHost:
     """The relay ``index`` of this host as the kit laid it out, and the calls of the tree's own tools it needs.
@@ -193,6 +266,20 @@ class RelayHost:
     def run_object(self) -> dict:
         return self.fo._run_object(self.run_dir)
 
+    def is_control_member(self) -> bool:
+        from mesh.wire import cbor
+
+        if (self.volume / "runtime-relay.cbor").is_file():
+            return False
+        pid = bytes(self.identity().peer_id)
+        try:
+            for row in cbor.decode((self.run_dir / "relays.cbor").read_bytes()):
+                if bytes(row["peer_id"]) == pid:
+                    return "control_member_cert" in row
+        except Exception:
+            pass
+        return not self.r.get("runtime") and self.index < len(self.plan.get("voters") or ())
+
     def current_certs(self) -> tuple[bytes, bytes]:
         """(role certificate, operator certificate) the relay runs with now."""
         from mesh.wire import cbor
@@ -201,16 +288,33 @@ class RelayHost:
         if rt.is_file():
             row = cbor.decode(rt.read_bytes())
             return bytes(row["relay_cert"]), bytes(row["operator_cert"])
+        cm_cur = self.volume / "control-member-certs.cbor"
+        if cm_cur.is_file() and self.plan.get("control_member_cert_renewal"):
+            row = cbor.decode(cm_cur.read_bytes())
+            return bytes(row["relay_cert"]), bytes(row["operator_cert"])
         pid = bytes(self.identity().peer_id)
         for row in cbor.decode((self.run_dir / "relays.cbor").read_bytes()):
             if bytes(row["peer_id"]) == pid:
-                if "control_member_cert" in row:
+                if "control_member_cert" in row and not self.plan.get("control_member_cert_renewal"):
                     raise SystemExit(f"REFUSED_CONTROL_MEMBER: relay {self.index} is a control member of the ceremony; its three "
                                      "role certificates are named by the voter list and have no renewal in this tree")
                 return bytes(row["relay_cert"]), bytes(row["operator_cert"])
         raise SystemExit(f"relay {self.index}: no runtime relay document in {self.volume} and no row of the ceremony for its key")
 
+    def staged_control_bundle(self) -> dict | None:
+        from mesh.wire import cbor
+
+        p = self.staged / STAGED_CONTROL_BUNDLE
+        if not p.is_file():
+            return None
+        return cbor.decode(p.read_bytes())
+
     def staged_certs(self) -> tuple[bytes, bytes] | None:
+        if self.is_control_member() and self.plan.get("control_member_cert_renewal"):
+            b = self.staged_control_bundle()
+            if isinstance(b, dict) and b.get("relay_cert") and b.get("operator_cert"):
+                return bytes(b["relay_cert"]), bytes(b["operator_cert"])
+            return None
         a, b = self.staged / STAGED_ROLE, self.staged / STAGED_OPERATOR
         return (a.read_bytes(), b.read_bytes()) if a.is_file() and b.is_file() else None
 
@@ -223,7 +327,11 @@ class RelayHost:
             rc = ((pki or {}).get("relays") or {}).get(str(self.index))
             if pki and isinstance(rc, dict):
                 os.environ.update({"MESH_ETCD_TLS_CA": str(pki["ca_cert_path"]), "MESH_ETCD_TLS_CERT": str(rc["cert_path"]),
-                                   "MESH_ETCD_TLS_KEY": str(rc["key_path"])})
+                                   "MESH_ETCD_TLS_KEY": str(rc["key_path"]),
+                                   "MESH_GRPC_TLS": "1",
+                                   "MESH_GRPC_TLS_CA": str(pki["ca_cert_path"]),
+                                   "MESH_GRPC_TLS_CERT": str(rc["cert_path"]),
+                                   "MESH_GRPC_TLS_KEY": str(rc["key_path"])})
             from ops.launch.fine3 import fleet_ops as FO
 
             self._fo = FO
@@ -412,6 +520,126 @@ def renew(h: RelayHost, role_cert: bytes, operator_cert: bytes, *, listen_wait_s
             pass
 
 
+def renew_control_member(h: RelayHost, bundle: dict, *, timeout_s: float = 120.0, log=say) -> dict:
+    """In-place renewal of a control relay's three role certificates (relay, control-member, head-signer).
+
+    Signs a fresh peer-record with this host's own node key, submits the verified operator-signed bundle
+    to ``relays/0/pending-control-renewal/<peer_hex>``, and waits for the ``relays/registry`` leader to
+    commit it atomically (preserving live sessions when active; re-activating on recovery after lapse).
+    """
+    from mesh.control import control_member_renewal as CMR, relay_validator_service as RVS, schema as S
+    from mesh.control.client import Put
+    from mesh.wire import cbor, envelope, ids
+
+    t0 = time.time()
+    ident = h.identity()
+    own = bytes(ident.peer_id)
+    new_relay_cid = ids.cid(bytes(bundle["relay_cert"]))
+    new_cm_cid = ids.cid(bytes(bundle["control_member_cert"]))
+    new_hs_cid = ids.cid(bytes(bundle["head_signer_cert"]))
+    new_op_cid = ids.cid(bytes(bundle["operator_cert"]))
+    ro, store, vals, _relays = h.open()
+    try:
+        rp = S.Partition(ro["run_id"], "relays")
+        row, _ = store.get(rp.key("relay/" + own.hex()))
+        if row is None:
+            return {"ok": False, "step": "read", "why": "control store holds no relay record for this control member"}
+        mine = S.RELAY_RECORD.decode(row.value)
+        if mine["status"] == "active" and bytes(mine["role_cert_cid"]) == new_relay_cid:
+            _atomic(h.volume / "control-member-certs.cbor", cbor.encode(bundle), mode=0o600)
+            return {"ok": True, "step": "already", "seconds": 0.0, "peer_seq": int(mine["peer_seq"])}
+        disk_seq = 0
+        for sp in h.volume.rglob("peer.seq"):
+            try:
+                disk_seq = max(disk_seq, int(sp.read_text().strip()))
+            except (OSError, ValueError):
+                pass
+        etcd_pr_seq = 0
+        try:
+            pr_row, _ = store.get(f"/peer-records/{ro['run_id']}/{own.hex()}")
+            if pr_row is not None and pr_row.value:
+                etcd_pr_seq = int(envelope.open_envelope(pr_row.value)["_body"].get("seq", 0))
+        except Exception:
+            pass
+        next_peer_seq = max(int(mine["peer_seq"]), disk_seq, etcd_pr_seq) + 1
+        peer_rec = CMR.sign_control_member_peer_record(
+            run_object=ro,
+            relay_record=mine,
+            node_seed=bytes(ident.seed),
+            node_pubkey=bytes(ident.node_pubkey),
+            relay_cert=bytes(bundle["relay_cert"]),
+            control_member_cert=bytes(bundle["control_member_cert"]),
+            head_signer_cert=bytes(bundle["head_signer_cert"]),
+            peer_seq=next_peer_seq,
+        )
+        # Collect real validator-signed probe_evidence so the renewed term>=2 RelayRecord satisfies
+        # pxp2p validate_relay_set_with_genesis_set (probe_receipts_cid) and relay_rows_verified.
+        cap_slots = max(int(mine["capacity_slots"]), 64)
+        cand_rec = dict(
+            mine,
+            status="active",
+            term=int(mine["term"]) + 1,
+            role_cert_cid=new_relay_cid,
+            certificates=cbor.sorted_set([new_relay_cid, new_cm_cid, new_hs_cid, new_op_cid]),
+            peer_seq=next_peer_seq,
+            capacity_slots=cap_slots,
+        )
+        cand_rec.pop("gone_reason", None)
+        probe_evidence = RVS.collect_probe_evidence_from_validators(
+            vals,
+            binding=S.lineage_binding(**S.binding_of(ro)),
+            relay_record=cand_rec,
+            certificates=[
+                bytes(bundle["relay_cert"]),
+                bytes(bundle["control_member_cert"]),
+                bytes(bundle["head_signer_cert"]),
+                bytes(bundle["operator_cert"]),
+            ],
+            threshold=int(h.plan["validator_quorum"]),
+            tolerate_unreachable=True,
+        )
+        payload = {
+            **bundle,
+            "peer_record": peer_rec,
+            "probe_evidence": probe_evidence,
+            "capacity_slots": cap_slots,
+        }
+        res_key = rp.key("control-renewal-result/" + own.hex())
+        old_res, _ = store.get(res_key)
+        old_mod = int(old_res.mod_revision) if old_res is not None else 0
+        pkey = rp.key("pending-control-renewal/" + own.hex())
+        log(f"RENEW_CONTROL_SUBMIT relay={h.index} submitting operator-signed control-member bundle to relays/0")
+        if not store.txn([], [Put(pkey, cbor.encode(payload))], []).succeeded:
+            return {"ok": False, "step": "submit", "why": "etcd txn failed submitting pending-control-renewal"}
+        dl = time.monotonic() + float(timeout_s)
+        res = None
+        while time.monotonic() < dl:
+            cur, _ = store.get(res_key)
+            if cur is not None and int(cur.mod_revision) > old_mod:
+                res = cbor.decode(cur.value)
+                break
+            time.sleep(0.5)
+        if not isinstance(res, dict):
+            return {"ok": False, "step": "commit", "why": f"registry leader did not commit within {timeout_s:.0f} s"}
+        if not res.get("ok"):
+            return {"ok": False, "step": "commit", "why": f"{res.get('status')}: {res.get('reason')}"}
+        _atomic(h.volume / "control-member-certs.cbor", cbor.encode({**bundle, "peer_record": peer_rec}), mode=0o600)
+        row2, _ = store.get(rp.key("relay/" + own.hex()))
+        mine2 = S.RELAY_RECORD.decode(row2.value) if row2 is not None else mine
+        return {
+            "ok": True,
+            "step": "done",
+            "seconds": round(time.time() - t0, 1),
+            "out_of_set_s": 0.0,
+            "peer_seq": int(mine2["peer_seq"]),
+        }
+    finally:
+        try:
+            store.close()
+        except Exception:
+            pass
+
+
 def look(h: RelayHost, *, due_fraction: float = DUE_FRACTION, renew_fn=renew, now_ms: int | None = None, log=say) -> dict:
     """One look of the per-host timer. Returns the decision (with ``result`` when a renewal was tried)."""
     now = _now_ms() if now_ms is None else int(now_ms)
@@ -434,21 +662,33 @@ def look(h: RelayHost, *, due_fraction: float = DUE_FRACTION, renew_fn=renew, no
              "new_left_s": (int(staged["not_after_unix_ms"]) - now) // 1000}
     i = h.index
     if d["action"] == "not-due":
+        _write_status(h, state="not-due", last_step="check", expires_in_s=d["left_s"], consecutive_failures=0)
         return d
     if d["action"] in ("missing", "expired"):
+        _write_status(h, state=d["action"], last_step="check", last_error=d["why"],
+                      expires_in_s=d["left_s"], consecutive_failures=_prev_failures(h))
         log(f"RENEW_CERT_{'EXPIRED' if d['action'] == 'expired' else 'MISSING'} relay={i} serial={d['serial']} expires_in_s={d['left_s']} "
             f"of {d['life_s']}: {d['why']}. The operator signs the next one: `fleetctl renew role-cert --stage` where the operator key lives")
         return d
     log(f"RENEW_START relay={i} serial {d['serial']} (expires in {d['left_s']} s) -> serial {d['new_serial']} (lives {d['new_left_s']} s)")
-    res = renew_fn(h, staged_raw[0], staged_raw[1], log=log)
+    if h.is_control_member() and h.plan.get("control_member_cert_renewal") and renew_fn is renew:
+        bundle = h.staged_control_bundle()
+        res = renew_control_member(h, bundle, log=log) if bundle is not None else {"ok": False, "step": "stage", "why": "missing control-member-bundle.cbor"}
+    else:
+        res = renew_fn(h, staged_raw[0], staged_raw[1], log=log)
     d["result"] = res
     if res.get("ok"):
-        for name in (STAGED_ROLE, STAGED_OPERATOR, STAGED_NOW, "candidate.cbor"):
+        for name in (STAGED_ROLE, STAGED_OPERATOR, STAGED_CONTROL_BUNDLE, STAGED_NOW, "candidate.cbor"):
             (h.staged / name).unlink(missing_ok=True)
         (h.staged / "last.json").write_text(json.dumps({"at_unix_ms": _now_ms(), "serial": d["new_serial"], **res}, sort_keys=True) + "\n")
+        _write_status(h, state="renewed", last_step=str(res.get("step") or "done"),
+                      expires_in_s=d["new_left_s"], consecutive_failures=0)
         log(f"RENEWED relay={i} serial={d['new_serial']} valid_for_s={d['new_left_s']} took_s={res.get('seconds')} "
             f"out_of_the_signed_set_s={res.get('out_of_set_s')} peer_seq={res.get('peer_seq')} step={res.get('step')}")
     else:
+        fails = _prev_failures(h) + 1
+        _write_status(h, state="failed", last_step=str(res.get("step") or "renew"),
+                      last_error=str(res.get("why") or ""), expires_in_s=d["left_s"], consecutive_failures=fails)
         log(f"RENEW_FAILED relay={i} step={res.get('step')} why={res.get('why')} (tried again at the next look)")
     return d
 
@@ -498,6 +738,42 @@ def cmd_sign(a) -> int:
     return 0
 
 
+def cmd_sign_control(a) -> int:
+    """Where the operator seed lives: sign all three control-member role certificates + operator order."""
+    from mesh.control import control_member_renewal as CMR, schema as S
+    from mesh.wire import cbor
+    from ops.launch.fine3 import fleet_ops as FO
+
+    work = Path(a.work).resolve()
+    ro = FO._run_object(work / "run")
+    binding = S.lineage_binding(**S.binding_of(ro))
+    op_env = bytes(cbor.decode((work / "run" / "relays.cbor").read_bytes())[0]["operator_cert"])
+    bundle = CMR.sign_control_member_renewal_bundle(
+        run_object=ro,
+        binding=binding,
+        operator_cert=op_env,
+        operator_seed=FO._seed_file(a.operator_seed_file),
+        node_pubkey=bytes.fromhex(a.node_pubkey_hex),
+        seq=int(a.seq),
+        serial_base=int(a.serial),
+        valid_ms=None if a.valid_s is None else int(float(a.valid_s) * 1000),
+    )
+    out = Path(a.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    _atomic(out / STAGED_CONTROL_BUNDLE, cbor.encode(bundle), mode=0o644)
+    b = cert_body(bundle["relay_cert"])
+    print("RENEWAL_SIGNED " + json.dumps({
+        "serial": int(b["serial"]),
+        "seq": int(a.seq),
+        "control_member": True,
+        "relay_id": bytes(b["subject_peer_id"]).hex(),
+        "not_after_unix_ms": int(b["not_after_unix_ms"]),
+        "lives_s": (int(b["not_after_unix_ms"]) - int(b["not_before_unix_ms"])) // 1000,
+        "dir": str(out),
+    }, sort_keys=True), flush=True)
+    return 0
+
+
 def cmd_show(a) -> int:
     """On a relay host: the certificate in use and the staged one (no key is used for anything)."""
     plan = json.loads(Path(a.plan).read_text())
@@ -537,6 +813,15 @@ def main(argv=None) -> int:
     p.add_argument("--valid-s", type=float, default=None, help="shorter than the sealed lifetime (never longer)")
     p.add_argument("--out-dir", required=True)
     p.set_defaults(fn=cmd_sign)
+    p = sub.add_parser("sign-control", help="where the operator seed lives: sign all three control-member role certificates")
+    p.add_argument("--work", required=True)
+    p.add_argument("--node-pubkey-hex", required=True)
+    p.add_argument("--operator-seed-file", required=True)
+    p.add_argument("--seq", type=int, required=True)
+    p.add_argument("--serial", type=int, required=True)
+    p.add_argument("--valid-s", type=float, default=None)
+    p.add_argument("--out-dir", required=True)
+    p.set_defaults(fn=cmd_sign_control)
     for name, fn in (("watch", cmd_watch), ("show", cmd_show)):
         p = sub.add_parser(name)
         p.add_argument("--plan", required=True)

@@ -790,6 +790,7 @@ def learner_config_from_policy(
         run_epoch=run_epoch,
         state_device=state_device,
         require_adapter=True,
+        checkpoint_free=bool(policy.get("checkpoint_free", False)),
         **_trunk_outage.learner_fields(policy),
         **_operator_pause_learner_fields(policy),
     )
@@ -1109,22 +1110,57 @@ class LegacyTrunkAdapter:
 
     # -- trunk outage (sealed ``legacy_trunk_home.outage``; inert without it) ----------------------
 
+    def _housekeeping_refusals(self) -> list[dict[str, Any]]:
+        """Collect any unresolved housekeeping refusals (checkpoint low-disk/write refusal, blob cache refusal)."""
+        refs: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for obj in (
+            getattr(self, "_async_checkpoint_writer", None),
+            getattr(self, "_blob_cache", None),
+            getattr(getattr(self, "transport", None), "_cache", None),
+        ):
+            if obj is None or id(obj) in seen:
+                continue
+            seen.add(id(obj))
+            fn = getattr(obj, "housekeeping_refusals", None)
+            if callable(fn):
+                try:
+                    for item in fn() or ():
+                        if isinstance(item, dict):
+                            refs.append(dict(item))
+                except Exception:  # noqa: BLE001
+                    pass
+        return refs
+
     def trunk_health(self) -> dict[str, Any] | None:
-        """The learner's judgement of the trunk, or None when the run seals no outage policy."""
-        if not getattr(self.learner, "_outage_enabled", False):
+        """The learner's judgement of the trunk, or None when neither outage policy, checkpoint-free mode,
+        nor any housekeeping refusal is active."""
+        _cf = bool(getattr(getattr(self.learner, "cfg", None), "checkpoint_free", False))
+        refs = self._housekeeping_refusals()
+        if not getattr(self.learner, "_outage_enabled", False) and not _cf and not refs:
             return None
-        return dict(self.learner.health())
+        out = dict(self.learner.health())
+        if refs:
+            out["housekeeping_refusals"] = refs
+        return out
 
     def _report_trunk_health(self) -> None:
-        """One ``LEARNER_HEALTH`` line whenever the state (or the pause request) changes: the line the
-        supervisor's status endpoint and the fleet monitor read."""
+        """One ``LEARNER_HEALTH`` line whenever the state, pause request, or housekeeping refusals change:
+        the line the supervisor's status endpoint and the fleet monitor read."""
         health = self.trunk_health()
         if health is None:
             return
-        key = (health.get("state"), bool(health.get("pause")))
-        if key != getattr(self, "_reported_health", ("ok", False)):
+        ref_key = tuple(
+            (str(r.get("kind") or ""), str(r.get("reason") or ""))
+            for r in (health.get("housekeeping_refusals") or ())
+        )
+        key = (health.get("state"), bool(health.get("pause")), ref_key)
+        if key != getattr(self, "_reported_health", ("ok", False, ())):
             self._reported_health = key
-            print(f"LEARNER_HEALTH {json.dumps({'trunk': health}, sort_keys=True)}", flush=True)
+            payload: dict[str, Any] = {"trunk": health}
+            if getattr(getattr(self.learner, "cfg", None), "checkpoint_free", False):
+                payload["checkpoint_mode"] = "checkpoint-free"
+            print(f"LEARNER_HEALTH {json.dumps(payload, sort_keys=True)}", flush=True)
 
     def _pause_while_trunk_is_gone(self, step: int, *, swap: Callable[[], Any], sleep_s: float = 1.0) -> float:
         """The learner has trained its sealed number of steps into a full trunk outage: take no further
@@ -2382,6 +2418,7 @@ def attach_legacy_trunk_adapter(
     dist_trusted_only: bool = False,
     dist_own_url: str = "",
     relay_set_provider: Callable[[], Mapping[str, Any] | None] | None = None,
+    published_blob_cache_dir: str | os.PathLike | None = None,
 ) -> SparkLegacyTrunkAdapter | MLXLegacyTrunkAdapter:
     """Attach a native Spark or MLX learner to the legacy trunk home.
 
@@ -2502,6 +2539,9 @@ def attach_legacy_trunk_adapter(
                                              trusted_only=bool(dist_trusted_only), store_dir=dist_store_dir, own_url=str(dist_own_url or ""))
             if _fetcher is not None:
                 transport = _dist.MirrorBlobTransport(transport, _fetcher)
+        if bool(policy.get("checkpoint_free", False)) and published_blob_cache_dir:
+            from mesh.runtime.published_blob_cache import CachedTrunkBlobTransport, PublishedBlobCache
+            transport = CachedTrunkBlobTransport(transport, PublishedBlobCache(published_blob_cache_dir))
         owns_transport = True
 
     if backend == "cuda":
@@ -2557,7 +2597,7 @@ def attach_legacy_trunk_adapter(
         adapter.learner.set_owner_offer_resend(_quorum_hold_s)
 
     restored_info = None
-    if checkpoint_path is not None and Path(checkpoint_path).is_file():
+    if not bool(policy.get("checkpoint_free", False)) and checkpoint_path is not None and Path(checkpoint_path).is_file():
         try:
             restored_info = adapter.load_checkpoint(checkpoint_path)
         except Exception as _refusal:  # noqa: BLE001 - re-raised below, as before, unless the learner chose the fallback
@@ -2608,10 +2648,14 @@ def attach_legacy_trunk_adapter(
         ),
         "auth_mode": str(policy.get("auth_mode", "fleet_ed25519")),
         "install_mode": str(policy.get("install_mode", "async_unordered")),
+        "checkpoint_free": bool(adapter.learner.cfg.checkpoint_free),
         "restored_trunk_checkpoint": restored_info,
     }
     logger.info("LEGACY_TRUNK_EFFECTIVE_CONFIG %s", json.dumps(effective_summary, sort_keys=True))
     print(f"LEGACY_TRUNK_EFFECTIVE_CONFIG {json.dumps(effective_summary, sort_keys=True)}", flush=True)
+    if bool(adapter.learner.cfg.checkpoint_free):
+        _cf_health = {"checkpoint_mode": "checkpoint-free", "trunk": adapter.learner.health()}
+        print(f"LEARNER_HEALTH {json.dumps(_cf_health, sort_keys=True)}", flush=True)
 
     if start:
         adapter.start()

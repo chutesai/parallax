@@ -6329,6 +6329,14 @@ class BackboneExpertMesh:
             self.conn.record("evl_blob_fetch_failed")
             raise BackboneError(f"blob {cid[:16]}: nbytes must be positive")
 
+        _pub_cache = getattr(self, "_published_blob_cache", None)
+        if _pub_cache is not None and cid:
+            _cached = _pub_cache.get_b2(cid, namespace="expert", max_bytes=want)
+            if _cached is not None and len(_cached) == want and self._evl_cid_ok(cid, _cached):
+                self.conn.record("evl_blob_cache_hits")
+                self.conn.record("evl_blob_cache_hit_bytes", float(len(_cached)))
+                return _cached
+
         def _read_bounded(read_chunk, source: str) -> bytes:
             # Review r5 #3 / r6 #2,#4: read at most remaining+1 bytes per
             # chunk (an oversized body is detected at the first excess
@@ -6389,6 +6397,8 @@ class BackboneExpertMesh:
                         )
                     if not self._evl_cid_ok(cid, data):
                         raise BackboneError(f"blob {cid[:16]} content does not match its cid")
+                    if _pub_cache is not None and cid:
+                        _pub_cache.put_b2(cid, data, namespace="expert")
                     self._evl_monitor().note_item(time.monotonic() - fetch_started)
                     self.conn.record("evl_blob_fetch_ok")
                     self.conn.record("evl_blob_fetch_bytes", float(len(data)))
@@ -6439,6 +6449,8 @@ class BackboneExpertMesh:
                         )
                     if not self._evl_cid_ok(cid, data):
                         raise BackboneError(f"FetchBlob {cid[:16]} content does not match its cid")
+                    if _pub_cache is not None and cid:
+                        _pub_cache.put_b2(cid, data, namespace="expert")
                     retry.succeeded()
                     self.conn.record("evl_blob_fetch_fallback")
                     self.conn.record("evl_blob_fetch_bytes", float(len(data)))

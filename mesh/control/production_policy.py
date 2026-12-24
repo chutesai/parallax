@@ -256,11 +256,6 @@ _LTH_ALLOWED_KEYS = (
     "admission_poll_s",
     "anchor_windows",
     "anchored_due",
-    "checkpoint_every_seconds",
-    "checkpoint_every_steps",
-    "checkpoint_every_tokens",
-    "checkpoint_keep_count",
-    "checkpoint_min_free_gib",
     "ckpt_min_replicas",
     "client_mode",
     "close_budget",
@@ -399,8 +394,8 @@ _FINALIZE_ALLOWED_FLAGS = (
     "trunk_roster",
     "trunk_genesis_json",
     "home_status_port_base",
-    "checkpoint_every_steps",
-    "checkpoint_every_minutes",
+    "checkpoint_free",
+    "from_backbone_checkpoint",
     "trunk_outage",
     "view_handoff_budget_s",
     "accum_rows",
@@ -432,9 +427,8 @@ _UG_RECORDED_LEDGER_REASON = (
     "not asked for it and, without the key, runs the path before the key"
 )
 # Design ruling: the four aggregate bound keys are REQUIRED whenever
-# legacy_trunk_home.publication_additive is sealed (a cross-key rule of production; the additive key itself
-# stays PROOF-ONLY, so a production run that seals it is refused either way: first for each missing bound,
-# then for the key). Proof runs are not asked: other lanes' proof runs seal the additive key without bounds.
+# legacy_trunk_home.publication_additive is sealed in production (cross-key rule). Proof runs are not
+# asked: other lanes' proof runs seal the additive key without bounds.
 PUBLICATION_ADDITIVE_REQUIRED_BOUND_KEYS: tuple[str, ...] = tuple(TA.AGGREGATE_BOUND_KEYS)
 _AGGREGATE_BOUND_REQUIRED_WITH_ADDITIVE = (
     "; design ruling: REQUIRED with publication_additive in production (a production "
@@ -543,9 +537,17 @@ _UG_LEDGER_CLOCK_BOUND_REASON = (
     "of real learners, and a bound too tight reports an honest home"
 )
 
-# Spot validation of the math (update_guards.spot_*; mesh/guards/spot_validator.py): PROOF-ONLY. A production
-# run that seals any of them is refused by the key's own name. What would make them REQUIRED is in the reason.
-_UG_SPOT_PROOF_ONLY_KEYS: tuple[str, ...] = tuple(sorted(UG.SPOT_KEYS))
+# Spot validation of the math (update_guards.spot_*; mesh/guards/spot_validator.py): PROOF-ONLY except
+# `spot_data_span`, which is ALLOWED (signed batch spans used by both spot audit and the live CPU
+# small-cohort reference screen). Every other spot_* key stays PROOF-ONLY and is refused by name.
+_UG_SPOT_ALLOWED_KEYS: tuple[str, ...] = ("spot_data_span",)
+_UG_SPOT_ALLOWED_REASON = (
+    "an internal lane: signed data span (Envelope.data_span, mesh/guards/spot_span.py) naming the exact granted "
+    "batches trained in a window; verified by trunk homes against grant records and rechecked by both "
+    "independent checkers (test_home, test_checker_spans, prove_small_cohort_native_cpu). "
+    "ALLOWED in production so the live CPU small-cohort reference worker can replay exact granted windows"
+)
+_UG_SPOT_PROOF_ONLY_KEYS: tuple[str, ...] = tuple(sorted(UG.SPOT_KEYS - set(_UG_SPOT_ALLOWED_KEYS)))
 _UG_SPOT_PROOF_ONLY_REASON = (
     "an internal lane: spot validation of the math by the operator's trusted machines; proof-only: proven with real "
     "processes for the simulator's deterministic learner only (spot_exact). REQUIRED once (1) a replay backend "
@@ -570,12 +572,13 @@ _UG_DEBT_CAP_PROOF_ONLY_REASON = (
     "learner carries what was not credited, and the value is sealed from a measured run"
 )
 
-_UG_SMALL_COHORT_REF_PROOF_ONLY_KEYS: tuple[str, ...] = tuple(sorted(UG.SMALL_COHORT_REF_KEYS))
-_UG_SMALL_COHORT_REF_PROOF_ONLY_REASON = (
+_UG_SMALL_COHORT_REF_ALLOWED_KEYS: tuple[str, ...] = tuple(sorted(UG.SMALL_COHORT_REF_KEYS))
+_UG_SMALL_COHORT_REF_ALLOWED_REASON = (
     "an internal lane: synchronous pre-merge reference-worker screen for small cohorts (1..N offers), checking "
-    "direction and scale against the reference worker's same-window update (or held-out loss probe fallback) "
-    "before merging. Proof-only until a real hardware reference backend (spark/mlx) is implemented and "
-    "calibrated on hardware rounds"
+    "direction and scale against the live native_cpu reference worker (RunStack + PubFollower + CorpusBlocks) "
+    "on the home's CPU host before merging. ALLOWED in production: refuses sign-flip and 20x-scale lies at "
+    "cohorts 1..10 with 0 honest refusals, hostile matrix and kept bundles identical (test_native_cpu_reference_worker, "
+    "prove_small_cohort_native_cpu, pilot_four_hosts.json)"
 )
 
 _UG_PROFILE_PINNED_KEYS = tuple(
@@ -585,9 +588,10 @@ _UG_PROFILE_PINNED_KEYS = tuple(
         - set(_UG_FORBIDDEN_KEYS)
         - set(_UG_PROFILE_META_KEYS)
         - set(_UG_PROOF_ONLY_KEYS)
+        - set(_UG_SPOT_ALLOWED_KEYS)
         - set(_UG_SPOT_PROOF_ONLY_KEYS)
         - set(_UG_DEBT_CAP_PROOF_ONLY_KEYS)
-        - set(_UG_SMALL_COHORT_REF_PROOF_ONLY_KEYS)
+        - set(_UG_SMALL_COHORT_REF_ALLOWED_KEYS)
         - {UG.CALIBRATION_RECORD_KEY}      # a name, not a rule of the profile: its own REQUIRED row
     )
 )
@@ -652,6 +656,10 @@ _RELAY_TIER_POLICY_ALLOWED_KEYS = (
     "runtime_relay_no_head_wait",
     "signed_bootstrap",
     "genesis_relays_ordinary",
+    "relay_cert_renewal",
+    "control_member_cert_renewal",
+    "head_signer_replacement",
+    "store_role_auth",
     "services_archive_prune_retain_revs",
     "grants_archive_prune_retain_revs",
     "grants_terminal_prune_retain_revs",
@@ -702,7 +710,6 @@ _RELAY_TIER_POLICY_PROOF_ONLY_KEYS = (
     "grant_shard_balance",
     "head_publication",
     "request_line",
-    "relay_capacity",
 )
 # A relay's discovery sidecar serves peers outside the relay set by the admitted set its relay pushes.
 _RELAY_TIER_POLICY_SIDECAR_ADMISSION_GATE_REASON = (
@@ -718,9 +725,15 @@ _PURE_MEMO_PROOF_ONLY_KEYS = ("v", "signatures")
 _GRANT_SHARD_BALANCE_PROOF_ONLY_KEYS = ("v", "settle_s", "lease_ttl_s")
 _HEAD_PUBLICATION_PROOF_ONLY_KEYS = ("v", "store_priority", "fresh_first_s")
 _REQUEST_LINE_PROOF_ONLY_KEYS = ("v", "trunk_reads_outside_the_line")
-_RELAY_CAPACITY_PROOF_ONLY_KEYS = ("v", "native_encoder", "native_encoder_sha256", "shard_follower_poll_ms", "shard_leader_tick_ms", "mirror_pull_min_ms", "switch_interval_us",
-                                   "store_deadline_watch", "worker_health_probe_ms",
-                                   "forward_close_grace_ms")
+_RELAY_CAPACITY_ALLOWED_KEYS = ("v", "native_encoder", "native_encoder_sha256", "shard_follower_poll_ms", "shard_leader_tick_ms", "mirror_pull_min_ms", "switch_interval_us",
+                                "store_deadline_watch", "worker_health_probe_ms",
+                                "forward_close_grace_ms")
+_RELAY_CAPACITY_ALLOWED_REASON = (
+    "relay capacity lane (design ruling + REVIEW_relaycap.md fixes): 10/10 seeds passed at 1,024 learners on "
+    "the sealed layout at 8cbd3b2c5 (an unpublished measurement; 1,536 learners on 12 relays "
+    "failed twice: n1536_s101 and n1536_s101_r2); store_deadline_watch liveness monitor and native_encoder SHA-256 "
+    "release pin fixed and required in production"
+)
 # relay_tier_policy.wide_area (mesh/control/wide_area.py) and its sub-rows: PROOF-ONLY at merge, ALLOWED since both
 # rungs of design ruling 2 passed on the merged tree. Not REQUIRED by this table: the ruling requires
 # the block only of a run that admits learners outside the trusted hosts' own regions, which no sealed key
@@ -1061,6 +1074,35 @@ _SEC_PILOT_PROOF_ONLY_ROWS: dict[str, str] = {
     "legacy_trunk_home.relay_ids": "design ruling: trunk seats by relay key stay proof-only for the pilot",
 }
 
+# Promoted from PROOF-ONLY to ALLOWED in shift 18 (an internal lane) on the strength of an internal lane's real-process
+# 4-host rehearsal proofs (an unpublished measurement{1_r7,2_r10,3_r3,4_r7}) and real-etcd tests (tests/dyn/r0/test_item*).
+_RENEW_ALLOWED_ROWS: dict[str, str] = {
+    "relay_tier_policy.relay_cert_renewal": (
+        "an internal lane promoted to ALLOWED (an unpublished measurement 14/14 rc=0 on 4-host rehearsal, checker exact 57/57; "
+        "tests/dyn/r0/test_item1_relay_cert_renewal_eligibility.py 4/4): registry leader issues a fresh "
+        "relay-eligibility source and dependency vector at same-key re-admission, source projectors propagate it "
+        "across all partitions, and expired non-voter relays are fenced by cryptographic expiry proof"
+    ),
+    "relay_tier_policy.control_member_cert_renewal": (
+        "an internal lane promoted to ALLOWED (an unpublished measurement 16/16 rc=0 on 4-host rehearsal, zero-restart voter TLS "
+        "renewal, per-host relay-renew timers, checker exact 20/20; "
+        "tests/dyn/r0/test_item2_control_member_and_voter_renewal.py 5/5): in-place renewal of control-relay "
+        "and voter role certificates committed atomically by the registry leader and overlaid without restarting"
+    ),
+    "relay_tier_policy.head_signer_replacement": (
+        "an internal lane promoted to ALLOWED (an unpublished measurement 14/14 rc=0 on 4-host rehearsal, 2 control-relay hosts "
+        "lost and replaced sequentially, checker exact 18/18 & 25/25; "
+        "tests/dyn/r0/test_item3_head_signer_order.py 6/6): authorizes ordering a new head signer signed by the "
+        "dedicated operator key together with the validators' quorum (never by root)"
+    ),
+    "relay_tier_policy.store_role_auth": (
+        "an internal lane promoted to ALLOWED (an unpublished measurement 13/13 rc=0 on 4-host rehearsal, 43 RBAC users / 7 "
+        "least-privilege roles, 15/15 cross-role probes denied, live zero-restart CRL+user host revocation; "
+        "tests/dyn/r0/test_item4_store_role_auth_and_revocation.py 4/4; closes internal.14): enables role-based "
+        "control-store (etcd) RBAC authorization keyed on per-host role certificate CNs with live revocation"
+    ),
+}
+
 # design ruling, ruling 3 (the owner's ruling 3 of 2026-12-18): validator-granted trunk terms were
 # held PROOF-ONLY with the keys above since the security lane's merge and are ALLOWED now.
 _SIGNED_TERMS_ALLOWED_REASON = (
@@ -1352,6 +1394,15 @@ def _build_policy_table() -> dict[str, PolicyRow]:
     rows.extend(_rows("legacy_trunk_home", _LTH_REQUIRED_KEYS, PolicyClass.REQUIRED, "required trunk home authentication and genesis in production"))
     rows.append(
         PolicyRow(
+            "legacy_trunk_home.checkpoint_free",
+            PolicyClass.REQUIRED,
+            "design ruling of 2026-12-20: production learners write no local training checkpoints "
+            "(checkpoint-free; restart re-joins from published state with a verified published blob cache)",
+            owner_decision=True,
+        )
+    )
+    rows.append(
+        PolicyRow(
             "legacy_trunk_home.relay_egress_budget",
             PolicyClass.REQUIRED,
             "public fleet requires per-caller relay egress budget cap against bandwidth exhaustion",
@@ -1384,6 +1435,11 @@ def _build_policy_table() -> dict[str, PolicyRow]:
             requires_keys=("legacy_trunk_home.signed_terms",),
         ),
         PolicyRow("legacy_trunk_home.outer_arithmetic", PolicyClass.REQUIRED, "determinism: fixed-order arithmetic of the trunk outer step (the same published bytes on every processor type and thread count); a production run must seal value 1 (its homes, checkers and successor homes may be different processor types); the launch tool seals it at finalize"),
+        PolicyRow("legacy_trunk_home.checkpoint_every_steps", PolicyClass.PROOF_ONLY, "design ruling of 2026-12-20: production runs are checkpoint-free; local learner checkpoint cadence is proof-only", owner_decision=True),
+        PolicyRow("legacy_trunk_home.checkpoint_every_tokens", PolicyClass.PROOF_ONLY, "design ruling of 2026-12-20: production runs are checkpoint-free; local learner checkpoint cadence is proof-only", owner_decision=True),
+        PolicyRow("legacy_trunk_home.checkpoint_every_seconds", PolicyClass.PROOF_ONLY, "design ruling of 2026-12-20: production runs are checkpoint-free; local learner checkpoint cadence is proof-only", owner_decision=True),
+        PolicyRow("legacy_trunk_home.checkpoint_min_free_gib", PolicyClass.PROOF_ONLY, "design ruling of 2026-12-20: production runs are checkpoint-free; local learner checkpoint disk floor is proof-only", owner_decision=True),
+        PolicyRow("legacy_trunk_home.checkpoint_keep_count", PolicyClass.PROOF_ONLY, "design ruling of 2026-12-20: production runs are checkpoint-free; local learner checkpoint keep count is proof-only", owner_decision=True),
         PolicyRow("legacy_trunk_home.trunk_swarm", PolicyClass.PROOF_ONLY, "owner push-only rule: learners never listen or dial other learners"),
         PolicyRow("legacy_trunk_home.dist_mirrors", PolicyClass.PROOF_ONLY, "unproven trunk distribution mirror tier; proof-only until hardware proven"),
         PolicyRow("legacy_trunk_home.router_delta", PolicyClass.PROOF_ONLY, "unproven router delta bandwidth lever; proof-only until hardware proven"),
@@ -1400,7 +1456,7 @@ def _build_policy_table() -> dict[str, PolicyRow]:
         PolicyRow("legacy_trunk_home.max_seen_offers", PolicyClass.ALLOWED, "an internal lane: the offer ids a trunk home remembers for deduplication, at most, oldest first out (unset the ledger is unlimited unless fold_at_intake is sealed); at least 4096; design ruling on an internal lane: ALLOWED"),
         PolicyRow("legacy_trunk_home.guard_windows_live_only", PolicyClass.ALLOWED, "design ruling on an internal lane (design ruling 2): ALLOWED and sealed true by the production template. an internal lane: a fragment's checkpoint carries, of the redundant-assignment validator's pending and disputed windows, only that fragment's own, of the pending ones only those its version has not passed (a window key names its fragment and version: a passed one can never be compared), each sketch as float32 bytes; the home forgets the passed windows (without the key every fragment checkpoint carries the home's whole list as decimal text: 2.0 MB a fragment on a hardware run, 7.4 MB at its cap); changes the checkpoint description a successor home reads, no published state"),
         PolicyRow("legacy_trunk_home.offer_send_min_kbps", PolicyClass.ALLOWED, "design ruling: ALLOWED. an internal lane: the learner's offer send deadline grows with the offer's size (bytes * 8 / this rate, never under the fixed deadline); learner side only, changes no published state"),
-        PolicyRow("legacy_trunk_home.publication_additive", PolicyClass.PROOF_ONLY, "an internal lane: sparse low-bit additive publication (changes every published state and the blob kind learners install); proof-only, no real-hardware run; design ruling: stays proof-only, and in production it requires the four aggregate bound keys (a proof run is not asked for them)",
+        PolicyRow("legacy_trunk_home.publication_additive", PolicyClass.ALLOWED, "bw2/bw3: sparse low-bit bounded-remainder additive publication (MTAU); promoted to ALLOWED after cross-host arithmetic vector parity (25/25 + 52/52) and real GB10 launch-shape hardware proof (real1k_28_additive C1-C7 PASS, 2.353 MB median regular update, 4.59x reduction vs exact, 0 guard refusals, 0 bounded-remainder violations, 0 egress refusals, exact independent check); design ruling: in production it requires all four aggregate bound keys (a proof run is not asked for them)",
                   requires_keys=tuple(f"legacy_trunk_home.{_k}" for _k in PUBLICATION_ADDITIVE_REQUIRED_BOUND_KEYS)),
         PolicyRow("legacy_trunk_home.max_aggregate_rms_ppb", PolicyClass.ALLOWED, "an internal lane: the home's bound on the root mean square of what one published version displaces, sealed (parts per billion); sealed with the other three aggregate bound keys or not at all; the home then takes it from the verified run object, never from a bounds file or a runtime change, and a checker derives the remainder release of an additive version from it" + _AGGREGATE_BOUND_REQUIRED_WITH_ADDITIVE),
         PolicyRow("legacy_trunk_home.max_aggregate_abs_ppb", PolicyClass.ALLOWED, "an internal lane: the home's bound on the largest change of one value in a published version, sealed (parts per billion); see max_aggregate_rms_ppb" + _AGGREGATE_BOUND_REQUIRED_WITH_ADDITIVE),
@@ -1468,7 +1524,7 @@ def _build_policy_table() -> dict[str, PolicyRow]:
     rows.extend(_rows("expert_lane_config", ("v", "profile", "env"), PolicyClass.REQUIRED,
                       "the sealed expert lane block: its version, the profile's name and the variables it seals"))
     rows.extend(_rows("expert_lane_config", ("evidence_bytes_per_step", "state_bytes_per_step", "activation_delay_steps",
-                                             "publish_deadline_steps", "max_publish_workers"), PolicyClass.ALLOWED,
+                                             "publish_deadline_steps", "max_publish_workers", "max_prepare_pending"), PolicyClass.ALLOWED,
                       "bounded sizing value of the expert lane block (legacy_expert_profile validates the range)"))
     rows.extend(_rows("expert_lane_env", _EXPERT_LANE_ENV_PROFILE_KEYS, PolicyClass.ALLOWED,
                       "sealed by a reviewed expert profile (legacy_expert_profile); the value is not judged by this table"))
@@ -1534,9 +1590,10 @@ def _build_policy_table() -> dict[str, PolicyRow]:
     rows.append(PolicyRow("update_guards.recorded_ledger", PolicyClass.REQUIRED, _UG_RECORDED_LEDGER_REASON))
     rows.append(PolicyRow("update_guards.ledger_clock_bound_ms", PolicyClass.PROOF_ONLY, _UG_LEDGER_CLOCK_BOUND_REASON))
     rows.append(PolicyRow("update_guards.reference_verdicts", PolicyClass.PROOF_ONLY, _UG_REFERENCE_VERDICTS_REASON))
+    rows.extend(_rows("update_guards", _UG_SPOT_ALLOWED_KEYS, PolicyClass.ALLOWED, _UG_SPOT_ALLOWED_REASON))
     rows.extend(_rows("update_guards", _UG_SPOT_PROOF_ONLY_KEYS, PolicyClass.PROOF_ONLY, _UG_SPOT_PROOF_ONLY_REASON))
     rows.extend(_rows("update_guards", _UG_DEBT_CAP_PROOF_ONLY_KEYS, PolicyClass.PROOF_ONLY, _UG_DEBT_CAP_PROOF_ONLY_REASON))
-    rows.extend(_rows("update_guards", _UG_SMALL_COHORT_REF_PROOF_ONLY_KEYS, PolicyClass.PROOF_ONLY, _UG_SMALL_COHORT_REF_PROOF_ONLY_REASON))
+    rows.extend(_rows("update_guards", _UG_SMALL_COHORT_REF_ALLOWED_KEYS, PolicyClass.ALLOWED, _UG_SMALL_COHORT_REF_ALLOWED_REASON))
     rows.extend(_rows("update_guards", UG_PRODUCTION_REQUIRED_RULE_KEYS, PolicyClass.REQUIRED, _UG_REQUIRED_RULE_KEY_REASON))
     rows.append(PolicyRow(f"update_guards.{UG_CALIBRATION_RECORD_KEY}", PolicyClass.REQUIRED, _UG_CALIBRATION_RECORD_REASON))
     rows.append(PolicyRow("update_guards.aggregation_mode", PolicyClass.REQUIRED, _UG_AGGREGATION_MODE_REASON))
@@ -1686,12 +1743,13 @@ def _build_policy_table() -> dict[str, PolicyRow]:
             "scale lane, seventh shift: relay request line sub-keys stay proof-only until reviewed",
         )
     )
+    rows.append(PolicyRow("relay_tier_policy.relay_capacity", PolicyClass.ALLOWED, _RELAY_CAPACITY_ALLOWED_REASON))
     rows.extend(
         _rows(
             "relay_capacity",
-            _RELAY_CAPACITY_PROOF_ONLY_KEYS,
-            PolicyClass.PROOF_ONLY,
-            "relay capacity lane: sub-keys that take interpreter work out of a relay process stay proof-only until reviewed",
+            _RELAY_CAPACITY_ALLOWED_KEYS,
+            PolicyClass.ALLOWED,
+            _RELAY_CAPACITY_ALLOWED_REASON,
         )
     )
     rows.append(PolicyRow("relay_tier_policy.wide_area", PolicyClass.ALLOWED, _WIDE_AREA_ALLOWED_REASON))
@@ -1822,7 +1880,11 @@ def _build_policy_table() -> dict[str, PolicyRow]:
         PolicyRow("template.production_eligible", PolicyClass.ALLOWED, "template production eligibility declaration"),
         PolicyRow("template.optimized_recipe", PolicyClass.ALLOWED, "template optimized recipe selector"),
         PolicyRow("template.ordered_reductions", PolicyClass.ALLOWED, "template ordered reductions selector"),
-        PolicyRow("template.join_transport", PolicyClass.PROOF_ONLY, "join export transport (sealed as model.join_transport: derived tensors not stored, bank chunks in the mixed coding) is exact and checked against the unchanged manifest, but stays proof-only until one launch-shape cold join per capacity class has passed unpublished engineering notes", owner_decision=True),
+        PolicyRow("template.join_transport", PolicyClass.ALLOWED,
+                  "join export transport (sealed as model.join_transport: derived tensors not stored, bank chunks in "
+                  "the mixed coding) passed launch-shape cold join on DGX Spark (an internal lane a hardware run: 15.73 GB rx < 20 GB "
+                  "rule, complete manifest read-back; an unpublished measurement); sealed in the "
+                  "production template", owner_decision=True),
         PolicyRow("template.corpus", PolicyClass.ALLOWED, "template corpus layout block"),
         PolicyRow("template.relay_count", PolicyClass.ALLOWED, "template default relay count directive"),
         PolicyRow("template.shape", PolicyClass.ALLOWED, "template model shape identifier"),
@@ -1858,13 +1920,15 @@ def _build_policy_table() -> dict[str, PolicyRow]:
     # ---- finalize CLI flags ----
     rows.extend([
         PolicyRow("flag.finalize.experimental_learner_tier", PolicyClass.ALLOWED, "design ruling of 2026-12-18 (design ruling, item 1): run.learner_tier is REQUIRED in production, so the flag that permits sealing it keeps its name and is accepted with --production (it was refused there); it seals nothing by itself, and a run that is not production still needs it to seal the tier"),
+        PolicyRow("flag.finalize.checkpoint_every_steps", PolicyClass.PROOF_ONLY, "design ruling of 2026-12-20: production runs are checkpoint-free; local learner checkpoint cadence flag is proof-only", owner_decision=True),
+        PolicyRow("flag.finalize.checkpoint_every_minutes", PolicyClass.PROOF_ONLY, "design ruling of 2026-12-20: production runs are checkpoint-free; local learner checkpoint cadence flag is proof-only", owner_decision=True),
         PolicyRow("flag.finalize.trunk_outer_arithmetic", PolicyClass.PROOF_ONLY, "determinism: only the value 0 counts as set (it leaves legacy_trunk_home.outer_arithmetic out: the library arithmetic of runs made before the key, one processor family only) and is refused with --production; 1 and the default seal the REQUIRED key and are accepted"),
         PolicyRow("flag.finalize.trunk_publication_grid", PolicyClass.PROOF_ONLY, "design ruling: seals legacy_trunk_home.publication_grid, a proof-only key; refused with --production"),
         PolicyRow("flag.finalize.trunk_halt_resume_pubkey", PolicyClass.ALLOWED, "seals legacy_trunk_home.halt_resume_pubkey: the operator public key (hex or a file) that alone resumes a halted fragment, or 'generate' for a new key pair; refused when it equals the root key, the control service key, the ceremony operator key or a home key"),
         PolicyRow("flag.finalize.trunk_max_cohort_per_round", PolicyClass.ALLOWED, "design ruling: the cadence flags are ALLOWED; seals legacy_trunk_home.max_cohort_per_round"),
         PolicyRow("flag.finalize.trunk_fixed_round_clock_s", PolicyClass.ALLOWED, "design ruling: the cadence flags are ALLOWED; seals legacy_trunk_home.fixed_round_clock_s together with the cohort cap (the publication cadence)"),
         PolicyRow("flag.finalize.trunk_home_flag", PolicyClass.ALLOWED, "the flag itself is ALLOWED: each key it names is judged by its own row (offer_send_min_kbps ALLOWED; publication_direct_fallback and router_gate_bf16 PROOF-ONLY, refused with --production)"),
-        PolicyRow("flag.finalize.trunk_publication_additive", PolicyClass.PROOF_ONLY, "an internal lane: seals legacy_trunk_home.publication_additive, a proof-only key; refused with --production; design ruling: stays proof-only"),
+        PolicyRow("flag.finalize.trunk_publication_additive", PolicyClass.ALLOWED, "bw2/bw3: seals legacy_trunk_home.publication_additive (ALLOWED after cross-host vector parity and real1k_28_additive GB10 launch-shape hardware proof; requires all four aggregate bound keys in production per design ruling)"),
         PolicyRow("flag.finalize.trunk_router_additive", PolicyClass.PROOF_ONLY, "an internal lane: seals legacy_trunk_home.router_additive, a proof-only key; refused with --production; design ruling: stays proof-only"),
         PolicyRow("flag.finalize.pq_kex", PolicyClass.PROOF_ONLY, "an internal lane: seals transport_security.pq_kex, a proof-only key; refused with --production"),
         PolicyRow("flag.finalize.content_keys", PolicyClass.PROOF_ONLY, "an internal lane: seals transport_security.content_keys (relays serve learners sealed envelopes), a proof-only key; refused with --production"),
@@ -1915,6 +1979,10 @@ def _build_policy_table() -> dict[str, PolicyRow]:
         if key not in table:
             raise ValueError(f"POLICY_TABLE has no row to hold proof-only: {key}")
         table[key] = PolicyRow(key, PolicyClass.PROOF_ONLY, reason)
+    for key, reason in _RENEW_ALLOWED_ROWS.items():
+        if key not in table:
+            raise ValueError(f"POLICY_TABLE has no row to promote allowed: {key}")
+        table[key] = PolicyRow(key, PolicyClass.ALLOWED, reason)
     if "legacy_trunk_home.signed_terms" not in table:
         raise ValueError("POLICY_TABLE has no row for legacy_trunk_home.signed_terms")
     table["legacy_trunk_home.signed_terms"] = PolicyRow(
@@ -2055,6 +2123,7 @@ def expected_registry_keys(
         "runtime_relay_no_head_wait",
         "signed_bootstrap",
         "genesis_relays_ordinary",
+    "relay_cert_renewal",
         "relay_session_recovery",
     ):
         keys.add(f"relay_tier_policy.{k}")
@@ -2068,7 +2137,7 @@ def expected_registry_keys(
         keys.add(f"head_publication.{k}")
     for k in _REQUEST_LINE_PROOF_ONLY_KEYS:
         keys.add(f"request_line.{k}")
-    for k in _RELAY_CAPACITY_PROOF_ONLY_KEYS:
+    for k in _RELAY_CAPACITY_ALLOWED_KEYS:
         keys.add(f"relay_capacity.{k}")
     for k in (*_WIDE_AREA_ALLOWED_KEYS, *_WIDE_AREA_PROOF_ONLY_KEYS):
         keys.add(f"wide_area.{k}")
@@ -2237,6 +2306,36 @@ def _emit_refusal(code: str, msg: str, *, as_system_exit: bool) -> None:
     raise ProductionPolicyError(code, msg)
 
 
+def enforce_relay_capacity_production_rules(obj: Mapping[str, Any], *, where: str, as_system_exit: bool = False) -> None:
+    """Enforce production rules for ``relay_tier_policy.relay_capacity`` (REVIEW_relaycap.md):
+    1. The block must pass ``mesh.control.relay_capacity.validate``.
+    2. Whenever ``native_encoder: true`` is sealed in production, ``native_encoder_sha256`` (64 lower-case
+       hex characters) is REQUIRED so a trusted relay never loads an unpinned native shared library.
+    """
+    rtp = obj.get("relay_tier_policy") if isinstance(obj, Mapping) else None
+    rc_block = rtp.get("relay_capacity") if isinstance(rtp, Mapping) else None
+    if rc_block is None:
+        return
+    from mesh.control import relay_capacity as _rc
+
+    try:
+        validated = _rc.validate(rc_block)
+    except Exception as exc:  # noqa: BLE001
+        _emit_refusal(
+            "REFUSED_POLICY",
+            f"{where}: relay_tier_policy.relay_capacity: it is refused by its validator ({exc})",
+            as_system_exit=as_system_exit,
+        )
+        return
+    if validated.get("native_encoder") is True and not validated.get("native_encoder_sha256"):
+        _emit_refusal(
+            "REFUSED_MISSING_REQUIRED_KEY",
+            f"{where}: relay_tier_policy.relay_capacity.native_encoder_sha256 is REQUIRED in production "
+            "when native_encoder is true (REVIEW_relaycap.md)",
+            as_system_exit=as_system_exit,
+        )
+
+
 def _refuse_join_transport_in_production(value: Any, *, where: str, as_system_exit: bool) -> None:
     """template.join_transport / model.join_transport on a production run (the row is PROOF-ONLY)."""
     if value is None or value == "":
@@ -2356,8 +2455,7 @@ def _check_additive_requires_aggregate_bounds(
             f"{where}: legacy_trunk_home.publication_additive requires "
             + ", ".join(f"legacy_trunk_home.{k}" for k in missing)
             + " in production (design ruling, design ruling: the four aggregate bound keys are REQUIRED "
-            "with publication_additive; without them the remainder shift a record states is trusted). "
-            "The additive key is proof-only and is refused in production with the bounds sealed too",
+            "with publication_additive; without them the remainder shift a record states is trusted)",
             as_system_exit=as_system_exit,
         )
 
@@ -2690,6 +2788,7 @@ def _check_lth_mapping(
     finalize_seals_outer_arithmetic: bool = False,
     finalize_seals_owner_host_genesis: bool = False,
     finalize_seals_halt_resume: bool = False,
+    finalize_seals_checkpoint_free: bool = False,
 ) -> None:
     if production:
         # before the loop below refuses the additive key as proof-only: name the bounds it lacks
@@ -2941,6 +3040,33 @@ def _check_lth_mapping(
             f"--trunk-halt-resume-pubkey: the operator's public key, a file holding it, or 'generate'; {_hr_row.reason})",
             as_system_exit=as_system_exit,
         )
+
+    # design ruling of 2026-12-20: production learners are checkpoint-free (no local training checkpoints,
+    # no capture stall, no checkpoint disk floor; restart re-joins from published state with a verified
+    # published blob cache).
+    _cf_row = classify_key("legacy_trunk_home.checkpoint_free")
+    _cf_val = lth.get("checkpoint_free")
+    if _cf_val is None and finalize_seals_checkpoint_free:
+        _cf_val = True
+    if _cf_val is not True:
+        _emit_refusal(
+            "REFUSED_MISSING_REQUIRED_KEY" if _cf_val is None else "REFUSED_POLICY",
+            f"legacy_trunk_home.checkpoint_free=True is REQUIRED on --production runs ({_cf_row.reason})",
+            as_system_exit=as_system_exit,
+        )
+    for _ck_key in (
+        "checkpoint_every_steps",
+        "checkpoint_every_tokens",
+        "checkpoint_every_seconds",
+        "checkpoint_min_free_gib",
+        "checkpoint_keep_count",
+    ):
+        if int(lth.get(_ck_key, 0) or 0) != 0:
+            _emit_refusal(
+                "REFUSED_POLICY",
+                f"legacy_trunk_home.{_ck_key}={lth.get(_ck_key)!r} is forbidden when legacy_trunk_home.checkpoint_free=True",
+                as_system_exit=as_system_exit,
+            )
 
     if require_complete:
         for req_key in _LTH_REQUIRED_KEYS:
@@ -3277,14 +3403,6 @@ def _enforce_update_guards_production(
             as_system_exit=as_system_exit,
         )
 
-    # Small-cohort synchronous reference screening is PROOF-ONLY until real hardware reference backends exist.
-    for key in sorted(k for k in norm if k in _UG_SMALL_COHORT_REF_PROOF_ONLY_KEYS):
-        _emit_refusal(
-            "REFUSED_PROOF_ONLY_KEY",
-            f"{where}: update_guards.{key} is PROOF-ONLY and is refused in production ({_UG_SMALL_COHORT_REF_PROOF_ONLY_REASON})",
-            as_system_exit=as_system_exit,
-        )
-
     # The key of the design ruling, refused with its own name: left out or sealed off.
     if norm.get("recorded_ledger") is not True:
         _emit_refusal(
@@ -3339,7 +3457,14 @@ def _enforce_update_guards_production(
                 as_system_exit=as_system_exit,
             )
 
-    skip = set(UG_PRODUCTION_CALIBRATION_RANGES) | set(_UG_FORBIDDEN_KEYS) | set(_UG_PROFILE_META_KEYS) | {UG_CALIBRATION_RECORD_KEY}
+    skip = (
+        set(UG_PRODUCTION_CALIBRATION_RANGES)
+        | set(_UG_FORBIDDEN_KEYS)
+        | set(_UG_PROFILE_META_KEYS)
+        | {UG_CALIBRATION_RECORD_KEY}
+        | set(_UG_SPOT_ALLOWED_KEYS)
+        | set(_UG_SMALL_COHORT_REF_ALLOWED_KEYS)
+    )
     for key in sorted(set(_UG_REVIEWED_PROFILE) | set(norm)):
         if key in skip:
             continue
@@ -3450,6 +3575,7 @@ def _enforce_relay_tier_policy_production(
                 f"{where}: relay_tier_policy.store_recovery: {_sr_why}",
                 as_system_exit=as_system_exit,
             )
+    enforce_relay_capacity_production_rules({"relay_tier_policy": rtp}, where=where, as_system_exit=as_system_exit)
     if isinstance(rtp.get(_WA.KEY), Mapping):
         for field in _WIDE_AREA_PROOF_ONLY_KEYS:
             if rtp[_WA.KEY].get(field) is not None:
@@ -4170,6 +4296,7 @@ def enforce_finalize_policy(
         finalize_seals_outer_arithmetic=getattr(args, "trunk_outer_arithmetic", None) in (None, 1),
         finalize_seals_owner_host_genesis=_flag_is_set(args, "owner_host_genesis_bank"),
         finalize_seals_halt_resume=_flag_is_set(args, "trunk_halt_resume_pubkey"),
+        finalize_seals_checkpoint_free=bool(getattr(args, "checkpoint_free", False)),
     )
     # design ruling 1: before the model export, from what prepare sealed and the template names
     _require_signed_terms_above_the_cap(

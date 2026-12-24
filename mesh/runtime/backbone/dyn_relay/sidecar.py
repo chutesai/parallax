@@ -1396,6 +1396,17 @@ class RelaySidecar:
         if self._cancelled() or self.proc.poll() is not None:
             return
         now = _now_ms(None)
+        pending_own = getattr(self, "_pending_own_peer_body", None)
+        if isinstance(pending_own, dict):
+            try:
+                new_seq = self.client.publish_peer_record(pending_own)
+                _adopt_published_peer(self.spec, new_seq, now)
+                self._pending_own_peer_body = None
+                sync0 = getattr(self, "on_peer_sync", None)
+                if callable(sync0):
+                    sync0(self.spec.peer_records, now, renewed=True)
+            except Exception:
+                pass
         renewed = bool(_renew_our_peer(self.spec, self.client, now))
         sync = getattr(self, "on_peer_sync", None)
         if callable(sync):
@@ -1418,7 +1429,51 @@ class RelaySidecar:
             if type(named) is int and named < self.floor_seq:
                 self._behind(named, "signed head is below the persisted floor")
                 return
-        packed, bodies = bootstrap_material(self.run_dir, self.spec.head_source, self.spec.peer_records, followups=True)
+        pub_peers = dict(self.spec.peer_records)
+        overlay_fn = getattr(self, "peer_record_overlay", None)
+        if callable(overlay_fn):
+            try:
+                ov_peers = overlay_fn() or {}
+            except Exception:
+                ov_peers = {}
+            if ov_peers:
+                # Only apply an overlaid peer_record when its role_cert_cids matches the
+                # head's committed RelaySet entry for that peer (never mismatch old heads).
+                rs_roles = {}
+                try:
+                    ptr_body = S.HEAD_POINTER.decode(envelope.open_envelope(pointer)["body"])
+                    h_raw = self.spec.head_source.required_get(ptr_body["head_cid"])
+                    if h_raw is not None:
+                        h_body = S.CONTROL_HEAD.decode(envelope.open_envelope(h_raw)["body"])
+                        rs_raw = self.spec.head_source.required_get(h_body["relay_set_cid"])
+                        if rs_raw is not None:
+                            rs_body = envelope.open_envelope(rs_raw)["_body"]
+                            rs_roles = {bytes(e["peer_id"]): bytes(e["role_cert_cid"]) for e in rs_body.get("entries", ())}
+                except Exception:
+                    rs_roles = {}
+                for ov_pid, ov_raw in ov_peers.items():
+                    if not isinstance(ov_raw, (bytes, bytearray)):
+                        continue
+                    try:
+                        ov_body = envelope.open_envelope(bytes(ov_raw))["_body"]
+                    except Exception:
+                        continue
+                    want_role = rs_roles.get(ov_pid)
+                    if want_role is not None and want_role not in ov_body.get("role_cert_cids", ()):
+                        continue
+                    cur_raw = pub_peers.get(ov_pid)
+                    cur_seq = 0
+                    cur_matches = False
+                    if isinstance(cur_raw, (bytes, bytearray)):
+                        try:
+                            cur_body = envelope.open_envelope(bytes(cur_raw))["_body"]
+                            cur_seq = int(cur_body.get("seq", 0))
+                            cur_matches = want_role is None or want_role in cur_body.get("role_cert_cids", ())
+                        except Exception:
+                            cur_seq = 0
+                    if int(ov_body.get("seq", 0)) > cur_seq or not cur_matches:
+                        pub_peers[ov_pid] = bytes(ov_raw)
+        packed, bodies = bootstrap_material(self.run_dir, self.spec.head_source, pub_peers, followups=True)
         doc = cbor.decode(packed)
         head_body = S.CONTROL_HEAD.decode(
             envelope.open_envelope(doc["control_head"])["body"]
@@ -1503,6 +1558,20 @@ class RelaySidecar:
         if self._cancelled():
             return
         self._commit_floor(seq, head_cid)
+        if self.peer_id in pub_peers and pub_peers[self.peer_id] != self.spec.peer_records.get(self.peer_id):
+            # Our own control-member/relay role_cert_cid just rotated into the published head;
+            # sync disk peer-record.cbor + peer.seq as soon as pxp2p promotes candidate -> world.
+            ov_body = dict(envelope.open_envelope(pub_peers[self.peer_id])["_body"])
+            self._pending_own_peer_body = ov_body
+            try:
+                new_seq = self.client.publish_peer_record(ov_body)
+                _adopt_published_peer(self.spec, new_seq, now)
+                self._pending_own_peer_body = None
+                if callable(sync):
+                    sync(self.spec.peer_records, now, renewed=True)
+            except Exception:
+                # Candidate head may still be collecting diverse provenance; retried on next tick.
+                pass
         self._published_pages = frozenset(pages) if self._publication_base_match else frozenset()
         self._published_pointer = doc['head_pointer']
         self.behind_since_mono = None

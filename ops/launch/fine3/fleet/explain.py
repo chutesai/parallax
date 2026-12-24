@@ -37,7 +37,7 @@ GATES = {
     "gateway": "from the gateway host every signer is reached through its firewall; the admission coordinator answers; the "
                "public parameters are served and verify under both pins (root key, run CA)",
     "owners": "an owner map is published by an assigner; the owner slots are registered at a relay",
-    "homes": "each trunk home's status page says started",
+    "homes": "each trunk home's status page says started (and when small_cohort_reference is enabled, reference-worker reports backend=native_cpu)",
     "watch": "the alarms watcher of this host is active and has written a HEARTBEAT line to its log",
 }
 
@@ -189,12 +189,25 @@ def model_work_tree(plan: dict) -> tuple[list[str], dict[str, list[str]]]:
     for v in plan["voters"]:
         files += [f"pki/etcd_voters/{v['index']}/cert.pem", f"pki/etcd_voters/{v['index']}/key.pem"]
         private[f"pki/etcd_voters/{v['index']}/key.pem"] = [v["host"]]
+    st = plan.get("standby_store")
+    if st:
+        files += [f"pki/etcd_voters/{st['name']}.crt", f"pki/etcd_voters/{st['name']}.key"]
+        private[f"pki/etcd_voters/{st['name']}.key"] = [st["host"]]
     for v in plan["validators"]:
+        # admission signer server TLS pair
+        files += [f"pki/admission/admission-signer-{v['id']}.crt", f"pki/admission/admission-signer-{v['id']}.key"]
+        private[f"pki/admission/admission-signer-{v['id']}.key"] = [v["host"]]
         # the server certificate of a relay membership validator: issued by the second sheet when the plan has
         # host mobility; its key is the validator host's whether or not the file exists
         private[f"pki/validators/{v['id']}.key"] = [v["host"]]
-        if plan.get("mobility"):
+        if PL.needs_relay_validators(plan):
             files += [f"pki/validators/{v['id']}.crt", f"pki/validators/{v['id']}.key"]
+    gw_hosts = [g["host"] for g in plan.get("gateways") or []]
+    if gw_hosts:
+        files += ["pki/admission/admission-coordinator.crt", "pki/admission/admission-coordinator.key",
+                  "pki/admission/admission-coordinator-client.crt", "pki/admission/admission-coordinator-client.key"]
+        private["pki/admission/admission-coordinator.key"] = gw_hosts
+        private["pki/admission/admission-coordinator-client.key"] = gw_hosts
     for r in plan["relays"]:
         files += [f"pki/relays/{r['index']}/cert.pem", f"pki/relays/{r['index']}/key.pem",
                   f"volumes/relay-{r['index']}/node.key", f"volumes/relay-{r['index']}/control.key"]
@@ -205,6 +218,10 @@ def model_work_tree(plan: dict) -> tuple[list[str], dict[str, list[str]]]:
         files += [f"trunk_home_keys/home-{i}.key", f"pki/trunk_homes/home-{i}.crt", f"pki/trunk_homes/home-{i}.key"]
         private[f"trunk_home_keys/home-{i}.key"] = [h["host"]]
         private[f"pki/trunk_homes/home-{i}.key"] = [h["host"]]
+    if isinstance(plan.get("small_cohort_reference"), dict) and plan["small_cohort_reference"].get("enabled"):
+        files += ["keys/reference-corpus.seed", "keys/reference-corpus.pub", "keys/canon-allow-reference.pub",
+                  "export/export_meta.json"]
+        private["keys/reference-corpus.seed"] = sorted({h["host"] for h in plan["homes"]})
     return files, private
 
 

@@ -69,9 +69,13 @@ def _facts_line(role: str, it: dict) -> str:
     if role == "owner":
         if "phase" not in f:
             return ""
+        fenced_n = float(f.get("quarantine_evidence_fenced") or 0.0)
         return (f"phase={f.get('phase')} fenced={f.get('fenced')} term={f.get('term')} status_age={fmt_age(f.get('status_age_s'))} "
                 f"folds_since_this_start={f.get('folds_since_this_start')} folds_replayed_at_start={f.get('folds_replayed_at_start')} "
-                f"folds_all={f.get('folds_all')} evidence_received={f.get('evidence_received')} rss={_gib(f.get('rss_bytes'))} "
+                f"folds_all={f.get('folds_all')} evidence_received={f.get('evidence_received')} "
+                f"verified={f.get('owner_guard_verified', 0)} admitted={f.get('evidence_admitted', 0)} "
+                f"quarantine_evidence_fenced={fenced_n:.0f} unchanged_digest={f.get('unchanged_digest_versions', 0)} "
+                f"rekeys={f.get('keyframe_version_steps', 0)} rss={_gib(f.get('rss_bytes'))} "
                 f"dropped={json.dumps(f.get('rows_dropped_by_reason')) if f.get('rows_dropped_by_reason') else 'none'}")
     if role == "learner":
         if "step" not in f:

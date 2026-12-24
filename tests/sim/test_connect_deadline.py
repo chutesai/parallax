@@ -91,7 +91,7 @@ def test_a_learner_500_ms_from_its_relay_connects_when_the_deadline_is_sealed(re
 
 
 def test_a_relay_route_over_250_ms_is_ready_after_one_attempt_when_the_deadline_is_sealed(relay):
-    """Relay_a to Relay_c is 230 ms. Three round trips and the proxy's opening round trip: 1.0 s; before, the
+    """hosta to hostb is 230 ms. Three round trips and the proxy's opening round trip: 1.0 s; before, the
     first attempts were given up after 250, 250 and about 400 ms and the route was ready after 2.3 s."""
     channel = _relay_channel(SEALED, relay.endpoint(250))
     try:

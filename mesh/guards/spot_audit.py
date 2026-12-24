@@ -25,12 +25,12 @@ B. `spot_audit_every: N` WITH `spot_data_span` (the native learner; `mesh/guards
    window that ends in record v; and when it learns that the window on base v is selected, the windows it
    already sent are fixed. It CAN choose not to offer on base v at all: rule OWED.
 
-   OWED. For node n (one incarnation) and fragment f: let a = the base of n's last ACCEPTED offer on f, or
-   v-1 when it has none. If any u in (a, v] is selected for n (scan bounded by `SCAN` versions), n's offer on
-   base v of f must carry a valid audit marker; an offer without one is a mismatch
-   (`audit_window_not_performed`). Everybody who holds f's records and their proofs evaluates this. Not
-   closed: a learner that re-hydrates under a NEW incarnation starts with no accepted offer and is owed
-   only the current version; the price is the window it gave up.
+   OWED. For admitted identity n (across ALL incarnations) and fragment f: let a = the base of n's last
+   ACCEPTED offer on f (under any incarnation), or v-1 when n has none. If any u in (a, v] is selected for n
+   (scan bounded by `SCAN` versions), n's offer on base v of f must carry a valid audit marker; an offer
+   without one is a mismatch (`audit_window_not_performed`). Everybody who holds f's records and their proofs
+   evaluates this. Because standing follows admitted identity n rather than incarnation, a checkpoint-free
+   restart as a fresh incarnation cannot escape an owed audit window.
 
    THE MARKER, inside the span the learner signs (`spot_span.Span.audit`):
        a = [f, u, vmin, w0, w1, x]

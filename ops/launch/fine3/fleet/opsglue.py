@@ -127,7 +127,11 @@ def host_sources(plan: dict, host: str) -> dict:
     vals = [v for v in plan["validators"] if v["host"] == host]
     gw = any(g["host"] == host for g in plan["gateways"])
     if vals or gw:
-        v: dict = {"threshold": int(plan["validator_quorum"]), "signers": [], "assigners": [], "ownership": []}
+        v: dict = {"threshold": int(plan["validator_quorum"]), "ca": ca, "signers": [], "assigners": [], "ownership": []}
+        adm_cli_crt = work / "pki" / "admission" / "admission-coordinator-client.crt"
+        adm_cli_key = work / "pki" / "admission" / "admission-coordinator-client.key"
+        if gw and adm_cli_crt.is_file() and adm_cli_key.is_file():
+            v["cert"], v["key"] = str(adm_cli_crt), str(adm_cli_key)
         for x in vals:
             v["signers"].append({"name": f"signer:{x['id']}", "url": x["signer_url"], "log": ulog(f"admission-signer:{x['id']}")})
             if not x.get("rotated_in"):
@@ -135,7 +139,17 @@ def host_sources(plan: dict, host: str) -> dict:
                                        "log": ulog(f"owner-assigner:{x['id']}")})
                 v["ownership"].append({"name": f"ownership:{x['id']}", "log": ulog(f"ownership-validator:{x['id']}")})
         if gw:
-            v["coordinator"] = {"url": f"http://127.0.0.1:{P['admission_coordinator']}", "log": ulog("admission-coordinator")}
+            coord_scheme = "https" if any(str(g.get("admission_url", "")).startswith("https://") for g in plan.get("gateways") or []) else "http"
+            v["coordinator"] = {"url": f"{coord_scheme}://127.0.0.1:{P['admission_coordinator']}", "log": ulog("admission-coordinator")}
+        v["ca"] = ca
+        if ((work / "pki" / "admission" / "admission-coordinator-client.crt").is_file()
+                and (work / "pki" / "admission" / "admission-coordinator-client.key").is_file()):
+            v["client_cert"] = str(work / "pki" / "admission" / "admission-coordinator-client.crt")
+            v["client_key"] = str(work / "pki" / "admission" / "admission-coordinator-client.key")
+        elif ((work / "pki" / "control_client" / "control-client.crt").is_file()
+              and (work / "pki" / "control_client" / "control-client.key").is_file()):
+            v["client_cert"] = str(work / "pki" / "control_client" / "control-client.crt")
+            v["client_key"] = str(work / "pki" / "control_client" / "control-client.key")
         src["validator"] = v
     dist = [d for d in plan["dist"] if d["host"] == host]
     if dist:
@@ -529,6 +543,14 @@ def cmd_pause_here(a) -> int:
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         from ops.launch.fine3 import pause_run as PR  # noqa: PLC0415
+        if plan.get("store_role_auth"):
+            admin_crt = Path(work) / "pki" / "control_client" / "store-admin.crt"
+            admin_key = Path(work) / "pki" / "control_client" / "store-admin.key"
+            ca_crt = Path(work) / "pki" / "tls_ca.crt"
+            if admin_crt.is_file() and admin_key.is_file() and ca_crt.is_file():
+                os.environ["MESH_ETCD_TLS_CA"] = str(ca_crt)
+                os.environ["MESH_ETCD_TLS_CERT"] = str(admin_crt)
+                os.environ["MESH_ETCD_TLS_KEY"] = str(admin_key)
         argv = [a.command, "--work-dir", work]
         for name in sorted(pages):
             argv += ["--home-status-url", f"http://127.0.0.1:{srv.server_address[1]}/{name}/status"]

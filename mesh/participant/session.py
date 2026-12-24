@@ -241,6 +241,7 @@ class ParticipantTrust:
         out: dict[bytes, str] = {}
         for row in relay_set["entries"]:
             role_data = None
+            secondary_roles: list[bytes] = []
             for cid in row["certificates"]:
                 data = self.fetch(cid)
                 if data is None or ids.cid(data) != cid:
@@ -248,13 +249,24 @@ class ParticipantTrust:
                 if cid == row["role_cert_cid"]:
                     role_data = data
                     continue
+                opened_body = envelope.open_envelope(data, max_size=8192).get("_body")
+                if isinstance(opened_body, dict) and isinstance(opened_body.get("role"), str):
+                    secondary_roles.append(data)
+                    continue
                 self.store.add_operator(data)
             if role_data is None:
                 raise DynError(DynStatus.CERT_INVALID, "relay role certificate missing")
-            role = self.store.verify_role(role_data, node_pubkey=ids.pubkey_from_peer_id(row["peer_id"]),
+            node_pub = ids.pubkey_from_peer_id(row["peer_id"])
+            role = self.store.verify_role(role_data, node_pubkey=node_pub,
                                           handshake_peer_id=row["peer_id"], role="relay")
             if role.body["operator_id"] != row["operator_id"]:
                 raise DynError(DynStatus.CERT_INVALID, "relay operator differs from its RoleCert")
+            for sec_raw in secondary_roles:
+                sec_role = envelope.open_envelope(sec_raw, max_size=8192)["_body"].get("role")
+                sec_ver = self.store.verify_role(sec_raw, node_pubkey=node_pub,
+                                                 handshake_peer_id=row["peer_id"], role=sec_role)
+                if sec_ver.body["operator_id"] != row["operator_id"]:
+                    raise DynError(DynStatus.CERT_INVALID, "relay secondary role operator differs from RelayRecord")
             out[row["peer_id"]] = row["operator_id"]
         return out
 

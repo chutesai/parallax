@@ -14,7 +14,7 @@ def _plan(tmp_path, spec="default"):
 
 def test_default_matrix_is_the_stated_assumption(tmp_path):
     w = _plan(tmp_path)
-    assert w.spec["hosts"] == ["relay_a", "hongkong", "relay_d", "relay_c"]
+    assert w.spec["hosts"] == ["hosta", "hostd", "hostc", "hostb"]
     assert w.voter_sites == ["h0", "h1", "h2"]
     want = {("h0", "h2"): 90, ("h0", "h1"): 50, ("h0", "h3"): 230, ("h2", "h3"): 160, ("h2", "h1"): 140, ("h3", "h1"): 190}
     for (a, b), ms in want.items():
@@ -51,24 +51,24 @@ def test_every_cross_site_pair_has_one_listener_and_same_site_has_none(tmp_path)
 
 
 def test_voters_in_one_region_and_five_voters(tmp_path):
-    one = _plan(tmp_path / "a", "voters=relay_a,relay_a,relay_a")
+    one = _plan(tmp_path / "a", "voters=hosta,hosta,hosta")
     assert one.voter_sites == ["h0", "h0", "h0"]
     vp = one.voter_plan([1, 2, 3], [4, 5, 6], [7, 8, 9])
     assert all("127.0.0.1 v" in line for v in vp["voters"] for line in open(v["hosts_file"]).read().splitlines()[1:])
-    five = _plan(tmp_path / "b", "voters=relay_a,relay_a,hongkong,hongkong,relay_d")
+    five = _plan(tmp_path / "b", "voters=hosta,hosta,hostd,hostd,hostc")
     assert five.voter_sites == ["h0", "h0", "h1", "h1", "h2"]
     vp = five.voter_plan(range(1, 6), range(11, 16), range(21, 26))
     hosts0 = dict(reversed(l.split()) for l in open(vp["voters"][0]["hosts_file"]).read().splitlines())
     assert hosts0["v1.wan"] == "127.0.0.1" and hosts0["v2.wan"] == five.site_ip("h0") == hosts0["v4.wan"]
     with pytest.raises(ValueError):
-        _plan(tmp_path / "c", "voters=relay_a,relay_d")
+        _plan(tmp_path / "c", "voters=hosta,hostc")
 
 
 def test_block_puts_the_control_relays_on_one_host(tmp_path):
     assert [P.host_index_of(f"relay-{i}", "relay", 4, "block", 12) for i in range(12)] == [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3]
     assert [P.host_index_of(f"relay-{i}", "relay", 4, "block", 6) for i in range(6)] == [0, 0, 1, 2, 2, 3]
     assert P.host_index_of("owner-1", "expert_owner", 4, "block", 12) == 0 and P.host_index_of("home-11", "trunk_home", 4, "block", 12) == 3
-    w = P.WanPlan("voters=relay_a,relay_a,relay_a;relay_hosts=block;leader=0", tmp_path, n_relays=12)
+    w = P.WanPlan("voters=hosta,hosta,hosta;relay_hosts=block;leader=0", tmp_path, n_relays=12)
     assert w.site_of("relay-2", "relay") == "h0" and w.site_of("relay-3", "relay") == "h1" and w.spec["leader"] == 0
     with pytest.raises(ValueError):
         P.parse_spec("leader=4")
@@ -90,7 +90,7 @@ def test_scale_zero_keeps_the_proxies_and_removes_the_delay(tmp_path):
 def test_role_pins_give_voters_and_relays_a_physical_core_and_the_rest_a_pool(tmp_path):
     # host 0: 8 physical cores (cpus 0-7 with second threads 100-107); hosts 1-3: 4 physical cores each
     hc = [list(range(0, 8)) + list(range(100, 108))] + [list(range(10 * h, 10 * h + 4)) + list(range(100 + 10 * h, 104 + 10 * h)) for h in (1, 2, 3)]
-    w = P.WanPlan("voters=relay_a,relay_a,relay_a;relay_hosts=control0;home_load=10;owner_load=5", tmp_path, host_cores=hc, role_pins=True, n_relays=12)
+    w = P.WanPlan("voters=hosta,hosta,hosta;relay_hosts=control0;home_load=10;owner_load=5", tmp_path, host_cores=hc, role_pins=True, n_relays=12)
     assert w.cpus_for("voter-0", "etcd_voter") == [0, 100] and w.cpus_for("voter-2", "etcd_voter") == [2, 102]
     assert w.cpus_for("relay-0", "relay") == [3, 103] and w.cpus_for("relay-2", "relay") == [5, 105]
     pool0 = w.cpus_for("home-0", "trunk_home")
@@ -99,4 +99,4 @@ def test_role_pins_give_voters_and_relays_a_physical_core_and_the_rest_a_pool(tm
     assert w.cpus_for("worker-000", "learner_worker") is None
     free = P.WanPlan("default", tmp_path / "x", host_cores=hc, n_relays=12)
     assert free.cpus_for("relay-6", "relay") == hc[2] and free.cpus_for("hostload-owner-3", "host_load_owner") == hc[3]
-    assert json.loads((tmp_path / "wan" / "plan.json").read_text())["hosts"]["h3"] == "relay_c"
+    assert json.loads((tmp_path / "wan" / "plan.json").read_text())["hosts"]["h3"] == "hostb"

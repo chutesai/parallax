@@ -312,7 +312,7 @@ SIZING_SOURCES: dict[str, str] = {
     "grant_shards": (
         "ceil(1.4 * (N / 40 s) / 6 grants per second per shard), between 1 and 16. Demand: one "
         "grant per learner per 40 s (25.6 per second at 1,024). Capacity: about 36 grants per "
-        "second at 1,024 with six shards, so 6 per shard. Source: REVIEW_corpus3_1k_20261215.md."
+        "second at 1,024 with six shards, so 6 per shard."
     ),
     "grant_shards_v2": (
         "scale_1k_v2 only: ceil(1.4 * (N / 40 s) / 3 grants per second per shard), between 1 and 16 "
@@ -974,6 +974,26 @@ def load_run_object_file(path: str, *, verify: bool = True) -> dict[str, Any] | 
     except Exception:
         body = _cbor.decode(raw)
     return body if isinstance(body, dict) else None
+
+
+# The 1,000-learner production scale profile (design ruling + REVIEW_relaycap.md fixes):
+# 10 of 10 seeds passed at 1,024 learners on the sealed layout at 8cbd3b2c5
+# (an unpublished measurement).
+# Note: 1,536 learners on 12 relays failed twice (n1536_s101 and n1536_s101_r2); this profile is
+# proven for 1,024 learners on 12 relays, NOT 1,536.
+PRODUCTION_1K_PROFILE = "scale_1k_v2_w2_hs_qh_pm_rd_c7"
+
+
+def build_scale_profile(
+    name: str = PRODUCTION_1K_PROFILE,
+    *,
+    expected_learners: int = 1024,
+    placement: str = PLACEMENT_SPEC_HOSTS,
+) -> dict[str, Any]:
+    """Build the derived scale profile and its selected run-object blocks."""
+    block = derive(name, expected_learners, placement)
+    sel = selected_blocks(block)
+    return {"profile": str(name), "scale_profile": block, **sel}
 
 
 def describe(name: str, expected_learners: int, placement: str = PLACEMENT_SPEC_HOSTS) -> dict[str, Any]:

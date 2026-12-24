@@ -62,6 +62,8 @@ work = Path(os.environ["WORK"])
 pki = json.loads((work / "prep_info.json").read_text())["pki"]; cc = pki["control_client"]
 ei = json.loads((work / "etcd_info.json").read_text())
 for k, v in (("MESH_ETCD_TLS_CA", pki["ca_cert_path"]), ("MESH_ETCD_TLS_CERT", cc["cert_path"]), ("MESH_ETCD_TLS_KEY", cc["key_path"]),
+             ("MESH_GRPC_TLS", "1"), ("MESH_GRPC_TLS_CA", pki["ca_cert_path"]),
+             ("MESH_GRPC_TLS_CERT", cc["cert_path"]), ("MESH_GRPC_TLS_KEY", cc["key_path"]),
              ("CID", ei["cluster_id_hex"]), ("CA", pki["ca_cert_path"])):
     print(f"export {k}={shlex.quote(str(v))}")
 '''
@@ -100,10 +102,18 @@ def ops_preamble(plan: dict) -> str:
 
 
 def quorum_args(plan: dict, lost: str) -> str:
-    """--relay-validators / --relays of an operator command: every sealed validator and every voter relay that is
-    not on the lost host, at private addresses."""
-    vals = [v["relay_validator"] for v in plan["validators"] if v["host"] != lost and not v.get("rotated_in")]
-    relays = [f"{r['trusted_ip']}:{r['backbone_port']}" for r in plan["relays"] if r["host"] != lost and not r.get("runtime")]
+    """--relay-validators / --relays of an operator command: every active relay-validator and every
+    control/head-signer relay that is not on the lost host, at private addresses."""
+    vals = [
+        v["relay_validator"]
+        for v in plan["validators"]
+        if v["host"] != lost and (not v.get("rotated_in") or plan.get("head_signer_replacement"))
+    ]
+    relays = [
+        f"{r['trusted_ip']}:{r['backbone_port']}"
+        for r in plan["relays"]
+        if r["host"] != lost and (not r.get("runtime") or r.get("head_signer_ordered"))
+    ]
     return (f"--relay-validators {','.join(vals)} --relays {','.join(relays)} --threshold {int(plan['validator_quorum'])} "
             "--tls-ca-cert \"$CA\"")
 
@@ -154,13 +164,13 @@ def not_restorable(plan: dict, host: str, *, sealed: dict, a, voter_relays: set[
                  "it the fleet goes on with the validators that remain (what stopped every relay after a rotation in "
                  "rehearsal r5, the first head after an admission the new validator signed, is fixed since 40a613f56: the "
                  "validator set links travel in the certified cut)")
-            for k in ("admission-signer", "ownership-validator", "owner-assigner", "relay-validator"):
+            for k in ("admission-signer", "term-signer", "ownership-validator", "owner-assigner", "relay-validator"):
                 out[k] = v
         elif not sealed.get("validator_rotation"):
             v = "VALIDATOR_KEY_LOST: its key lived only on the lost host and the run does not seal validator_quorum.rotation"
-            for k in ("admission-signer", "ownership-validator", "owner-assigner", "relay-validator"):
+            for k in ("admission-signer", "term-signer", "ownership-validator", "owner-assigner", "relay-validator"):
                 out[k] = v
-        else:
+        elif not sealed.get("head_signer_replacement"):
             out["relay-validator"] = ("NOT_IN_THE_SEALED_SET: relay membership votes are counted from the sealed validator set; "
                                       "the validator that is rotated in runs its admission signer, its ownership validator and "
                                       "its owner map assigner (they follow the signed validator chain)")
@@ -173,6 +183,9 @@ def not_restorable(plan: dict, host: str, *, sealed: dict, a, voter_relays: set[
         out["voter"] = ("VOTER_REPLACE_NOT_SEALED: the lost member's data is gone and replacing a control store member needs a "
                         "run that seals relay_tier_policy.voter_url_records and follow_store_members (the mobility sheets "
                         "seal both since an internal lane; this run was sealed before): the store stays one member short")
+    if "store-standby" in roles:
+        out["store-standby"] = ("STANDBY_REJOIN: remove the dead standby member from the control store member list and "
+                                "re-register the new host with `store_replica.py add` before starting store-standby:0")
     return out
 
 
@@ -549,12 +562,54 @@ echo PUBJSON $(base64 -w0 "{vd}/{new_id}.pub.json")
         check = (f"\"$PY\" -u ops/launch/fine3/launch_common.py validator-set --work-dir \"$WORK\" --root-pub \"$PIN\" "
                  f"--json-out \"$VAR/mobility/validator_set.json\" > /dev/null && grep -q '\"{new_id}\"' \"$VAR/mobility/validator_set.json\"")
         out = self.operator_step("validator_rotate", f"mkdir -p \"$VAR/mobility\"\n{step} --operator-seed-file {seed}\n", done=check, timeout=240)
+        if self.sealed.get("head_signer_replacement"):
+            priv = plan["hosts"][host]["private_addr"] or plan["hosts"][host]["public_addr"]
+            vc_step = f"\"$PY\" -m ops.launch.fine3.fleet.mobility validator-certs --work \"$WORK\" --validator {shlex.quote(new_id)}={shlex.quote(priv)}\n"
+            self.operator_step(f"validator_cert_{new_id}", vc_step, done=f"test -f \"$WORK/pki/validators/{new_id}.crt\"", timeout=120)
         _, got = F.rsh(ctx, cer, f"mkdir -p \"$VAR/mobility\"\n{check} && cat \"$VAR/mobility/validator_set.json\"", timeout=120)
         vs = _doc(got)
         self.st.put("validator_rotated", {"old_id": v["id"], "new_id": new_id, "set": vs, "out": out[-500:]})
         F.say(f"VALIDATOR_ROTATED out={v['id']} in={new_id} ordered_by=operator_key set_sequence={vs.get('seq')} "
               f"validators={sorted(vs.get('validators') or [])}")
         return new_id
+
+    # ------------------------------------------------------------------ new head signer order (Item 3)
+    def head_signer_bring(self, r: dict, key_info: dict, replace_peer_hex: str) -> None:
+        """Order the newly admitted replacement relay as a NEW head signer (dedicated operator key
+        TOGETHER WITH validators' quorum, never root), verify its committed order in etcd, then
+        deliver ``control.key`` and restart the relay so head-signer count is restored."""
+        F, ctx, host, plan = self.F, self.ctx, self.host, self.plan
+        i = r["index"]
+        if self.st.get(f"head_signer_{i}_done"):
+            return
+        cer = plan["ceremony"]
+        role_seed = self.a.operator_seed_file or "$WORK/keys/operator.seed"
+        op_seed = getattr(self.a, "halt_resume_seed_file", "") or getattr(self.a, "rotation_seed_file", "") or ""
+        if not op_seed:
+            raise F.Gate("head_signer_bring requires dedicated operator seed (--rotation-seed-file / halt-resume-operator.seed)")
+        eps = ",".join(plan["sealed"]["etcd_endpoints"])
+        urls = " ".join(f"--validator-url {x['signer_url']}" for x in plan["validators"] if x["host"] != host)
+        step = (
+            f"\"$PY\" -m ops.launch.fine3.fleet.head_signer order --work \"$WORK\" --root-pub \"$PIN\" "
+            f"--etcd-endpoints {shlex.quote(eps)} --add-pubkey-hex {shlex.quote(key_info['node_pubkey_hex'])} "
+            f"--replace-peer-hex {shlex.quote(replace_peer_hex)} "
+            f"--role-issuer-seed-file {shlex.quote(role_seed)} --operator-seed-file {shlex.quote(op_seed)} {urls}\n"
+        )
+        out = self.operator_step(f"head_signer_{i}_order", step, timeout=240)
+        doc = _doc(out, "HEAD_SIGNER_ORDERED ")
+        F.say(f"HEAD_SIGNER_ORDERED {host} relay={i} seq={doc.get('seq')} signed_by={doc.get('signed_validators')}")
+        # ONLY AFTER verified committed operator+validator-quorum order: install control.key on replacement host
+        _, b64_out = F.rsh(ctx, cer, "echo B64 $(base64 -w0 \"$WORK/keys/control-service.seed\")", timeout=60)
+        b64 = re.search(r"B64 (\S+)", b64_out).group(1)
+        dst = f"{plan['paths']['work']}/volumes/relay-{i}/control.key"
+        F.rsh(ctx, host, f"echo {b64} | base64 -d > {shlex.quote(dst)}.tmp && chmod 600 {shlex.quote(dst)}.tmp && mv {shlex.quote(dst)}.tmp {shlex.quote(dst)}",
+              pre=False, user="mesh-relay")
+        self.rewrite_plan(lambda inv: inv.setdefault("relays_replaced", {}).setdefault(str(i), {}).update({"head_signer_ordered": True}))
+        unit = PL.unit_name(plan, f"relay:{i}")
+        F.ctl(ctx, host, "restart", unit)
+        F.gate_phase(ctx, "relays", only_host=host, timeout_scale=0.6)
+        self.st.put(f"head_signer_{i}_done", doc)
+        F.say(f"HEAD_SIGNER_ACTIVE {host} relay={i} control.key provisioned and relay restarted as active head signer")
 
     # ------------------------------------------------------------------ the whole replacement
     def run(self) -> int:
@@ -584,14 +639,16 @@ echo PUBJSON $(base64 -w0 "{vd}/{new_id}.pub.json")
             _, out = F.rsh(ctx, plan["ceremony"], "\"$PY\" -m ops.launch.fine3.fleet.mobility control-relays --work \"$WORK\"", timeout=120)
             crs = json.loads(out[out.index("CONTROL_RELAYS ") + 15:].splitlines()[0])
             by_ep = {f"{r['public_ip']}:{r['backbone_port']}": r for r in plan["relays"]}
-            # a control relay counts while the plan still runs the ceremony's key at its address on another host
+            # a control relay counts while the plan still runs the ceremony's key OR a verified head-signer-ordered replacement
+            hs_sealed = bool(self.sealed.get("head_signer_replacement"))
             left = []
             for c in crs:
                 r = next((by_ep[e] for e in c.get("endpoints") or [] if e in by_ep), None)
-                if r is not None and r["host"] != host and not r.get("runtime"):
+                if r is not None and r["host"] != host and (not r.get("runtime") or (hs_sealed and r.get("head_signer_ordered"))):
                     left.append(c)
             control_left = len(left)
             self.control = {"all": crs, "left": left}
+        self._voter_relays = set(voter_relays)
         skip = not_restorable(plan, host, sealed=self.sealed, a=a, voter_relays=voter_relays, control_left=control_left)
         for k, why in sorted(skip.items()):
             F.say(f"NOT_RESTORED {host} {k}: {why}")
@@ -702,6 +759,15 @@ echo PUBJSON $(base64 -w0 "{vd}/{new_id}.pub.json")
                 if phase == "relays" and keys:
                     for r in [x for x in plan["relays"] if x["host"] == host]:
                         self.relay_bring(r, keys[r["index"]])
+                        if self.sealed.get("head_signer_replacement") and r["index"] in getattr(self, "_voter_relays", set()):
+                            lost_doc = next(
+                                (c for c in (getattr(self, "control", {}) or {}).get("all", ())
+                                 if f"{r['public_ip']}:{r['backbone_port']}" in (c.get("endpoints") or ())),
+                                None,
+                            )
+                            rep_peer = str((lost_doc or {}).get("relay_id") or "")
+                            if rep_peer:
+                                self.head_signer_bring(r, keys[r["index"]], rep_peer)
                     continue
                 F.start_phase(ctx, phase, only_host=host, skip_kinds=skip_kinds)
                 F.gate_phase(ctx, phase, only_host=host, skip_kinds=skip_kinds, timeout_scale=0.6)

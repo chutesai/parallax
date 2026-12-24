@@ -353,6 +353,123 @@ class OfferStore:
         tmp.write_text(json.dumps(grants, sort_keys=True), encoding="utf-8")
         os.replace(tmp, self.root / "completed_grants.json")
 
+    def verified_state_paths(self, fid: int) -> tuple[Path, Path] | None:
+        if self.root is None:
+            return None
+        d = self.root / "verified_state"
+        return d / f"f{int(fid)}.json", d / f"f{int(fid)}.npz"
+
+    def load_verified_state(self, fid: int, *, run_id: str, genesis_identity: str) -> tuple[dict[str, Any] | None, str | None]:
+        """Load and SHA-256-verify persisted fragment resume state.
+        Returns ``(state, None)`` when present & valid, ``(None, None)`` when absent,
+        or ``(None, error_detail)`` when tampered or corrupt."""
+        paths = self.verified_state_paths(fid)
+        if paths is None:
+            return None, None
+        meta_p, npz_p = paths
+        if not meta_p.exists() and not npz_p.exists():
+            return None, None
+        if not meta_p.is_file() or not npz_p.is_file():
+            return None, "verified_state pair incomplete (missing .json or .npz)"
+        try:
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            return None, f"unreadable verified_state metadata: {type(exc).__name__}: {exc}"
+        if (
+            str(meta.get("run_id") or "") != str(run_id)
+            or str(meta.get("genesis_identity") or "") != str(genesis_identity)
+            or int(meta.get("fragment_id", -1)) != int(fid)
+        ):
+            return None, "verified_state binding mismatch (run_id, genesis_identity, or fragment_id)"
+        want_sha = str(meta.get("npz_sha256") or "")
+        try:
+            raw_npz = npz_p.read_bytes()
+        except OSError as exc:
+            return None, f"cannot read verified_state npz: {exc}"
+        got_sha = hashlib.sha256(raw_npz).hexdigest()
+        if not want_sha or got_sha != want_sha:
+            return None, f"verified_state npz sha256 mismatch: {got_sha} != {want_sha}"
+        try:
+            import io
+            import numpy as np
+
+            with np.load(io.BytesIO(raw_npz), allow_pickle=False) as z:
+                pub_raw = bytes(z["pub_raw"].tobytes())
+                residual = np.array(z["residual"], dtype=np.float32, copy=True)
+                u_map: dict[str, Any] = {}
+                router_carry = None
+                for k in z.files:
+                    if k.startswith("u__"):
+                        u_map[k[3:]] = np.array(z[k], dtype=np.float32, copy=True)
+                    elif k == "router_carry":
+                        router_carry = np.array(z[k], dtype=np.float32, copy=True)
+        except Exception as exc:  # noqa: BLE001
+            return None, f"corrupt verified_state npz payload: {type(exc).__name__}: {exc}"
+        return {
+            "version": int(meta["version"]),
+            "digest": str(meta["digest"]),
+            "pub_raw": pub_raw,
+            "residual": residual,
+            "u": u_map,
+            "cls_meta": meta.get("cls_meta") or {},
+            "guard_baselines": meta.get("guard_baselines") or {},
+            "guard_dup_history": meta.get("guard_dup_history") or {},
+            "merged_debt_offers": meta.get("merged_debt_offers") or [],
+            **({"router_carry": router_carry} if router_carry is not None else {}),
+        }, None
+
+    def save_verified_state(
+        self, fid: int, *, run_id: str, genesis_identity: str, state: Mapping[str, Any]
+    ) -> None:
+        if self.root is None:
+            return
+        import io
+        import numpy as np
+
+        paths = self.verified_state_paths(fid)
+        assert paths is not None
+        meta_p, npz_p = paths
+        meta_p.parent.mkdir(parents=True, exist_ok=True)
+        arrays: dict[str, Any] = {
+            "pub_raw": np.frombuffer(bytes(state["pub_raw"]), dtype=np.uint8),
+            "residual": np.asarray(state["residual"], dtype=np.float32),
+        }
+        for cls_name, arr in (state.get("u") or {}).items():
+            arrays[f"u__{cls_name}"] = np.asarray(arr, dtype=np.float32)
+        if state.get("router_carry") is not None:
+            arrays["router_carry"] = np.asarray(state["router_carry"], dtype=np.float32)
+        buf = io.BytesIO()
+        np.savez(buf, **arrays)
+        raw_npz = buf.getvalue()
+        npz_sha = hashlib.sha256(raw_npz).hexdigest()
+        tmp_npz = npz_p.with_name(npz_p.name + f".{os.getpid()}.tmp")
+        tmp_npz.write_bytes(raw_npz)
+        os.replace(tmp_npz, npz_p)
+        meta = {
+            "v": 1,
+            "run_id": str(run_id),
+            "genesis_identity": str(genesis_identity),
+            "fragment_id": int(fid),
+            "version": int(state["version"]),
+            "digest": str(state["digest"]),
+            "npz_sha256": npz_sha,
+            "cls_meta": state.get("cls_meta") or {},
+            "guard_baselines": state.get("guard_baselines") or {},
+            "guard_dup_history": state.get("guard_dup_history") or {},
+            "merged_debt_offers": list(state.get("merged_debt_offers") or ()),
+        }
+        tmp_meta = meta_p.with_name(meta_p.name + f".{os.getpid()}.tmp")
+        tmp_meta.write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
+        os.replace(tmp_meta, meta_p)
+
+    def remove_file(self, path: Path) -> int:
+        try:
+            sz = path.stat().st_size
+            path.unlink()
+            return int(sz)
+        except OSError:
+            return 0
+
 
 # ---------------------------------------------------------------------------------------------
 # collection
@@ -526,7 +643,7 @@ def run_check(**kw: Any) -> dict[str, Any]:
 def _run_check(*, work: Path, learner_works: Sequence[Path], root_pub: Path, scratch: Path, fragments: Sequence[int] | None = None,
                max_versions: int | None = None, offer_store: Path | None = None,
                relay_dirs: Sequence[Path] | None = None, genesis_dir: Path | None = None,
-               grants_from_store: bool = False, max_divergences: int = 200) -> dict[str, Any]:
+               grants_from_store: bool = False, prune_verified: bool = False, max_divergences: int = 200) -> dict[str, Any]:
     t_start = time.time()
     work = work.resolve()
     run_roots = [work] + [Path(p).resolve() for p in learner_works]
@@ -624,11 +741,49 @@ def _run_check(*, work: Path, learner_works: Sequence[Path], root_pub: Path, scr
                f"no relay holds a committed record of version {v}: the versions after the gap are not part of a chain from genesis")
     collected = {f: len(records[f]) for f in all_fragments}
 
+    # ---- optional verified resume state (when --prune-verified is set) ----
+    resume_states: dict[int, dict[str, Any]] = {}
+    resume_v: dict[int, int] = {}
+    if prune_verified and store.root is not None:
+        for f in all_fragments:
+            st_loaded, st_err = store.load_verified_state(f, run_id=run_id, genesis_identity=identity)
+            if st_err is not None:
+                div("verified_state_tampered", f, 0, "valid sha256-verified resume state", st_err)
+            elif st_loaded is not None:
+                rv = int(st_loaded["version"])
+                if rv > collected[f] or (rv > 0 and str(records[f][rv - 1].digest) != str(st_loaded["digest"])):
+                    div(
+                        "verified_state_tampered", f, rv,
+                        (str(records[f][rv - 1].digest) if 0 < rv <= collected[f] else f"version <= {collected[f]}"),
+                        str(st_loaded["digest"]),
+                    )
+                else:
+                    resume_states[f] = st_loaded
+                    resume_v[f] = rv
+
+    verified_oids_by_frag: set[tuple[int, str]] = set()
+    for f, rv in resume_v.items():
+        for rec in records[f][:rv]:
+            for c in rec.contributors:
+                verified_oids_by_frag.add((f, str(c.offer_id)))
+    unverified_oids_by_frag: set[tuple[int, str]] = set()
+    for f in all_fragments:
+        rv = resume_v.get(f, 0)
+        for rec in records[f][rv:]:
+            for c in rec.contributors:
+                unverified_oids_by_frag.add((f, str(c.offer_id)))
+
     # ---- offers: the relays' envelope rows, then the offer store ----
     offer_rows: dict[str, dict[str, Any]] = dict(got["envelopes"])
     for oid, row in got["envelopes"].items():
-        store.put_offer(int(row["fragment_id"]), oid, {k: row[k] for k in ("fragment_id", "version", "offer_id", "envelope_json", "packets_json")})
-        if store.root is not None and int(row["fragment_id"]) in selected_set:
+        fid_row = int(row["fragment_id"])
+        if prune_verified and (fid_row, oid) in verified_oids_by_frag and (fid_row, oid) not in unverified_oids_by_frag:
+            continue
+        store.put_offer(fid_row, oid, {k: row[k] for k in ("fragment_id", "version", "offer_id", "envelope_json", "packets_json")})
+        # the packets of EVERY offer the relays hold, whatever fragments this call replays: a call for one fragment
+        # in turn would otherwise copy a fragment's packets once in as many calls as there are fragments, and the
+        # relays release them relay_offer_hold_s after a checkpoint (a hardware run: 24 offers lost in 2.5 hours)
+        if store.root is not None:
             for pk in json.loads(row["packets_json"]):
                 src = find(str(pk["cid"]), "packets")
                 if src is not None and not _inside(src, store.root):
@@ -665,7 +820,11 @@ def _run_check(*, work: Path, learner_works: Sequence[Path], root_pub: Path, scr
     why_cut: dict[int, str] = {}
     for f in all_fragments:
         k = 0
+        rv = resume_v.get(f, 0)
         for rec in records[f]:
+            if int(rec.version) <= rv:
+                k = int(rec.version)
+                continue
             missing = [str(c.offer_id) for c in rec.contributors if c.disposition == ACCEPTED and not offer_ready(str(c.offer_id), f)]
             if missing:
                 why_cut[f] = (f"version {int(rec.version)} accepted offer {missing[0]}: {offer_gone[missing[0]]}"
@@ -703,7 +862,8 @@ def _run_check(*, work: Path, learner_works: Sequence[Path], root_pub: Path, scr
     # refusal was reported as not checkable. A refused offer that is really gone does not shorten the prefix.
     refused_offers = {"given": 0, "gone": 0}
     for f in all_fragments:
-        for rec in records[f][: cut[f]]:
+        rv = resume_v.get(f, 0)
+        for rec in records[f][rv: cut[f]]:
             for c in rec.contributors:
                 if c.disposition == ACCEPTED:
                     continue
@@ -759,8 +919,11 @@ def _run_check(*, work: Path, learner_works: Sequence[Path], root_pub: Path, scr
     published: dict[tuple[int, int], Path] = {}
     blobs = {"published_checked": 0, "published_not_held": 0, "absolutes_checked": 0, "absolutes_not_checked": 0}
     for f in selected:
+        rv = resume_v.get(f, 0)
         for rec in records[f]:
             v = int(rec.version)
+            if v <= rv:
+                continue
             if str(rec.kind) != "UPDATE" or not str(rec.blob_cid):
                 continue
             p = find(str(rec.blob_cid), "published")
@@ -880,6 +1043,7 @@ def _run_check(*, work: Path, learner_works: Sequence[Path], root_pub: Path, scr
 
     # ---- the independent checker over the prefix ----
     kit_records = {f: records[f][: cut[f]] for f in all_fragments}
+    new_states: dict[int, Any] | None = {} if (prune_verified and store.root is not None) else None
     kit_kwargs: dict[str, Any] = dict(
         genesis_dir=gdir, sealed_policy=lth, records_by_fragment=kit_records,
         record_proofs={k: p for k, p in proof_for_kit.items() if int(k.split(":")[1]) <= cut[int(k.split(":")[0])]},
@@ -887,6 +1051,8 @@ def _run_check(*, work: Path, learner_works: Sequence[Path], root_pub: Path, scr
         update_guards=guards, replay_fragments=selected, published_blobs=LazyBlobs(published),
         require_home_proofs=True, require_whole_record_signatures=True, require_learner_signatures=True,
         grant_records=grant_records, grant_identities=grant_identities or None,
+        initial_states=(resume_states if resume_states else None),
+        state_out=new_states,
     )
     t_kit = time.time()
     rep = KIT.verify_fleet_independent(**kit_kwargs)
@@ -913,6 +1079,88 @@ def _run_check(*, work: Path, learner_works: Sequence[Path], root_pub: Path, scr
                                 "collected_versions": collected[f], "given_to_checker": cut[f], "replay_ok": ok,
                                 "replayed_all_collected": whole, "updates": info.get("updates"), "noops": info.get("noops")}
     divergences = own_div + kit_div
+
+    # ---- prune verified offers & blobs from offer_store once verified exact ----
+    pruned_stats: dict[str, int] | None = None
+    if prune_verified and store.root is not None:
+        pruned_stats = {"packets": 0, "published": 0, "offers": 0, "bytes": 0}
+        div_frags = {int(d.get("fragment_id", -1)) for d in divergences}
+        for f in selected:
+            if (
+                per_fragment[str(f)]["replay_ok"]
+                and f not in div_frags
+                and -1 not in div_frags
+                and new_states is not None
+                and f in new_states
+                and cut[f] > resume_v.get(f, 0)
+            ):
+                store.save_verified_state(f, run_id=run_id, genesis_identity=identity, state=new_states[f])
+                resume_v[f] = cut[f]
+
+        # Determine every packet/published CID and offer ID still needed by any unverified version
+        needed_packets: set[str] = set()
+        needed_published: set[str] = set()
+        needed_offers: set[tuple[int, str]] = set()
+        for f in all_fragments:
+            rv = resume_v.get(f, 0)
+            for rec in records[f][rv:]:
+                if str(rec.blob_cid):
+                    needed_published.add(str(rec.blob_cid))
+                for c in rec.contributors:
+                    oid = str(c.offer_id)
+                    needed_offers.add((f, oid))
+                    orow = offer_rows.get(oid)
+                    if orow is not None:
+                        for pk in json.loads(orow["packets_json"]):
+                            needed_packets.add(str(pk["cid"]))
+        # Also preserve offers sitting in store for versions not yet committed in any record
+        all_recorded_oids: set[tuple[int, str]] = set()
+        for f in all_fragments:
+            for rec in records[f]:
+                for c in rec.contributors:
+                    all_recorded_oids.add((f, str(c.offer_id)))
+        for orow in store.offers():
+            ofid = int(orow["fragment_id"])
+            oid = str(orow["offer_id"])
+            if (ofid, oid) not in all_recorded_oids:
+                needed_offers.add((ofid, oid))
+                for pk in json.loads(orow["packets_json"]):
+                    needed_packets.add(str(pk["cid"]))
+
+        # Prune packets, offers, and published blobs referenced ONLY by verified versions <= resume_v[f]
+        pruned_pkt_cids: set[str] = set()
+        pruned_pub_cids: set[str] = set()
+        for f, rv in resume_v.items():
+            if rv <= 0:
+                continue
+            for rec in records[f][:rv]:
+                bcid = str(rec.blob_cid or "")
+                if bcid and bcid not in needed_published and bcid not in pruned_pub_cids:
+                    p_pub = store.path("published", bcid)
+                    if p_pub is not None:
+                        pruned_stats["bytes"] += store.remove_file(p_pub)
+                        pruned_stats["published"] += 1
+                    pruned_pub_cids.add(bcid)
+                for c in rec.contributors:
+                    oid = str(c.offer_id)
+                    if (f, oid) in needed_offers:
+                        continue
+                    orow = offer_rows.get(oid)
+                    if orow is not None:
+                        for pk in json.loads(orow["packets_json"]):
+                            pcid = str(pk["cid"])
+                            if pcid not in needed_packets and pcid not in pruned_pkt_cids:
+                                p_pkt = store.path("packets", pcid)
+                                if p_pkt is not None:
+                                    pruned_stats["bytes"] += store.remove_file(p_pkt)
+                                    pruned_stats["packets"] += 1
+                                pruned_pkt_cids.add(pcid)
+                    safe = "".join(ch for ch in oid if ch.isalnum() or ch in "-_.")[:160]
+                    p_off = store.root / "offers" / f"f{int(f)}" / f"{safe}.json"
+                    if p_off.is_file():
+                        pruned_stats["bytes"] += store.remove_file(p_off)
+                        pruned_stats["offers"] += 1
+
     replayed_versions = sum(cut[f] for f in selected if per_fragment[str(f)]["replay_ok"])
     incomplete = [f for f in selected if collected[f] > 0 and not per_fragment[str(f)]["replayed_all_collected"]]
     exact = not divergences
@@ -939,7 +1187,10 @@ def _run_check(*, work: Path, learner_works: Sequence[Path], root_pub: Path, scr
                                               "grant_records": None if grant_records is None else len(grant_records)}},
         "collection": {"work_dir": str(work), "run_id": run_id, "genesis_dir": str(gdir), "genesis_identity": identity,
                        "relays": got["relays"], "offers_on_relays": len(got["envelopes"]), "offers_known": len(offer_rows),
-                       "offer_store": None if store.root is None else {"dir": str(store.root), "added": store.added},
+                       "offer_store": None if store.root is None else (
+                           {"dir": str(store.root), "added": store.added}
+                           | ({"pruned": pruned_stats} if pruned_stats is not None else {})
+                       ),
                        "refused_offers_of_the_replayed_versions": refused_offers,
                        "max_versions": max_versions, "fragments": list(selected), "grants": grants_note},
         "sealed": {k: lth.get(k) for k in ("exact_publication", "offer_coding", "outer_arithmetic", "successor_profile", "keep_blobs",
@@ -980,6 +1231,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--genesis-dir", default=None, help="default: WORK/trunk_genesis")
     ap.add_argument("--grants-from-control-store", action="store_true",
                     help="read the completed-grant records from the run's control store (a read; needs the store running)")
+    ap.add_argument("--prune-verified", action="store_true",
+                    help="persist sha256-verified fragment resume state in --offer-store and prune verified offers/blobs")
     a = ap.parse_args(argv)
     work = Path(a.work_dir)
     out = Path(a.out)
@@ -994,7 +1247,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             fragments=parse_fragments(a.fragments), max_versions=a.max_versions,
             offer_store=Path(a.offer_store) if a.offer_store else None, scratch=Path(a.scratch) if a.scratch else None,
             relay_dirs=[Path(p) for p in a.relay_dir] if a.relay_dir else None,
-            genesis_dir=Path(a.genesis_dir) if a.genesis_dir else None, grants_from_store=bool(a.grants_from_control_store))
+            genesis_dir=Path(a.genesis_dir) if a.genesis_dir else None, grants_from_store=bool(a.grants_from_control_store),
+            prune_verified=bool(a.prune_verified))
     except Refused as exc:
         print(f"CHECK_TRUNK_REFUSED {exc}", file=sys.stderr)
         return 2

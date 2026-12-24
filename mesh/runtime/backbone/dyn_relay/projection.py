@@ -32,6 +32,69 @@ class EligibleRelay:
     native_transcript: bytes = field(default=b"", compare=False, repr=False)
 
 
+def _sealed_validator_probes_allowed(run_object) -> bool:
+    tier = run_object.get("relay_tier_policy") if isinstance(run_object, dict) else None
+    return isinstance(tier, dict) and any(
+        tier.get(k) is True
+        for k in (
+            "relay_cert_renewal",
+            "control_member_cert_renewal",
+            "head_signer_replacement",
+            "genesis_relays_ordinary",
+        )
+    )
+
+
+def _is_validator_probe_body(body) -> bool:
+    return (
+        isinstance(body, dict)
+        and body.get("v") == 1
+        and type(body.get("v")) is int
+        and isinstance(body.get("receipts"), list)
+        and isinstance(body.get("target_peer_id"), bytes)
+    )
+
+
+def _verify_validator_probe_evidence(a, record, probe_raw, timing):
+    """Cryptographically verify sealed validator-quorum probe_evidence (Item 1/2/3)."""
+    from mesh.control import relay_membership as _rm, validator_set as _vs
+
+    vq = a.run_object.get("validator_quorum")
+    M.require(isinstance(vq, dict) and isinstance(vq.get("validators"), list) and bool(vq["validators"]), D.REFUSED_RECEIPT)
+    vkeys = tuple(bytes(v["pubkey"]) for v in vq["validators"])
+    thr = int(vq.get("threshold", len(vkeys)))
+    if "rotation" in vq:
+        pol = _rm.RotatingValidatorRelayPolicy(validator_pubkeys=vkeys, threshold=thr)
+        pol.chain = _vs.chain_for(a.run_object)
+    else:
+        pol = _rm.ValidatorRelayPolicy(validator_pubkeys=vkeys, threshold=thr)
+    body = cbor.decode(probe_raw)
+    probed_times = []
+    for item in body.get("receipts", ()):
+        if isinstance(item, dict) and isinstance(item.get("body"), bytes):
+            try:
+                rb = cbor.decode(item["body"])
+                if isinstance(rb, dict) and type(rb.get("probed_unix_ms")) is int:
+                    probed_times.append(rb["probed_unix_ms"])
+            except Exception:
+                pass
+    M.require(bool(probed_times), D.REFUSED_RECEIPT)
+    max_t = max(probed_times)
+    min_t = min(probed_times)
+    M.require(max_t <= int(a.head["time_unix_ms"]) + int(timing["max_skew"]), D.REFUSED_RECEIPT)
+    try:
+        _rm.verify_probe_evidence(
+            probe_raw,
+            policy=pol,
+            binding=S.binding_of(a.head),
+            relay_record=record,
+            now_ms=max_t,
+            max_age_ms=max(_rm.DEFAULT_PROBE_MAX_AGE_MS, (max_t - min_t) + 60_000),
+        )
+    except DynError as exc:
+        raise T.Refuse(exc.status, exc.detail) from None
+
+
 class EligibleRelayReader:
     """Authenticated live relay reader for services and liveness.
 
@@ -204,6 +267,8 @@ class EligibleRelayReader:
         record = next((r for r in a.relay_set["entries"] if r["peer_id"] == peer), None)
         if record is not None and "probe_receipts_cid" in record:
             body = cbor.decode(self.sources.blob(record["probe_receipts_cid"]))
+            if _sealed_validator_probes_allowed(a.run_object) and _is_validator_probe_body(body):
+                return sorted(keys)
             witnesses = body.get("witnesses", []) if isinstance(body, dict) else []
             M.require(type(witnesses) is list and len(witnesses) == 2
                 and all(type(w) is bytes for w in witnesses), D.REFUSED_RECEIPT)
@@ -344,58 +409,61 @@ class EligibleRelayReader:
             and self.sources.trust.is_revoked(operator) is False, D.REVOKED)
         if "probe_receipts_cid" in record:
             cid = record["probe_receipts_cid"]
-            M.require(cid in {e["cid"] for e in deps}, D.REFUSED_RECEIPT)
             probe_raw = self.sources.blob(cid)
             body = cbor.decode(probe_raw)
-            M.require(set(body) == {"v", "candidate", "autonat", "witnesses", "endpoint_probes"}
-                and body["v"] == 1 and type(body["v"]) is int, D.REFUSED_RECEIPT)
-            probes = [(p["multiaddr"], p["witness"], p["ok"], p["observed_unix_ms"])
-                      for p in body["endpoint_probes"]]
-            # Decode without coercing bools/times; FixtureProbe is not used as
-            # evidence authority. The accessor just exposes these exact bytes.
-            class Probe:
-                autonat = lambda _: body["autonat"]
-                witnesses = lambda _: tuple(body["witnesses"])
-                receipts_cid = lambda _: cid
-                canonical_bytes = lambda _: probe_raw
-                endpoint_probes = lambda _: tuple(probes)
-            M.require(probe_accepts(record, Probe(), now_ms=now_ms), D.REFUSED_RECEIPT)
-            witnesses = body["witnesses"]
-            M.require(all(p[1] in witnesses for p in probes), D.REFUSED_RECEIPT)
-            for witness in witnesses:
-                row = next((r for r in a.relay_set["entries"] if r["peer_id"] == witness), None)
-                M.require(row is not None and row["status"] == "active"
-                    and row["operator_id"] in operator_policy["operator_ids"], D.REFUSED_RECEIPT)
-                role = self.roles._verify(a, witness, "relay", row["role_cert_cid"], witness)
-                ak, sk = S.rest("relay-auth", witness), S.rest("relay-sess", witness)
-                auth_row, sess_row = rows.get(self.p.key(ak)), rows.get(self.p.key(sk))
-                M.require(auth_row is not None and sess_row is not None
-                    and auth_row.lease == sess_row.lease > 0
-                    and rows.get(self.p.key("fence/relay/" + witness.hex())) is None, D.REFUSED_AUTH)
-                auth, sess = RELAY_AUTH.decode(auth_row.value), RELAY_SESSION.decode(sess_row.value)
-                M.require(auth["peer_id"] == sess["peer_id"] == witness
-                    and auth["pubkey"] == role.body["subject_pubkey"] and auth["role"] == "relay"
-                    and auth["term"] == sess["term"] == row["term"]
-                    and auth["lease_id"] == sess["lease_id"] == str(auth_row.lease)
-                    and rows.get(self.p.key("relay/" + witness.hex())) is not None
-                    and rows[self.p.key("relay/" + witness.hex())].value == S.RELAY_RECORD.encode(row), D.REFUSED_AUTH)
-            # Q's exact original admission/endpoint payload, not CID presence.
-            receipts = [S.OPERATION_RECEIPT.decode(self.sources.blob(e["cid"]))
-                        for e in deps if e["record"] == "operation-receipt"]
-            def matches(receipt):
-                prefix = T.q_key("relay", peer, "admit") + "."
-                if receipt["q"].startswith(prefix):
-                    seq = receipt["q"][len(prefix):]
-                    if not seq.isdecimal() or str(int(seq)) != seq or int(seq) < 1:
+            if _sealed_validator_probes_allowed(a.run_object) and _is_validator_probe_body(body):
+                _verify_validator_probe_evidence(a, record, probe_raw, timing)
+            else:
+                M.require(cid in {e["cid"] for e in deps}, D.REFUSED_RECEIPT)
+                M.require(set(body) == {"v", "candidate", "autonat", "witnesses", "endpoint_probes"}
+                    and body["v"] == 1 and type(body["v"]) is int, D.REFUSED_RECEIPT)
+                probes = [(p["multiaddr"], p["witness"], p["ok"], p["observed_unix_ms"])
+                          for p in body["endpoint_probes"]]
+                # Decode without coercing bools/times; FixtureProbe is not used as
+                # evidence authority. The accessor just exposes these exact bytes.
+                class Probe:
+                    autonat = lambda _: body["autonat"]
+                    witnesses = lambda _: tuple(body["witnesses"])
+                    receipts_cid = lambda _: cid
+                    canonical_bytes = lambda _: probe_raw
+                    endpoint_probes = lambda _: tuple(probes)
+                M.require(probe_accepts(record, Probe(), now_ms=now_ms), D.REFUSED_RECEIPT)
+                witnesses = body["witnesses"]
+                M.require(all(p[1] in witnesses for p in probes), D.REFUSED_RECEIPT)
+                for witness in witnesses:
+                    row = next((r for r in a.relay_set["entries"] if r["peer_id"] == witness), None)
+                    M.require(row is not None and row["status"] == "active"
+                        and row["operator_id"] in operator_policy["operator_ids"], D.REFUSED_RECEIPT)
+                    role = self.roles._verify(a, witness, "relay", row["role_cert_cid"], witness)
+                    ak, sk = S.rest("relay-auth", witness), S.rest("relay-sess", witness)
+                    auth_row, sess_row = rows.get(self.p.key(ak)), rows.get(self.p.key(sk))
+                    M.require(auth_row is not None and sess_row is not None
+                        and auth_row.lease == sess_row.lease > 0
+                        and rows.get(self.p.key("fence/relay/" + witness.hex())) is None, D.REFUSED_AUTH)
+                    auth, sess = RELAY_AUTH.decode(auth_row.value), RELAY_SESSION.decode(sess_row.value)
+                    M.require(auth["peer_id"] == sess["peer_id"] == witness
+                        and auth["pubkey"] == role.body["subject_pubkey"] and auth["role"] == "relay"
+                        and auth["term"] == sess["term"] == row["term"]
+                        and auth["lease_id"] == sess["lease_id"] == str(auth_row.lease)
+                        and rows.get(self.p.key("relay/" + witness.hex())) is not None
+                        and rows[self.p.key("relay/" + witness.hex())].value == S.RELAY_RECORD.encode(row), D.REFUSED_AUTH)
+                # Q's exact original admission/endpoint payload, not CID presence.
+                receipts = [S.OPERATION_RECEIPT.decode(self.sources.blob(e["cid"]))
+                            for e in deps if e["record"] == "operation-receipt"]
+                def matches(receipt):
+                    prefix = T.q_key("relay", peer, "admit") + "."
+                    if receipt["q"].startswith(prefix):
+                        seq = receipt["q"][len(prefix):]
+                        if not seq.isdecimal() or str(int(seq)) != seq or int(seq) < 1:
+                            return False
+                        payload = dict(record=record, evidence=probe_raw, admission_seq=int(seq))
+                    elif receipt["q"] == T.q_key("relay", peer, "endpoint", record["peer_seq"]):
+                        payload = dict(record=record, evidence=probe_raw)
+                    else:
                         return False
-                    payload = dict(record=record, evidence=probe_raw, admission_seq=int(seq))
-                elif receipt["q"] == T.q_key("relay", peer, "endpoint", record["peer_seq"]):
-                    payload = dict(record=record, evidence=probe_raw)
-                else:
-                    return False
-                return (S.binding_of(receipt) == value["binding"] and receipt["result"] == "OK"
-                        and receipt["payload_hash"] == T.payload_hash(payload))
-            M.require(any(matches(r) for r in receipts), D.REFUSED_RECEIPT, "exact Q receipt required")
+                    return (S.binding_of(receipt) == value["binding"] and receipt["result"] == "OK"
+                            and receipt["payload_hash"] == T.payload_hash(payload))
+                M.require(any(matches(r) for r in receipts), D.REFUSED_RECEIPT, "exact Q receipt required")
         else:
             M.require(peer in self.sources.initial_peers, D.REFUSED_RECEIPT)
         M.require(record["capacity_slots"] > 0 and record["capacity_bps"] > 0, D.REFUSED_CAPACITY)

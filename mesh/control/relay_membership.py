@@ -1281,6 +1281,9 @@ class DynamicRelayRegistry:
         clock: Callable[[], int] | None = None,
         supported_run_versions=(1, 2),
         replay_window: int = 256,
+        blob_reader: Callable[[bytes], bytes | None] | None = None,
+        enable_eligibility_renewal: bool = False,
+        enable_expiry_fencing: bool = False,
     ) -> None:
         self.store = store
         self.run_id = run_id
@@ -1289,6 +1292,127 @@ class DynamicRelayRegistry:
         self.control_seed = control_seed
         self.clock = clock or (lambda: time.time_ns() // 1_000_000)
         self._partition = S.Partition(run_id, "relays")
+        self._blob_reader = blob_reader
+        self._enable_eligibility_renewal = bool(enable_eligibility_renewal)
+        self._enable_expiry_fencing = bool(enable_expiry_fencing)
+        self._emitted_blobs: dict[bytes, bytes] = {}
+
+        def _read_blob(cid: bytes) -> bytes | None:
+            if self._blob_reader is not None:
+                raw = self._blob_reader(cid)
+                if raw is not None and ids.cid(raw) == cid:
+                    return bytes(raw)
+            row, _ = self.store.get(self._partition.key("cert-blob/" + bytes(cid).hex()))
+            if row is not None and row.value and ids.cid(row.value) == cid:
+                return bytes(row.value)
+            return None
+
+        def _eligibility_updater(r, updated: dict, auth: dict, lease_id: int, extra_puts) -> list[tuple[str, bytes]]:
+            """Sealed relay_tier_policy.relay_cert_renewal: at a same-key re-admission where
+            ``relays/0/relay-eligibility/<peer>`` already exists, issue a new eligibility source,
+            matching projection cursor, and updated ``source-dependency-vector`` declaring the
+            new ``role_cert_cid`` while retaining all prior non-replaced genesis/proof entries so
+            both ``validate_source_dependencies`` and ``dependency_successor`` pass across Python
+            and the native sidecar."""
+            from mesh.control import members as M
+
+            peer = bytes(updated["peer_id"])
+            suffix = peer.hex()
+            elig_key = "relay-eligibility/" + suffix
+            cursor_key = "source/relay-eligibility/" + suffix
+            old_elig_row = r.get(elig_key)
+            if old_elig_row is None:
+                return []
+            old_elig = S.RELAY_ELIGIBILITY_SOURCE.decode(old_elig_row.value)
+            old_dep_cid = bytes(old_elig["dependencies"])
+            old_dep_bytes = _read_blob(old_dep_cid)
+            if old_dep_bytes is None:
+                raise T.Refuse(D.RETRY_UNAVAILABLE, "previous relay eligibility dependency vector unavailable")
+            old_deps = cbor.decode(old_dep_bytes)
+            S.dependency_vector_bytes(old_deps)
+
+            # Determine operator_cert_cid from verified extra_puts blobs if present, else keep prior.
+            new_role_cid = bytes(updated["role_cert_cid"])
+            new_op_cid = bytes(old_elig["operator_cert_cid"])
+            cert_set = set(updated.get("certificates") or ())
+            for extra_suffix, extra_raw in extra_puts:
+                if not extra_suffix.startswith("cert-blob/"):
+                    continue
+                c_cid = ids.cid(extra_raw)
+                if c_cid not in cert_set:
+                    continue
+                try:
+                    opened = envelope.open_envelope(extra_raw)
+                    obody = opened.get("_body")
+                except Exception:
+                    continue
+                if isinstance(obody, dict) and "caps" in obody and "operator_id" in obody and "subject_peer_id" not in obody:
+                    new_op_cid = c_cid
+
+            old_role_cid = bytes(old_elig["role_cert_cid"])
+            old_op_cid = bytes(old_elig["operator_cert_cid"])
+            new_deps_entries = []
+            seen_pairs: set[tuple[bytes, str]] = set()
+            role_replaced = False
+            op_replaced = False
+            for entry in old_deps:
+                e_cid, e_rec = bytes(entry["cid"]), str(entry["record"])
+                if e_rec == "role-cert" and e_cid == old_role_cid:
+                    e_cid = new_role_cid
+                    role_replaced = True
+                elif e_rec == "operator-cert" and e_cid == old_op_cid:
+                    e_cid = new_op_cid
+                    op_replaced = True
+                pair = (e_cid, e_rec)
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    new_deps_entries.append({"cid": e_cid, "record": e_rec})
+            if not role_replaced and (new_role_cid, "role-cert") not in seen_pairs:
+                seen_pairs.add((new_role_cid, "role-cert"))
+                new_deps_entries.append({"cid": new_role_cid, "record": "role-cert"})
+            if not op_replaced and (new_op_cid, "operator-cert") not in seen_pairs:
+                seen_pairs.add((new_op_cid, "operator-cert"))
+                new_deps_entries.append({"cid": new_op_cid, "record": "operator-cert"})
+            new_dep_bytes = S.dependency_vector_bytes(cbor.sorted_iarray(new_deps_entries, ("cid",)))
+            new_dep_cid = ids.cid(new_dep_bytes)
+
+            new_source_gen = max(int(old_elig["source_generation"]) + 1, int(updated["term"]))
+            new_source_rev = max(int(old_elig["source_revision"]) + 1, int(r.revision) + 1)
+            new_elig_val = dict(
+                v=1,
+                binding=old_elig["binding"],
+                peer_id=peer,
+                pubkey=bytes(auth["pubkey"]),
+                role_cert_cid=new_role_cid,
+                operator_cert_cid=new_op_cid,
+                term=int(updated["term"]),
+                lease_id=str(lease_id),
+                status="live",
+                source_generation=new_source_gen,
+                source_revision=new_source_rev,
+                dependencies=new_dep_cid,
+                fence=bytes(32),
+            )
+            new_elig_raw = S.RELAY_ELIGIBILITY_SOURCE.encode(new_elig_val)
+            self._emitted_blobs[new_dep_cid] = new_dep_bytes
+            puts: list[tuple[str, bytes]] = [
+                (elig_key, new_elig_raw),
+                ("cert-blob/" + new_dep_cid.hex(), new_dep_bytes),
+            ]
+            old_cursor_row = r.get(cursor_key)
+            if old_cursor_row is not None:
+                old_cursor = M.PROJECTION_CURSOR.decode(old_cursor_row.value)
+                new_cursor_val = dict(
+                    old_cursor,
+                    term=int(old_cursor["term"]) + 1,
+                    source_generation=new_source_gen,
+                    source_revision=new_source_rev,
+                    source_digest=ids.sha256(new_elig_raw),
+                    floor_generation=max(int(old_cursor["floor_generation"]), new_source_gen),
+                    dependencies=new_dep_cid,
+                )
+                puts.append((cursor_key, M.PROJECTION_CURSOR.encode(new_cursor_val)))
+            return puts
 
         def _verify_admission(record: dict, evidence: dict, op_policy) -> bool:
             if not isinstance(op_policy, dict):
@@ -1336,6 +1460,26 @@ class DynamicRelayRegistry:
         def _verify_finish(old: dict, proof: dict) -> bool:
             if not isinstance(proof, dict):
                 return False
+            if self._enable_expiry_fencing and "expired_role_cert" in proof:
+                raw_cert = proof["expired_role_cert"]
+                if not isinstance(raw_cert, (bytes, bytearray)):
+                    return False
+                raw_cert = bytes(raw_cert)
+                if ids.cid(raw_cert) != bytes(old["role_cert_cid"]):
+                    return False
+                try:
+                    opened = envelope.open_envelope(raw_cert)
+                    body = opened["_body"]
+                except Exception:
+                    return False
+                if (
+                    not isinstance(body, dict)
+                    or body.get("role") != "relay"
+                    or body.get("subject_peer_id") != old["peer_id"]
+                ):
+                    return False
+                not_after = body.get("not_after_unix_ms")
+                return isinstance(not_after, int) and int(self.clock()) >= not_after
             raw_leave = proof.get("leave_record")
             if raw_leave is None:
                 return False
@@ -1360,6 +1504,7 @@ class DynamicRelayRegistry:
             verify_finish=_verify_finish,
             replay_window=replay_window,
             supported_run_versions=supported_run_versions,
+            eligibility_updater=_eligibility_updater if self._enable_eligibility_renewal else None,
         )
 
     def _current_set_seq(self) -> int:
@@ -1424,7 +1569,47 @@ class DynamicRelayRegistry:
         )
         if not out.ok:
             return out, None
+        if verified_blobs is not None and self._emitted_blobs:
+            verified_blobs.update(self._emitted_blobs)
         return out, self.sign_current_relay_set()
+
+    def fence_expired_relay(
+        self,
+        peer_id: bytes,
+        *,
+        role_cert_bytes: bytes,
+        leave_id: str,
+    ):
+        """Sealed relay_tier_policy.relay_cert_renewal: drain and mark an expired non-voter relay
+        ``gone`` by cryptographic proof that its committed ``role_cert_cid`` has passed
+        ``not_after_unix_ms``."""
+        if not self._enable_expiry_fencing:
+            raise DynError(D.REFUSED_POLICY, "relay_cert_renewal expiry fencing is not sealed")
+        raw_cert = bytes(role_cert_bytes)
+        opened = envelope.open_envelope(raw_cert)
+        body = opened["_body"]
+        if (
+            not isinstance(body, dict)
+            or body.get("role") != "relay"
+            or body.get("subject_peer_id") != bytes(peer_id)
+            or "not_after_unix_ms" not in body
+        ):
+            raise DynError(D.CERT_INVALID, "expired role certificate subject/role mismatch")
+        now_ms = int(self.clock())
+        if now_ms < int(body["not_after_unix_ms"]):
+            raise DynError(D.REFUSED_STATE, "relay role certificate has not expired yet")
+        drain_out = self.registry.drain(bytes(peer_id), leave_id=leave_id)
+        if not drain_out.ok:
+            return drain_out, None
+        gone_out = self.registry.gone(
+            bytes(peer_id),
+            leave_id=leave_id,
+            proof={"expired_role_cert": raw_cert},
+            reason="death",
+        )
+        if not gone_out.ok:
+            return gone_out, None
+        return gone_out, self.sign_current_relay_set()
 
     def remove_relay(
         self,

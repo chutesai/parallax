@@ -77,6 +77,14 @@ def role_argv(plan: dict, host: str, instance: str, *, python: str | None = None
         if not Path(pin).is_file():
             raise SystemExit(f"REFUSED_MISSING_PINNED_ROOT_KEY: {pin} does not exist on {host}; run `fleetctl pin`")
 
+    def _set_etcd_role_cert(crt_path: Path, key_path: Path) -> None:
+        if plan.get("store_role_auth") and crt_path.is_file() and key_path.is_file():
+            env.update({
+                "MESH_ETCD_TLS_CA": str(_pki(work)["ca_cert_path"]),
+                "MESH_ETCD_TLS_CERT": str(crt_path),
+                "MESH_ETCD_TLS_KEY": str(key_path),
+            })
+
     if kind == "voter":
         v = plan["voters"][int(arg)]
         if v["host"] != host:
@@ -90,6 +98,23 @@ def role_argv(plan: dict, host: str, instance: str, *, python: str | None = None
                 "--initial-cluster", plan["sealed"]["initial_cluster"],
                 "--initial-cluster-token", f"mesh-{plan['run_name']}",
                 "--initial-cluster-state", "existing" if (vdir / "JOIN_EXISTING").exists() else "new",
+                "--tls-ca", str(pki["ca_cert_path"]), "--tls-cert", str(vc["cert_path"]), "--tls-key", str(vc["key_path"]),
+                "--heartbeat-interval", "100", "--election-timeout", "1000", "--duration-s", "0"]
+        return argv, env
+    if kind == "store-standby":
+        st = plan.get("standby_store")
+        if not st or st["host"] != host:
+            raise SystemExit(f"store-standby is not planned on {host}")
+        pki = _json(work / "prep_info.json")["pki"]
+        vc = (pki.get("etcd_voters") or {}).get(st["name"]) or (pki.get("etcd_voters") or {}).get("0")
+        sdir = state / "standby_store"
+        initial = f"{plan['sealed']['initial_cluster']},{st['name']}={st['peer_url']}"
+        argv = [py, "-u", lc, "etcd-voter", "--work-dir", str(sdir), "--etcd", p["etcd"],
+                "--voter-name", st["name"], "--data-dir", str(sdir / "etcd" / st["name"]),
+                "--client-url", st["client_url"], "--peer-url", st["peer_url"], "--metrics-url", st["metrics_url"],
+                "--initial-cluster", initial,
+                "--initial-cluster-token", f"mesh-{plan['run_name']}",
+                "--initial-cluster-state", "existing",
                 "--tls-ca", str(pki["ca_cert_path"]), "--tls-cert", str(vc["cert_path"]), "--tls-key", str(vc["key_path"]),
                 "--heartbeat-interval", "100", "--election-timeout", "1000", "--duration-s", "0"]
         return argv, env
@@ -114,6 +139,10 @@ def role_argv(plan: dict, host: str, instance: str, *, python: str | None = None
         r = plan["relays"][int(arg)]
         if r["host"] != host:
             raise SystemExit(f"relay {arg} is planned on {r['host']}, not {host}")
+        _set_etcd_role_cert(
+            work / "pki" / "relays" / f"relay-{r['index']}.crt",
+            work / "pki" / "relays" / f"relay-{r['index']}.key",
+        )
         # --supervise: the launcher starts its relay again after any exit (exit 3 = authority lost) and re-enters
         # a stale head. No --auto-resume: that needs the root seed on this host, and the root key is used once,
         # at the ceremony; after an outage of EVERY relay the operator issues the re-entry record (fleetctl reenter).
@@ -139,6 +168,10 @@ def role_argv(plan: dict, host: str, instance: str, *, python: str | None = None
             if k in (plan.get("admission") or {}):
                 argv += [flag, str(plan["admission"][k])]
         (state / "admission_coordinator").mkdir(parents=True, exist_ok=True)
+        _set_etcd_role_cert(
+            work / "pki" / "admission" / "admission-coordinator-client.crt",
+            work / "pki" / "admission" / "admission-coordinator-client.key",
+        )
         return argv + ["--bind", "0.0.0.0", "--port", str(P["admission_coordinator"])], env
     if kind == "relay-validator":
         v = next((x for x in plan["validators"] if x["id"] == arg), None)
@@ -159,15 +192,21 @@ def role_argv(plan: dict, host: str, instance: str, *, python: str | None = None
         # out with the run's CA and its own certificate
         env.update({"MESH_GRPC_TLS": "1", "MESH_GRPC_TLS_CA": str(_pki(work)["ca_cert_path"]),
                     "MESH_GRPC_TLS_CERT": str(crt), "MESH_GRPC_TLS_KEY": str(key)})
+        _set_etcd_role_cert(crt, key)
         return argv, env
-    if kind in ("admission-signer", "ownership-validator", "owner-assigner"):
+    if kind in ("admission-signer", "term-signer", "ownership-validator", "owner-assigner"):
         v = next((x for x in plan["validators"] if x["id"] == arg), None)
         if v is None or v["host"] != host:
             raise SystemExit(f"validator {arg!r} is not planned on {host}")
+        _set_etcd_role_cert(work / "pki" / "validators" / f"{arg}.crt", work / "pki" / "validators" / f"{arg}.key")
         vdir = keys / "validator" / arg
         if kind == "admission-signer":
             return [py, "-u", lc, "admission-signer", "--work-dir", str(work), "--root-pub", pin, "--validator-id", arg,
                     "--validator-dir", str(vdir), "--bind", priv, "--port", str(P["admission_signer"])], env
+        if kind == "term-signer":
+            return [py, "-u", lc, "term-signer", "--work-dir", str(work), "--root-pub", pin, "--validator-id", arg,
+                    "--validator-dir", str(vdir), "--bind", priv, "--port", str(P["term_signer"]),
+                    "--advertise-url", v.get("term_signer_url") or f"http://{priv}:{P['term_signer']}"], env
         if kind == "ownership-validator":
             return [py, "-u", lc, "ownership-validator", "--work-dir", str(work), "--root-pub", pin,
                     "--validator-id", arg, "--validator-dir", str(vdir)], env
@@ -183,6 +222,10 @@ def role_argv(plan: dict, host: str, instance: str, *, python: str | None = None
         if hm["host"] != host:
             raise SystemExit(f"home {arg} is planned on {hm['host']}, not {host}")
         (state / "reference_spool").mkdir(parents=True, exist_ok=True)
+        _set_etcd_role_cert(
+            work / "pki" / "control_client" / "role-home.crt",
+            work / "pki" / "control_client" / "role-home.key",
+        )
         # four decode workers a home process (the home's worker count is its thread count, at most four:
         # mesh/runtime/trunk_syncer/merge.py _decode_workers); a home holds one fragment in the four-host layout
         from ops.launch.fine3.fleet.plan import HOME_DECODE_WORKERS
@@ -192,28 +235,66 @@ def role_argv(plan: dict, host: str, instance: str, *, python: str | None = None
                 "--reference-spool", str(state / "reference_spool"), "--duration-s", "0"], env
     if kind == "reference-worker":
         (state / "reference_spool").mkdir(parents=True, exist_ok=True)
-        return [py, "-u", "-m", "mesh.guards.reference_worker", "--spool-root", str(state / "reference_spool"),
-                "--backend", str((plan.get("python") or {}).get("reference_backend", "spark")),
-                "--status-out", str(state / "reference_worker.status.json")], env
+        sc = plan.get("small_cohort_reference") if isinstance(plan.get("small_cohort_reference"), dict) else {}
+        default_be = "native_cpu" if sc.get("enabled") else "spark"
+        backend = str((plan.get("python") or {}).get("reference_backend") or default_be)
+        argv = [py, "-u", "-m", "mesh.guards.reference_worker",
+                "--spool-root", str(state / "reference_spool"),
+                "--backend", backend,
+                "--status-out", str(state / "reference_worker.status.json")]
+        if backend == "native_cpu":
+            workers = max(1, int(sc.get("workers", 2) or 2))
+            threads = max(1, int(sc.get("threads", 2) or 2))
+            max_replay = max(0, int(sc.get("max_replay_steps", 0) or 0))
+            argv += [
+                "--work-dir", str(work),
+                "--corpus-seed-file", str(work / "keys" / "reference-corpus.seed"),
+                "--cache-dir", str(state / "reference_pub_cache"),
+                "--workers", str(workers),
+                "--threads", str(threads),
+            ]
+            if max_replay > 0:
+                argv += ["--max-replay-steps", str(max_replay)]
+            ca = str(_pki(work)["ca_cert_path"])
+            env.update({
+                "MESH_GRPC_TLS": "1",
+                "MESH_GRPC_TLS_CA": ca,
+                "MESH_CANON_TLS_CA": ca,
+                "OMP_NUM_THREADS": str(threads),
+                "MESH_HOST_MEMORY_RECLAIM": "0",
+            })
+        return argv, env
     if kind == "owner-host":
         replica = owner_state_replica_sealed(work)
+        comp = dict(plan.get("owner_compaction") or {})
+        degraded = (state / "owner_host" / "CARRYING_LOST_HOST").exists()
+        bank_mem = str(comp.get("bank_memory") or "mapped")
+        compactors = int(comp.get("degraded_compactors", 1) if degraded else comp.get("replica_compactors", 2))
+        compact_rec = int(comp.get("degraded_compact_records", 64) if degraded else comp.get("replica_compact_records", 32))
+        compact_nice = int(comp.get("degraded_compact_nice", 15) if degraded else comp.get("replica_compact_nice", 10))
+        _set_etcd_role_cert(work / "pki" / "control_client" / "role-owner.crt",
+                            work / "pki" / "control_client" / "role-owner.key")
         return [py, "-u", "-m", "mesh.runtime.expert_owner_host", "host",
                 "--run-object", str(work / "run/run-object.cbor"), "--etcd", _etcd_eps(plan), "--cluster-dir", str(work),
                 "--root-pub", pin, "--relay-region", next((r["region"] for r in plan["relays"] if r["host"] == host), "r0"),
                 "--host-key-dir", str(keys / "owner_host" / "key"), "--state-dir", str(p.get("owner_state") or state / "owner_state"),
                 "--work-dir", str(state / "owner_host" / "work"), "--threads", "4",
+                "--bank-memory", bank_mem,
                 # Owner state replication only for a run that SEALS it (MESH_EVL_OWNER_HOST_REPLICA in the
                 # expert profile of the run object in the work directory). Without the key the command is
                 # what it was: every journal kept, no listener.
                 "--journal-history", "verified" if replica else "keep",
                 "--genesis-bank", str(work / "owner_genesis_bank"),
-                # where the other owner hosts send the state of slots this host stands by for (the firewall
-                # opens it to owner hosts alone, in a plan whose inventory says owner_state_per_host: replicated)
-                *(["--replica-listen", f"{priv}:{P['owner_state']}"] if replica else [])], env
+                *(["--replica-listen", f"{priv}:{P['owner_state']}",
+                   "--replica-compactors", str(compactors),
+                   "--replica-compact-records", str(compact_rec),
+                   "--replica-compact-nice", str(compact_nice)] if replica else [])], env
     if kind == "canon-origin":
+        _set_etcd_role_cert(work / "tls" / "canon-origin.crt", work / "tls" / "canon-origin.key")
         return [py, "-u", lc, "canon-server", "--work-dir", str(work), "--root-pub", pin, "--host", "0.0.0.0",
                 "--port", str(P["canon_origin"])], env
     if kind == "canon-replica":
+        _set_etcd_role_cert(work / "tls" / "canon-replica.crt", work / "tls" / "canon-replica.key")
         origin = next(d for d in plan["dist"] if d["kind"] == "origin")
         # the replica keeps a bounded cache on this host's disk (a rolling window of the corpus); the corpus
         # itself stays on the origin

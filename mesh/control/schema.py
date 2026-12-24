@@ -1833,6 +1833,10 @@ def _relay_tier_policy_check(r: dict) -> None:
             F("runtime_relay_no_head_wait", BOOL, required=False),  # dyn_handlers/control_core.py: register
             F("signed_bootstrap", MAP, required=False, check=_signed_bootstrap_check),   # mesh.control.bootstrap_record
             F("genesis_relays_ordinary", BOOL, required=False),  # runtime._refresh_member_relay_copies; pxp2p add_certified_relay_keys
+            F("relay_cert_renewal", BOOL, required=False),       # relay_membership.DynamicRelayRegistry; runtime._refresh_relay_eligibility_copies
+            F("control_member_cert_renewal", BOOL, required=False),  # control_member_renewal; in-place control-relay/voter role cert renewal
+            F("head_signer_replacement", BOOL, required=False),  # head_signer_order; operator + validator-quorum ordered head signer
+            F("store_role_auth", BOOL, required=False),          # store_role_auth; etcd RBAC authorization by host certificate role + live CRL revocation
             F("sidecar_admission_gate", BOOL, required=False),   # dyn_relay.sidecar: `--admission-gate on`; pxp2p parallax_admission
             F("relay_session_recovery", BOOL, required=False),   # dyn_relay.runtime._recover_relay_session_if_lost
             F("authority_loss_exit_s", UINT, required=False,     # dyn_relay.runtime._authority_watch

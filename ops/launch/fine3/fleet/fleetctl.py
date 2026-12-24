@@ -51,7 +51,7 @@ STOP_PHASES = ("watch", "owners", "homes", "dist", "validators", "gateway", "rel
 # never leaves the ceremony host, whatever directory it is in
 NEVER_NAMES = ("tls_ca.key", "root.seed", "validator.seed", "control-service.seed", "operator.seed", "qualifier.seed",
                "admission_coordinator.seed", "admission-coordinator.seed", "revocation_operator.seed",
-               "revocation-operator.seed", "halt-resume-operator.seed")
+               "revocation-operator.seed", "halt-resume-operator.seed", "store-admin.key")
 COMMON_DIRS = ("run", "trunk_genesis", "canon_stage")
 SKIP_TOP = re.compile(r".*\.(log|pid|tmp|part)$|^\.sync_files\.txt$")
 ALARMS = ("RELAY_AUTHORITY_LOST", "HEAD_STALE", "STALE_HEAD_STILL_THERE", "circuit breaker tripped",
@@ -221,15 +221,48 @@ def genesis_sheets(plan: dict, repo: Path) -> tuple[str, str]:
             ': "${CANON_ROOT:?set CANON_ROOT in ceremony.env}" "${VAL_DIR:?}" "${MIX_WEIGHTS:?}" "${CIDX_DIR:?}" "${LR_SCHED:?}"']
     tmpl = ['"$PY" ops/launch/fine3/prodshape_ctl.py template --shape "$SHAPE" --out "$WORK/template_production_shape.json" \\',
             '  --port-base 9600 --tokens-per-step "$TOKENS_PER_STEP" --physical-inner-lr-ppm "$PHYS_LR_PPM" \\',
-            f'  --checkpoint-min-free-gib "$CKPT_MIN_FREE_GIB" --owner-host-slots {int(plan["owner_slots"])} \\',
+            ('  --checkpoint-free' if plan.get("checkpoint_free") else '  --checkpoint-min-free-gib "$CKPT_MIN_FREE_GIB"')
+            + f' --owner-host-slots {int(plan["owner_slots"])} \\',
+            *(['  --signed-terms \\'] if plan.get("signed_terms") else []),
             '  --set relay_tier_policy.relay_session_recovery=true \\',
             '  --set relay_tier_policy.authority_loss_exit_s=120 \\',
+            *([f"  --set 'relay_tier_policy.store_recovery={json.dumps(plan['store_recovery'], separators=(',', ':'))}' \\"]
+              if plan.get("store_recovery") else []),
+            *([f"  --set 'relay_tier_policy.blackout_reentry={json.dumps(plan['blackout_reentry'], separators=(',', ':'))}' \\"]
+              if plan.get("blackout_reentry") else []),
+            *([f"  --set 'relay_tier_policy.wide_area={json.dumps(plan['wide_area'], separators=(',', ':'))}' \\"]
+              if plan.get("wide_area") else []),
+            *([f"  --set timing.T_hb_max={int(plan['t_hb_max_ms'])} \\"] if int(plan.get("t_hb_max_ms") or 0) > 0 else []),
+            *(['  --set \'legacy_trunk_home.expert_lane_config.env.MESH_EVL_OWNER_HOST_REPLICA="1"\' \\',
+               '  --set \'legacy_trunk_home.expert_lane_config.env.MESH_EVL_OWNER_HOST_REPLICA_CKPT_EVERY="0"\' \\',
+               '  --set \'legacy_trunk_home.expert_lane_config.env.MESH_EVL_OWNER_HOST_REPLICA_ACK_S="5"\' \\']
+              if plan.get("owner_state_per_host") == PL.OWNER_STATE_REPLICATED else []),
             *mob["template"],
             f'  --set relay_tier_policy.relay_count={n_rel} \\',
             '  --set update_guards.recorded_ledger=true' + (' \\' if req["learner_tier"] else "")]
     if req["learner_tier"]:
         tmpl.append("  --set 'learner_tier={\"v\":1,\"enabled\":true,\"mode\":\"two_tier\",\"session_lease_ms\":60000,"
                     "\"vouch_period_ms\":10000,\"max_learners_per_relay\":512,\"allow_zero_learners\":true}'")
+    sc = plan.get("small_cohort_reference")
+    if isinstance(sc, dict) and sc.get("enabled"):
+        tmpl[-1] += " \\"
+        tmpl += [
+            "  --set update_guards.spot_data_span=true \\",
+            f"  --set update_guards.small_cohort_reference_max_cohort={int(sc['max_cohort'])} \\",
+            f"  --set update_guards.small_cohort_reference_min_cosine_ppm={int(sc['min_cosine_ppm'])} \\",
+            f"  --set update_guards.small_cohort_reference_timeout_ms={int(sc['timeout_ms'])}",
+        ]
+    # Seal relay worker processes when requested AND allowed by the tree's policy (or proof run)
+    if int(plan.get("relay_workers") or 0) > 1:
+        wp_cls = PL.mobility_classes(repo).get("relay_tier_policy.worker_processes", "UNKNOWN")
+        try:
+            from mesh.control import production_policy as _PP
+            wp_cls = str(_PP.classify_key("relay_tier_policy.worker_processes").policy_class.name)
+        except Exception:  # noqa: BLE001
+            pass
+        if not plan.get("production") or wp_cls in ("ALLOWED", "REQUIRED"):
+            tmpl[-1] += " \\"
+            tmpl.append(f"  --set relay_tier_policy.worker_processes={int(plan['relay_workers'])}")
     prep = ['"$PY" -u ops/launch/fine3/launch_common.py prepare $PRODUCTION_FLAG \\',
             '  --work-dir "$WORK" --template "$WORK/template_production_shape.json" --stage-only --run-pki \\',
             '  --canon-root "$CANON_ROOT" --val-dir "$VAL_DIR" --mix-weights-json "$MIX_WEIGHTS" \\',
@@ -245,11 +278,25 @@ def genesis_sheets(plan: dict, repo: Path) -> tuple[str, str]:
              f'  --revocation-operator-pubkey "{keys.get("revocation_operator_pub", "")}" \\',
              '  --coordinator-pubkey "$C/pubkeys/admission_coordinator.pub" \\',
              f'  --relay-count {n_rel} --relay-hosts "{",".join(s["relay_hosts"])}" \\',
-             '  --pxp2p "$PXP2P" 2>&1 | tail -3',
-             'grep -q \'"ca_cert_path"\' "$WORK/prep_info.json" && echo "PREPARE_DONE"']
-    one = head + ['mkdir -p "$WORK"'] + tmpl + prep + [""]
+             '  --pxp2p "$PXP2P" 2>&1 | tail -3']
+    st = plan.get("standby_store")
+    if st:
+        st_addrs = ",".join(x for x in (st.get("address"), st.get("hostname")) if x)
+        prep.append(f'"$PY" -m ops.launch.fine3.fleet.hostcerts standby-cert --work-dir "$WORK" --name {shlex.quote(st["name"])} --addresses {shlex.quote(st_addrs)}')
+    prep.append('grep -q \'"ca_cert_path"\' "$WORK/prep_info.json" && echo "PREPARE_DONE"')
+    ref_keygen = []
+    if isinstance(sc, dict) and sc.get("enabled"):
+        ref_keygen = [
+            'mkdir -p "$WORK/keys"',
+            '"$PY" -m mesh.guards.spot_corpus --keygen --seed-file "$WORK/keys/reference-corpus.seed" --pub-file "$WORK/keys/reference-corpus.pub" > "$WORK/keys/reference-corpus.id"',
+            'cp "$WORK/keys/reference-corpus.pub" "$WORK/keys/canon-allow-reference.pub"',
+            'echo "REFERENCE_CORPUS_KEY_READY"',
+        ]
+    one = head + ['mkdir -p "$WORK"'] + tmpl + prep + ref_keygen + [""]
     outage = ("relay_loss_wait_s=${OUTAGE_WAIT_S},refused_completion_abandon_s=${REFUSED_ABANDON_S},"
-              "no_progress_exit_s=${NO_PROGRESS_EXIT_S},generation_from_records=on")
+              "no_progress_exit_s=${NO_PROGRESS_EXIT_S},generation_from_records=on"
+              + (",start_relay_majority=on,heads_orphan_import=on,heads_journal_resume=on" if plan.get("outage_heads_resume") else ""))
+    ckpt_flag = "" if plan.get("checkpoint_free") else " --checkpoint-every-minutes 45"
     fin = ['ZSTD_LIB="$("$PY" -c \'from mesh.runtime.trunk_syncer import zblob; print(zblob.library_identity())\')"',
            'case "$ZSTD_LIB" in zstandard:*) ;; *) echo "NO_ZSTANDARD_LIBRARY in $PY"; exit 1;; esac',
            '"$PY" -u ops/launch/fine3/launch_common.py finalize $PRODUCTION_FLAG \\',
@@ -257,7 +304,7 @@ def genesis_sheets(plan: dict, repo: Path) -> tuple[str, str]:
            f'  --relay-ip "{s["relay_hosts"][0] if s["relay_hosts"] else ""}" \\',
            '  --relay-specs-json "$C/relay_specs.json" --trunk-home-specs-json "$C/trunk_home_specs.json" \\',
            f'  --trunk-homes {int(plan["trunk_homes"])} \\',
-           '  --accum-rows "$ACCUM_ROWS" --microbatch-rows 1 --rate-mib-s 50.0 --checkpoint-every-minutes 45 \\',
+           f'  --accum-rows "$ACCUM_ROWS" --microbatch-rows 1 --rate-mib-s 50.0{ckpt_flag} \\',
            f'  --trunk-outage "{outage}" \\',
            '  --view-handoff-budget-s 60 --trunk-publication-zstd-level 1 \\',
            '  --trunk-publication-zstd-library "$ZSTD_LIB" --trunk-offer-coding compact1 \\']
@@ -477,10 +524,16 @@ def select_files(plan: dict, host: str, files: list[str], private: dict[str, lis
         if name in NEVER_NAMES:
             continue
         if f.startswith("keys/"):
-            # of the ceremony's key directory only public halves leave, and the corpus replicas' own key (to replica
-            # hosts: the origin reads its public half only)
-            if name.endswith(".pub") or (f == "keys/canon-replica.seed" and host in KA.replica_hosts(plan)):
+            # of the ceremony's key directory only public halves leave, plus keys/canon-replica.seed to replica hosts
+            # and keys/reference-corpus.seed to home hosts only
+            if name.endswith(".pub"):
                 out.append(f)
+            elif f == "keys/canon-replica.seed":
+                (out if host in KA.replica_hosts(plan) else withheld).append(f)
+            elif f == "keys/reference-corpus.seed":
+                (out if host in KA.home_hosts(plan) else withheld).append(f)
+            else:
+                withheld.append(f)
             continue
         if any(f.startswith(f"volumes/relay-{r['index']}/") for r in plan["relays"] if r.get("runtime")):
             continue        # a relay key made during the run: its volume was made on its own host, the ceremony's copy is the lost relay's
@@ -497,6 +550,8 @@ def select_files(plan: dict, host: str, files: list[str], private: dict[str, lis
         elif top in COMMON_DIRS or top in ("pki", "tls"):
             out.append(f)
         elif top == "owner_genesis_bank" and "owner" in roles:
+            out.append(f)
+        elif top == "export" and "home" in roles:
             out.append(f)
     return sorted(set(out)), sorted(set(withheld))
 
@@ -518,26 +573,70 @@ def own(path, hosts, user):
 pki = json.loads((work / "cluster_info.json").read_text()).get("tls_pki") or {} if (work / "cluster_info.json").is_file() else {}
 prep = json.loads((work / "prep_info.json").read_text()).get("pki") or {}
 def key_of(section, i):
-    c = (pki.get(section) or prep.get(section) or {}).get(str(i)) or {}
+    c = (pki.get(section) or {}).get(str(i)) or (prep.get(section) or {}).get(str(i)) or {}
     return c.get("key_path")
 for v in plan["voters"]:
     if key_of("etcd_voters", v["index"]): own(key_of("etcd_voters", v["index"]), [v["host"]], "mesh-voter")
+st = plan.get("standby_store")
+if st:
+    sk = key_of("etcd_voters", st["name"]) or (work / "pki" / "etcd_voters" / f"{st['name']}.key")
+    if Path(sk).is_file(): own(sk, [st["host"]], "mesh-voter")
 for r in plan["relays"]:
     own(work / "volumes" / f"relay-{r['index']}", [r["host"]], "mesh-relay")
     if key_of("relays", r["index"]): own(key_of("relays", r["index"]), [r["host"]], "mesh-relay")
 for v in plan["validators"]:
     own(work / "pki" / "validators" / f"{v['id']}.key", [v["host"]], "mesh-validator")
+adm = pki.get("admission") or prep.get("admission") or {}
+adm_signers = adm.get("signers") if isinstance(adm, dict) and isinstance(adm.get("signers"), dict) else {}
+for v in plan["validators"]:
+    sc = adm_signers.get(v["id"]) or {}
+    if sc.get("key_path"):
+        own(sc["key_path"], [v["host"]], "mesh-validator")
+    else:
+        kp = work / "pki" / "admission" / f"admission-signer-{v['id']}.key"
+        if kp.is_file():
+            own(kp, [v["host"]], "mesh-validator")
+gw_hosts = [g["host"] for g in plan.get("gateways") or []]
+if gw_hosts:
+    adm_coord = adm.get("coordinator") if isinstance(adm, dict) and isinstance(adm.get("coordinator"), dict) else {}
+    if adm_coord.get("key_path"):
+        own(adm_coord["key_path"], gw_hosts, "mesh-gateway")
+    elif (work / "pki" / "admission" / "admission-coordinator.key").is_file():
+        own(work / "pki" / "admission" / "admission-coordinator.key", gw_hosts, "mesh-gateway")
+    adm_cli = adm.get("coordinator_client") if isinstance(adm, dict) and isinstance(adm.get("coordinator_client"), dict) else {}
+    if adm_cli.get("key_path"):
+        own(adm_cli["key_path"], gw_hosts, "mesh-gateway")
+    elif (work / "pki" / "admission" / "admission-coordinator-client.key").is_file():
+        own(work / "pki" / "admission" / "admission-coordinator-client.key", gw_hosts, "mesh-gateway")
+if (work / "attestation_releases").is_dir():
+    rel_val_hosts = sorted({r["host"] for r in plan["relays"]} | {v["host"] for v in plan["validators"]})
+    own(work / "attestation_releases", rel_val_hosts, "")
 for h in plan["homes"]:
     own(work / "trunk_home_keys" / f"home-{h['home_index']}.key", [h["host"]], "mesh-home")
     if key_of("trunk_homes", h["home_index"]): own(key_of("trunk_homes", h["home_index"]), [h["host"]], "mesh-home")
+if (work / "keys" / "reference-corpus.seed").is_file():
+    own(work / "keys" / "reference-corpus.seed", sorted({h["host"] for h in plan["homes"]}), "mesh-home")
 cc = (pki.get("control_client") or prep.get("control_client") or {})
 # a tree made with a certificate per host (fleet/hostcerts.py): the file at the standard path is the ceremony host's
 # own, every other host's stands under hosts/<host>/ and goes to that host alone; the origin's corpus key goes to the
 # origin alone. A tree made before that: one client key for every host, one corpus key for every corpus host.
 cc_hosts, tls_hosts = work / "pki" / "control_client" / "hosts", work / "tls" / "hosts"
+cc_roles = work / "pki" / "control_client" / "roles"
 per_host = cc_hosts.is_dir() or tls_hosts.is_dir()
 cer = [plan["ceremony"]]
 if cc.get("key_path"): own(cc["key_path"], cer if per_host else sorted(plan["hosts"]), "")      # every trusted role: readable by the group
+if (work / "pki" / "control_client" / "store-admin.key").is_file():
+    own(work / "pki" / "control_client" / "store-admin.key", cer, "")
+if (work / "pki" / "control_client" / "store-admin.crt").is_file():
+    own(work / "pki" / "control_client" / "store-admin.crt", cer, "")
+if (work / "pki" / "control_client" / "role-owner.key").is_file():
+    own(work / "pki" / "control_client" / "role-owner.key", cer, "mesh-owner")
+if (work / "pki" / "control_client" / "role-owner.crt").is_file():
+    own(work / "pki" / "control_client" / "role-owner.crt", cer, "mesh-owner")
+if (work / "pki" / "control_client" / "role-home.key").is_file():
+    own(work / "pki" / "control_client" / "role-home.key", cer, "mesh-home")
+if (work / "pki" / "control_client" / "role-home.crt").is_file():
+    own(work / "pki" / "control_client" / "role-home.crt", cer, "mesh-home")
 dist = [d["host"] for d in plan["dist"]]
 origins = [d["host"] for d in plan["dist"] if d["kind"] == "origin"]
 for p in (work / "tls").glob("*.key"): own(p, (origins if p.name == "canon-origin.key" else cer) if per_host else dist, "mesh-dist")
@@ -548,6 +647,15 @@ for base, user in ((cc_hosts, ""), (tls_hosts, "mesh-dist")):
     if base.is_dir():
         for d in sorted(base.iterdir()):
             if d.is_dir(): own(d, [d.name] if d.name in plan["hosts"] else [], user)
+if cc_roles.is_dir():
+    for d in sorted(cc_roles.iterdir()):
+        if not d.is_dir():
+            continue
+        holders = [d.name] if d.name in plan["hosts"] else []
+        for f in sorted(d.iterdir()):
+            if f.is_file():
+                u = "mesh-home" if f.name.startswith("role-home") else "mesh-owner"
+                own(f, holders, u)
 files = [str(p.relative_to(work)) for p in sorted(work.rglob("*")) if p.is_file() and not p.is_symlink()
          and not str(p.relative_to(work)).startswith(("etcd/", "trunk_home_state/", "logs/", "canon_server_state/"))]
 print("MAP " + json.dumps({"private": priv, "users": users, "files": files, "per_host": per_host}))
@@ -581,7 +689,7 @@ def _work_map(ctx: Ctx) -> dict:
     return KA.refine_map(ctx.plan, json.loads(out[out.index("MAP ") + 4:].splitlines()[0]))
 
 
-BULK_DIRS = ("trunk_genesis/", "owner_genesis_bank/", "canon_stage/")
+BULK_DIRS = ("trunk_genesis/", "owner_genesis_bank/", "canon_stage/", "export/")
 
 
 def distribute(ctx: Ctx, hosts: list[str] | None = None, *, only_store: bool = False, no_bulk: bool = False) -> None:
@@ -707,7 +815,14 @@ import json, os, ssl, sys, urllib.request
 ok = True
 for url in os.environ["URLS"].split(","):
     try:
-        ctx = ssl.create_default_context(cafile=os.environ["CA"]) if url.startswith("https") else None
+        if url.startswith("https"):
+            ctx = ssl.create_default_context(cafile=os.environ["CA"])
+            cc = os.environ.get("CLIENT_CERT") or os.environ.get("CERT", "")
+            ck = os.environ.get("CLIENT_KEY") or os.environ.get("KEY", "")
+            if cc and ck and os.path.isfile(cc) and os.path.isfile(ck):
+                ctx.load_cert_chain(certfile=cc, keyfile=ck)
+        else:
+            ctx = None
         with urllib.request.urlopen(url, timeout=5, context=ctx) as r:
             body = r.read(8 << 20).decode("utf-8", "replace")
             need = os.environ.get("NEED", "")
@@ -736,6 +851,11 @@ def gate_store(ctx: Ctx, *, write_info: bool = False, timeout_s: float = 120.0, 
 
 def _ca(plan: dict) -> str:
     return plan["paths"]["work"] + "/pki/tls_ca.crt"
+
+
+def _adm_client(plan: dict) -> dict[str, str]:
+    w = plan["paths"]["work"] + "/pki/admission"
+    return {"CLIENT_CERT": w + "/admission-coordinator-client.crt", "CLIENT_KEY": w + "/admission-coordinator-client.key"}
 
 
 def _unit_active(plan: dict, unit: str) -> str:
@@ -792,6 +912,12 @@ def gate_phase(ctx: Ctx, phase: str, *, only_host: str | None = None, skip_kinds
             gate_store(ctx, hosts=[only_host])
         else:
             gate_store(ctx, hosts=[only_host], need_all=False)
+        st = plan.get("standby_store")
+        if st and "store-standby" not in skip_kinds and only_host in (None, st["host"]):
+            unit = PL.unit_name(plan, "store-standby:0")
+            wait_gate(ctx, st["host"], "standby store member", f"""
+{_unit_active(plan, unit)}
+"$PY" -c 'import socket; socket.create_connection(("{st["address"]}", {st["client_port"]}), 3).close(); print("standby store listening on {st["address"]}:{st["client_port"]}")'""", timeout_s=120)
     elif phase == "relays":
         for r in plan["relays"]:
             if only_host in (None, r["host"]):
@@ -801,12 +927,24 @@ def gate_phase(ctx: Ctx, phase: str, *, only_host: str | None = None, skip_kinds
         for v in plan["validators"]:
             if only_host in (None, v["host"]):
                 if want("admission-signer"):
-                    wait_gate(ctx, v["host"], f"admission signer {v['id']}", _env_py({"URLS": v["signer_url"] + "/healthz", "CA": _ca(plan)}, HTTP_GATE), timeout_s=90)
+                    if v["signer_url"].startswith("https://") and plan.get("gateways"):
+                        probe_host = plan["gateways"][0]["host"]
+                        wait_gate(ctx, probe_host, f"admission signer {v['id']}",
+                                  _env_py({"URLS": v["signer_url"] + "/healthz", "CA": _ca(plan), **_adm_client(plan)}, HTTP_GATE),
+                                  timeout_s=90)
+                    elif v["signer_url"].startswith("https://"):
+                        wait_gate(ctx, v["host"], f"admission signer {v['id']} (TLS listener)", f"""
+{_unit_active(plan, PL.unit_name(plan, f"admission-signer:{v['id']}"))}
+"$PY" -c 'import socket; socket.create_connection(("{v["address"]}", {P["admission_signer"]}), 3).close(); print("listening on {v["address"]}:{P["admission_signer"]}")'""", timeout_s=90)
+                    else:
+                        wait_gate(ctx, v["host"], f"admission signer {v['id']}", _env_py({"URLS": v["signer_url"] + "/healthz", "CA": _ca(plan)}, HTTP_GATE), timeout_s=90)
+                if plan.get("signed_terms") and want("term-signer"):
+                    _log_gate(ctx, v["host"], PL.unit_name(plan, f"term-signer:{v['id']}"), "TERM_SIGNER_READY", f"term signer {v['id']}", 120)
                 if v.get("rotated_in"):
                     continue    # no ownership validator and no relay membership validator: both read the sealed set
                 if want("ownership-validator"):
                     _log_gate(ctx, v["host"], PL.unit_name(plan, f"ownership-validator:{v['id']}"), "VALIDATOR_READY", f"ownership validator {v['id']}", 120)
-                if plan.get("mobility") and want("relay-validator"):
+                if PL.needs_relay_validators(plan) and want("relay-validator"):
                     wait_gate(ctx, v["host"], f"relay membership validator {v['id']}", f"""
 {_unit_active(plan, PL.unit_name(plan, f"relay-validator:{v['id']}"))}
 "$PY" -c 'import socket; socket.create_connection(("{v['address']}", {P['relay_validator']}), 3).close(); print("listening on {v['address']}:{P['relay_validator']}")'""", timeout_s=120)
@@ -815,8 +953,11 @@ def gate_phase(ctx: Ctx, phase: str, *, only_host: str | None = None, skip_kinds
             if only_host not in (None, g["host"]):
                 continue
             urls = ",".join(v["signer_url"] + "/healthz" for v in plan["validators"])
-            wait_gate(ctx, g["host"], "signers reached from the gateway, through their firewalls", _env_py({"URLS": urls, "CA": _ca(plan)}, HTTP_GATE), timeout_s=90)
-            wait_gate(ctx, g["host"], "admission coordinator", _env_py({"URLS": f"http://127.0.0.1:{P['admission_coordinator']}/healthz", "CA": _ca(plan)}, HTTP_GATE), timeout_s=90)
+            wait_gate(ctx, g["host"], "signers reached from the gateway, through their firewalls",
+                      _env_py({"URLS": urls, "CA": _ca(plan), **_adm_client(plan)}, HTTP_GATE), timeout_s=90)
+            coord_scheme = "https" if str(g.get("admission_url", "")).startswith("https://") else "http"
+            wait_gate(ctx, g["host"], "admission coordinator",
+                      _env_py({"URLS": f"{coord_scheme}://127.0.0.1:{P['admission_coordinator']}/healthz", "CA": _ca(plan)}, HTTP_GATE), timeout_s=90)
             wait_gate(ctx, g["host"], "public parameters under both pins", f"""
 TR=$(sha256sum "$PIN" | cut -d' ' -f1)
 CA=$("$PY" -c 'import sys; from mesh.runtime.backbone.tls import cert_der_sha256; print(cert_der_sha256(open(sys.argv[1],"rb").read()).hex())' {shlex.quote(_ca(plan))})
@@ -850,6 +991,28 @@ print("ports open")'""", timeout_s=60)
             if only_host in (None, h["host"]):
                 wait_gate(ctx, h["host"], f"trunk home {h['home_index']} started",
                           _env_py({"URLS": f"http://127.0.0.1:{h['status_port']}/status", "CA": _ca(plan), "NEED": '"started":true'}, HTTP_GATE), timeout_s=600 * timeout_scale)
+        sc = plan.get("small_cohort_reference")
+        want_native_ref = (isinstance(sc, dict) and sc.get("enabled")) or (
+            str((plan.get("python") or {}).get("reference_backend") or "") == "native_cpu"
+        )
+        if want_native_ref:
+            for hh in sorted({h["host"] for h in plan["homes"]}):
+                if only_host in (None, hh):
+                    rw_unit = PL.unit_name(plan, "reference-worker")
+                    rw_status = p["state"] + "/reference_worker.status.json"
+                    wait_gate(
+                        ctx,
+                        hh,
+                        "reference worker (native_cpu)",
+                        f"{_unit_active(plan, rw_unit)}\n"
+                        '"$PY" -c '
+                        + shlex.quote(
+                            f"import json; d = json.loads(open({rw_status!r}).read()); "
+                            "assert d.get('backend') == 'native_cpu', d; "
+                            "print('backend=native_cpu kinds=' + json.dumps(d.get('kinds', {})))"
+                        ),
+                        timeout_s=180 * timeout_scale,
+                    )
     elif phase == "owners":
         if only_host is None:      # (an assigner counts the maps it published since ITS start: asked only at the fleet's start)
             vals = plan["validators"]
@@ -953,11 +1116,118 @@ def relay_records(ctx: Ctx, *, only_host: str | None = None) -> None:
             raise Gate(f"{r['host']}: relay {r['index']} has no live peer record of its own: {line}")
 
 
+def ensure_term_floors(ctx: Ctx, *, only_host: str | None = None) -> None:
+    """Write each validator's term-floor record (term 0 at genesis) on its own host when absent (never overwrites)."""
+    plan = ctx.plan
+    if not plan.get("signed_terms"):
+        return
+    for v in plan["validators"]:
+        if only_host not in (None, v["host"]):
+            continue
+        vid = v["id"]
+        vdir = f"$KEYS/validator/{vid}"
+        user = next((u.get("user") or "" for u in units_of(plan, v["host"]) if u["instance"] == f"term-signer:{vid}"), "")
+        rsh(ctx, v["host"], f"""
+if [ ! -f "{vdir}/term_signer/terms.json" ]; then
+  "$PY" -u "$REL/ops/launch/fine3/launch_common.py" term-floor --work-dir "$WORK" --root-pub "$PIN" \
+    --validator-id {shlex.quote(vid)} --validator-dir "{vdir}" --term 0
+fi""", timeout=120, user=user)
+        say(f"TERM_FLOOR_OK {v['host']} validator={vid}")
+
+
+def register_standby_store(ctx: Ctx) -> None:
+    """Register the non-voting standby store member with the voter quorum (idempotent: already registered is ok)."""
+    plan = ctx.plan
+    st = plan.get("standby_store")
+    if not st:
+        return
+    eps = ",".join(plan["sealed"]["etcd_endpoints"])
+    ca = _ca(plan)
+    if plan.get("store_role_auth"):
+        # MemberAddAsLearner requires etcd root role under RBAC; run on the ceremony host with store-admin cert.
+        run_host = plan["ceremony"]
+        cc_crt = plan["paths"]["work"] + "/pki/control_client/store-admin.crt"
+        cc_key = plan["paths"]["work"] + "/pki/control_client/store-admin.key"
+    else:
+        run_host = st["host"]
+        cc_crt = plan["paths"]["work"] + "/pki/control_client/control-client.crt"
+        cc_key = plan["paths"]["work"] + "/pki/control_client/control-client.key"
+    rsh(ctx, run_host, f"""
+export MESH_ETCD_TLS_CA={shlex.quote(ca)} MESH_ETCD_TLS_CERT={shlex.quote(cc_crt)} MESH_ETCD_TLS_KEY={shlex.quote(cc_key)}
+"$PY" -u "$REL/ops/launch/fine3/store_replica.py" add --endpoints {shlex.quote(eps)} --peer-url {shlex.quote(st["peer_url"])}
+""", timeout=120)
+    say(f"STANDBY_REGISTERED host={st['host']} peer_url={st['peer_url']}")
+
+
 def start_phase(ctx: Ctx, phase: str, *, only_host: str | None = None, skip_kinds: tuple = ()) -> None:
     plan = ctx.plan
     if phase == "relays" and "relay" not in skip_kinds:
         source_reissues(ctx)
         relay_records(ctx, only_host=only_host)
+    if phase == "validators" and "term-signer" not in skip_kinds:
+        ensure_term_floors(ctx, only_host=only_host)
+    # In store phase, start voters first, ensure quorum, then register & start standby store member
+    if phase == "store" and plan.get("standby_store") and "store-standby" not in skip_kinds:
+        for h in plan["hosts"]:
+            if only_host not in (None, h):
+                continue
+            for u in units_of(plan, h, phase):
+                if u["kind"] == "store-standby" or u["kind"] in skip_kinds:
+                    continue
+                if ctl(ctx, h, "is-active", u["unit"], check=False)[0] != 0:
+                    ctl(ctx, h, "start", u["unit"])
+                    say(f"STARTED {h} {u['unit']}")
+        if only_host is None:
+            gate_store(ctx)
+            register_standby_store(ctx)
+        st = plan["standby_store"]
+        if only_host in (None, st["host"]):
+            u_name = PL.unit_name(plan, "store-standby:0")
+            if ctl(ctx, st["host"], "is-active", u_name, check=False)[0] != 0:
+                ctl(ctx, st["host"], "start", u_name)
+                say(f"STARTED {st['host']} {u_name}")
+        return
+    if phase == "owners" and only_host is None and len(plan.get("owners") or []) > 1 and "owner-host" not in skip_kinds:
+        # Start every owner-host first and wait for all planned owner hosts to register their liveness leases
+        # before starting owner-assigners, so initial slot placement stripes evenly across all hosts (not just the
+        # host nearest the control store).
+        for h in plan["hosts"]:
+            for u in units_of(plan, h, phase):
+                if u["kind"] != "owner-host" or u["kind"] in skip_kinds:
+                    continue
+                if ctl(ctx, h, "is-active", u["unit"], check=False)[0] == 0:
+                    say(f"RUNNING {h} {u['unit']}")
+                else:
+                    ctl(ctx, h, "start", u["unit"])
+                    say(f"STARTED {h} {u['unit']}")
+        need_hosts = len(plan["owners"])
+        eps = ",".join(plan["sealed"]["etcd_endpoints"])
+        ca = _ca(plan)
+        cc_crt = plan["paths"]["work"] + "/pki/control_client/control-client.crt"
+        cc_key = plan["paths"]["work"] + "/pki/control_client/control-client.key"
+        owner_reg_probe = _env_py(
+            {"NEED": str(need_hosts), "EPS": eps, "CA": ca, "CERT": cc_crt, "KEY": cc_key},
+            "import os, sys; from pathlib import Path; "
+            "from mesh.control import schema as S; from mesh.control.client import EtcdControlStore; "
+            "from mesh.runtime import expert_owner_hosts as OH; from mesh.runtime.backbone import tls as B; "
+            "from mesh.wire import envelope; "
+            "ro = S.RUN_OBJECTS.decode(envelope.open_envelope((Path(os.environ['WORK']) / 'run/run-object.cbor').read_bytes())['body']); "
+            "ctx = B.make_etcd_ssl_context(ca_path=os.environ['CA'], cert_path=os.environ['CERT'], key_path=os.environ['KEY']); "
+            "st = EtcdControlStore(os.environ['EPS'].split(','), timeout=5.0, ssl_context=ctx); "
+            "n = len(OH.live_hosts(st, ro['run_id'])); need = int(os.environ['NEED']); "
+            "print(f'live owner hosts={n} needed={need}'); sys.exit(0 if n >= need else 1)",
+        )
+        wait_gate(ctx, plan["ceremony"], f"all {need_hosts} owner hosts registered", owner_reg_probe, timeout_s=90.0)
+        for h in plan["hosts"]:
+            for u in units_of(plan, h, phase):
+                if u["kind"] == "owner-host" or u["kind"] in skip_kinds:
+                    continue
+                if ctl(ctx, h, "is-active", u["unit"], check=False)[0] == 0:
+                    say(f"RUNNING {h} {u['unit']}")
+                else:
+                    ctl(ctx, h, "start", u["unit"])
+                    say(f"STARTED {h} {u['unit']}")
+        return
     for h in plan["hosts"]:
         if only_host not in (None, h):
             continue
@@ -1036,8 +1306,8 @@ def cmd_genesis(a) -> int:
             raise Gate(f"prepare did not finish: {out[-1500:]}")
     # (c) the control store: its material, the voters, the quorum, etcd_info.json on the ceremony host
     if rsh(ctx, cer, "test -f \"$WORK/etcd_info.json\"", check=False)[0] != 0:
-        distribute(ctx, [v["host"] for v in plan["voters"]], only_store=True)
-        start_phase(ctx, "store")
+        distribute(ctx, sorted({v["host"] for v in plan["voters"]}), only_store=True)
+        start_phase(ctx, "store", skip_kinds=("store-standby",))
         gate_store(ctx)
         gate_store(ctx, write_info=True)
         say(f"CONTROL_STORE_INFO_WRITTEN host={cer} file={plan['paths']['work']}/etcd_info.json")
@@ -1061,6 +1331,28 @@ def cmd_genesis(a) -> int:
         _, out = rsh(ctx, cer, f"grep -o \"TRUST_ROOT_SHA256='[0-9a-f]*'\" {cd}/run_public.env")
         digest = re.search(r"([0-9a-f]{64})", out).group(1)
     pin(ctx, digest)
+    if plan.get("store_role_auth"):
+        etcdctl = str(Path(plan["paths"]["etcd"]).with_name("etcdctl"))
+        owners_list = sorted({o["host"] for o in plan.get("owners") or ()})
+        homes_list = sorted({hm["host"] for hm in plan.get("homes") or ()})
+        py_certs = (
+            "import json, os; from pathlib import Path; from ops.launch.fine3.fleet import hostcerts as HC; "
+            "w = Path(os.environ['WORK']); pki = json.loads((w / 'prep_info.json').read_text())['pki']; "
+            "HC.issue_store_admin(w, pki); "
+            f"[HC.issue_role_client(w, pki, host=h, role='owner', is_self=(h == {cer!r})) for h in {owners_list!r}]; "
+            f"[HC.issue_role_client(w, pki, host=h, role='home', is_self=(h == {cer!r})) for h in {homes_list!r}]; "
+            "print('STORE_ROLE_CERTS_ISSUED')"
+        )
+        rsh(ctx, cer, _env_py({}, py_certs), timeout=180)
+        _, out_rbac = rsh(
+            ctx, cer,
+            f"\"$PY\" -m mesh.control.store_role_auth enable --plan {shlex.quote(plan['paths']['plan'])} "
+            f"--work \"$WORK\" --etcdctl {shlex.quote(etcdctl)}",
+            timeout=180,
+        )
+        for ln in out_rbac.splitlines():
+            if "STORE_ROLE_AUTH_" in ln:
+                say(ln)
     # The relays' first peer records are made by `finalize` and live ten minutes (launch_common.py finalize:
     # peer_expiry_unix_ms = now + 595000; a peer record cannot live longer, mesh/discovery/records.py). The ceremony
     # has no clock for that any more: before a relay is started its host issues the relay's own record with the
@@ -1224,6 +1516,16 @@ def _find_unit(plan: dict, host: str, instance: str) -> dict:
 
 def cmd_restart_role(a) -> int:
     ctx = Ctx(a)
+    if a.instance == "voter":
+        # Restart every voter unit on a.host together before waiting for quorum (all 3 voters share one host)
+        v_units = [u for u in units_of(ctx.plan, a.host) if u["kind"] == "voter"]
+        if not v_units:
+            raise SystemExit(f"'voter' is not planned on {a.host}")
+        for u in v_units:
+            ctl(ctx, a.host, "restart", u["unit"])
+            say(f"RESTARTED {a.host} {u['unit']}")
+        gate_phase(ctx, "store", only_host=a.host, only_kinds=("voter",))
+        return 0
     u = _find_unit(ctx.plan, a.host, a.instance)
     ctl(ctx, a.host, "restart", u["unit"])
     say(f"RESTARTED {a.host} {u['unit']}")
@@ -1239,7 +1541,11 @@ from ops.launch.fine3.prodshape_ctl import _sealed_run_object
 ro = _sealed_run_object(Path(os.environ["WORK"]))
 rtp = ro.get("relay_tier_policy") or {}; lth = ro.get("legacy_trunk_home") or {}
 print("SEALED " + json.dumps({"voter_url_records": bool(rtp.get("voter_url_records")), "follow_store_members": bool(rtp.get("follow_store_members")),
-    "genesis_relays_ordinary": bool(rtp.get("genesis_relays_ordinary")), "relay_ids": bool(lth.get("relay_ids")),
+    "genesis_relays_ordinary": bool(rtp.get("genesis_relays_ordinary")), "relay_cert_renewal": bool(rtp.get("relay_cert_renewal")),
+    "control_member_cert_renewal": bool(rtp.get("control_member_cert_renewal")),
+    "head_signer_replacement": bool(rtp.get("head_signer_replacement")),
+    "store_role_auth": bool(rtp.get("store_role_auth")),
+    "relay_ids": bool(lth.get("relay_ids")),
     "validator_rotation": bool((ro.get("validator_quorum") or {}).get("rotation")), "halt_resume_pubkey": bool(lth.get("halt_resume_pubkey"))}))
 '''
 
@@ -1563,6 +1869,235 @@ def cmd_reenter(a) -> int:
     return 0
 
 
+def _store_restore_mark_script(plan: dict, target_host: str, *, from_snapshot: str, bump_revision: int, etcdctl: str) -> str:
+    """Shell script run on ``target_host``: restore 3 voter data dirs from the standby DB (or snapshot) with
+    revision bumped + compacted, start the 3 restored voters privately on loopback, run `store_recovery mark`,
+    and end the temporary voters by exact recorded pid."""
+    p = plan["paths"]
+    st = plan.get("standby_store") or {}
+    st_name = st.get("name", "standby-0")
+    st_dir = f"{p['state']}/standby_store/etcd/{st_name}"
+    vdir = f"{p['state']}/voter"
+    token = f"mesh-{plan['run_name']}"
+    voter_args = " ".join(
+        "--voter " + shlex.quote(f"{v['name']}={v['peer_url']}={vdir}/etcd/{v['name']}")
+        for v in plan["voters"]
+    )
+    src_flag = (f"--from-snapshot {shlex.quote(from_snapshot)}"
+                if from_snapshot else f"--from {shlex.quote(st_dir)}")
+    etcdctl_bin = etcdctl or f"{p['bin']}/etcdctl"
+    ca = f"{p['work']}/pki/tls_ca.crt"
+    if plan.get("store_role_auth"):
+        # Under etcd RBAC, control-client-<host> is read-only; mark writes /<run_id>/services/0/store-restore/pending.
+        # Use store-admin on the ceremony host or this target host's own relay cert (ROLE_RELAY has /<run_id>/ RW).
+        host_relays = [r for r in plan.get("relays") or () if r.get("host") == target_host]
+        if target_host == plan.get("ceremony"):
+            cc_crt = f"{p['work']}/pki/control_client/store-admin.crt"
+            cc_key = f"{p['work']}/pki/control_client/store-admin.key"
+        elif host_relays:
+            ridx = int(host_relays[0]["index"])
+            cc_crt = f"{p['work']}/pki/relays/relay-{ridx}.crt"
+            cc_key = f"{p['work']}/pki/relays/relay-{ridx}.key"
+        else:
+            cc_crt = f"{p['work']}/pki/control_client/control-client.crt"
+            cc_key = f"{p['work']}/pki/control_client/control-client.key"
+    else:
+        cc_crt = f"{p['work']}/pki/control_client/control-client.crt"
+        cc_key = f"{p['work']}/pki/control_client/control-client.key"
+    priv_ports = [2579 + 10 * i for i in range(len(plan["voters"]))]
+    priv_eps = ",".join(f"https://127.0.0.1:{pt}" for pt in priv_ports)
+    target_ip = plan["hosts"][target_host]["private_addr"] or plan["hosts"][target_host]["public_addr"] or "127.0.0.1"
+    # Peers bind target_host's private IP (matching repointed voter names) while client endpoints stay strictly on 127.0.0.1
+    start_lines = []
+    for i, v in enumerate(plan["voters"]):
+        vname = v["name"]
+        vdata = f"{vdir}/etcd/{vname}"
+        vlog = f"{vdir}/mark_{vname}.log"
+        start_lines.append(
+            f"V{i}_CERT=\"$($PY -c 'import json, os; d=json.load(open(os.environ[\"WORK\"] + \"/prep_info.json\"))[\"pki\"][\"etcd_voters\"][\"{i}\"]; print(d[\"cert_path\"])')\"\n"
+            f"V{i}_KEY=\"$($PY -c 'import json, os; d=json.load(open(os.environ[\"WORK\"] + \"/prep_info.json\"))[\"pki\"][\"etcd_voters\"][\"{i}\"]; print(d[\"key_path\"])')\"\n"
+            f"\"{p['etcd']}\" --name {shlex.quote(vname)} --data-dir {shlex.quote(vdata)} "
+            f"--listen-client-urls https://127.0.0.1:{priv_ports[i]} --advertise-client-urls https://127.0.0.1:{priv_ports[i]} "
+            f"--listen-peer-urls https://{target_ip}:{v['peer_port']} --initial-advertise-peer-urls {shlex.quote(v['peer_url'])} "
+            f"--initial-cluster {shlex.quote(plan['sealed']['initial_cluster'])} "
+            f"--initial-cluster-token {shlex.quote(token)} --initial-cluster-state existing "
+            f"--trusted-ca-file {shlex.quote(ca)} --cert-file \"$V{i}_CERT\" --key-file \"$V{i}_KEY\" --client-cert-auth=true "
+            f"--peer-trusted-ca-file {shlex.quote(ca)} --peer-cert-file \"$V{i}_CERT\" --peer-key-file \"$V{i}_KEY\" --peer-client-cert-auth=true "
+            f"--log-level error > {shlex.quote(vlog)} 2>&1 </dev/null &\n"
+            f"PIDS=\"$PIDS $!\""
+        )
+    return "\n".join([
+        "export WORK PIN",
+        f"mkdir -p {shlex.quote(vdir + '/etcd')}",
+        f"ETCDCTL={shlex.quote(etcdctl_bin)}",
+        'if [ ! -x "$ETCDCTL" ]; then ETCDCTL="$(command -v etcdctl || true)"; fi',
+        '[ -n "$ETCDCTL" ] && [ -x "$ETCDCTL" ] || { echo "REFUSED_NO_ETCDCTL: install etcdctl or pass --etcdctl"; exit 1; }',
+        f"export MESH_ETCD_TLS_CA={shlex.quote(ca)} MESH_ETCD_TLS_CERT={shlex.quote(cc_crt)} MESH_ETCD_TLS_KEY={shlex.quote(cc_key)} MESH_ROOT_PUBKEY_PATH={shlex.quote(p['root_pin'])}",
+        f"\"$PY\" -u \"$REL/ops/launch/fine3/store_replica.py\" restore --etcdctl \"$ETCDCTL\" {src_flag} "
+        f"--token {shlex.quote(token)} --bump-revision {int(bump_revision)} {voter_args}",
+        'PIDS=""',
+        'cleanup() { for pid in $PIDS; do kill "$pid" 2>/dev/null || true; done; sleep 1; for pid in $PIDS; do kill -9 "$pid" 2>/dev/null || true; done; }',
+        'trap cleanup EXIT',
+        *start_lines,
+        f"""REV="$("$PY" - <<'__REV__'
+import os, time
+from mesh.control.client import EtcdControlStore
+from mesh.runtime.backbone import tls as B
+ctx = B.make_etcd_ssl_context(ca_path=os.environ["MESH_ETCD_TLS_CA"], cert_path=os.environ["MESH_ETCD_TLS_CERT"], key_path=os.environ["MESH_ETCD_TLS_KEY"])
+eps = {json.dumps(priv_eps.split(","))}
+dl = time.monotonic() + 60.0
+while True:
+    try:
+        st = EtcdControlStore(eps, timeout=3.0, ssl_context=ctx)
+        print(int(st.revision()))
+        break
+    except Exception as exc:
+        if time.monotonic() > dl:
+            raise SystemExit(f"private restored voters did not answer: {{exc}}")
+        time.sleep(0.3)
+__REV__
+)" """,
+        f"CONTENT_REV=$(( REV - {int(bump_revision)} ))",
+        f"\"$PY\" -u -m mesh.control.store_recovery mark --run-dir \"$WORK/run\" --etcd-endpoints {shlex.quote(priv_eps)} "
+        f"--content-revision \"$CONTENT_REV\" --bump-revision {int(bump_revision)}",
+        "cleanup",
+        'trap - EXIT',
+        'echo "STORE_RESTORE_MARKED rev=$REV content_rev=$CONTENT_REV"',
+    ])
+
+
+def cmd_store_restore(a) -> int:
+    """Restore the three control-store voters onto the standby host (or --target-host) from the standby's
+    database (or --from-snapshot), mark `store-restore/pending` on private loopback endpoints, verify the voter
+    names point to the target host, install voter units + TLS pairs, and start the restored voters."""
+    ctx = Ctx(a)
+    plan = ctx.plan
+    st = plan.get("standby_store")
+    target = a.target_host or (st["host"] if st else "")
+    if not target or target not in plan["hosts"]:
+        raise SystemExit("REFUSED_NO_TARGET_HOST: name --target-host or plan a store-standby host")
+    cer = plan["ceremony"]
+    if target == cer:
+        pass
+    # 1. Stop standby unit on target host so its boltdb file is quiescent
+    if st and st["host"] == target:
+        ctl(ctx, target, "stop", PL.unit_name(plan, "store-standby:0"), check=False)
+        say(f"STORE_RESTORE stopped standby on {target}")
+    # 2. Ensure target host holds the voters' TLS pairs from the ceremony host
+    if target != cer:
+        m = _work_map(ctx)
+        voter_files = [f for f in m["files"] if f == "prep_info.json" or f.startswith("pki/etcd_voters/")]
+        if voter_files:
+            _pipe_tree(ctx, cer, target, voter_files)
+            say(f"STORE_RESTORE copied {len(voter_files)} voter TLS file(s) from {cer} to {target}")
+    # 3. Restore + private mark
+    script = _store_restore_mark_script(plan, target, from_snapshot=a.from_snapshot, bump_revision=int(a.bump_revision),
+                                        etcdctl=a.etcdctl)
+    rc, out = rsh(ctx, target, script, timeout=300, root=True)
+    say("STORE_RESTORE_STEP " + (out.strip().splitlines()[-1] if out.strip() else ""))
+    if "STORE_RESTORE_MARKED" not in out:
+        raise Gate(f"store-restore mark did not complete on {target}: {out[-800:]}")
+    # 4. Update plan voters to target host and write units there
+    old_voter_hosts = {v["host"] for v in plan["voters"]}
+    target_ip = plan["hosts"][target]["private_addr"] or plan["hosts"][target]["public_addr"]
+    for v in plan["voters"]:
+        v["host"] = target
+        v["address"] = target_ip
+    if "voter" not in plan["hosts"][target]["roles"]:
+        plan["hosts"][target]["roles"].append("voter")
+    # Ensure voter units exist on target host
+    existing_insts = {u["instance"] for u in plan["hosts"][target]["units"]}
+    for v in plan["voters"]:
+        inst = f"voter:{v['index']}"
+        if inst not in existing_insts:
+            plan["hosts"][target]["units"].insert(0, {
+                "instance": inst, "kind": "voter", "unit": PL.unit_name(plan, inst),
+                "restart": "always", "restart_sec": 2, "phase": "store", "user": "mesh-voter",
+            })
+    (ctx.plan_dir / "plan.json").write_text(json.dumps(plan, indent=1, sort_keys=True) + "\n")
+    # Write updated plan.json and voter unit files onto target host
+    plan_b64 = base64.b64encode((ctx.plan_dir / "plan.json").read_bytes()).decode()
+    unit_cmds = [f"echo {plan_b64} | base64 -d > {shlex.quote(plan['paths']['plan'])}"]
+    for v in plan["voters"]:
+        u = next(x for x in plan["hosts"][target]["units"] if x["instance"] == f"voter:{v['index']}")
+        ub64 = base64.b64encode(PL.render_unit(plan, target, u).encode()).decode()
+        unit_cmds.append(f"echo {ub64} | base64 -d > {shlex.quote(plan['paths']['units'] + '/' + u['unit'])}")
+    if ctx.real():
+        unit_cmds.append("systemctl daemon-reload")
+    unit_cmds.append(f"touch {shlex.quote(plan['paths']['state'] + '/voter/JOIN_EXISTING')}")
+    rsh(ctx, target, "\n".join(unit_cmds) + "\n", root=True, pre=False)
+    if a.mark_only:
+        say(f"STORE_RESTORE_MARKED_ONLY target={target}: repoint voter names ({[v.get('hostname') for v in plan['voters']]}) "
+            f"to {target_ip} on all surviving hosts, then start voter units and run `fleetctl store-authorize`")
+        return 0
+    # 5. Start the three restored voters on target host and wait for quorum
+    for v in plan["voters"]:
+        u_name = PL.unit_name(plan, f"voter:{v['index']}")
+        ctl(ctx, target, "start", u_name)
+        say(f"STARTED {target} {u_name}")
+    gate_store(ctx, hosts=[target], timeout_s=120.0)
+    say(f"STORE_RESTORE_DONE target={target} replaced_hosts={sorted(old_voter_hosts)} target_ip={target_ip}")
+    say("NEXT: run `fleetctl store-authorize --plan-dir " + str(ctx.plan_dir) + "` to sign the operator restore statement")
+    return 0
+
+
+def cmd_store_authorize(a) -> int:
+    """Issue (proof run with --execute) or print (production) the operator's signed store-restore statement
+    (`python -m mesh.control.store_recovery authorize`), signed with the vault halt-resume operator key."""
+    ctx = Ctx(a)
+    plan = ctx.plan
+    cer = plan["ceremony"]
+    eps = ",".join(plan["sealed"]["etcd_endpoints"])
+    ca = _ca(plan)
+    if plan.get("store_role_auth"):
+        cc_crt = plan["paths"]["work"] + "/pki/control_client/store-admin.crt"
+        cc_key = plan["paths"]["work"] + "/pki/control_client/store-admin.key"
+    else:
+        cc_crt = plan["paths"]["work"] + "/pki/control_client/control-client.crt"
+        cc_key = plan["paths"]["work"] + "/pki/control_client/control-client.key"
+    lost_arg = f" --last-lost-head-seq {int(a.last_lost_head_seq)}" if a.last_lost_head_seq is not None else ""
+    pin_path = plan["paths"]["root_pin"]
+    env_prefix = (
+        f"MESH_ETCD_TLS_CA={shlex.quote(ca)} MESH_ETCD_TLS_CERT={shlex.quote(cc_crt)} "
+        f"MESH_ETCD_TLS_KEY={shlex.quote(cc_key)} MESH_ROOT_PUBKEY_PATH={shlex.quote(pin_path)}"
+    )
+    base = (
+        f"{env_prefix} "
+        f"\"$PY\" -u -m mesh.control.store_recovery authorize --run-dir \"$WORK/run\" "
+        f"--etcd-endpoints {shlex.quote(eps)}{lost_arg}"
+    )
+    theirs = (f"RUN_WHERE_THE_OPERATOR_KEY_LIVES ({cer}): cd \"$REL\" && PYTHONPATH=\"$REL\" {base} "
+              "--operator-key <path to vault halt-resume-operator.seed>")
+    if plan["production"] or not a.execute:
+        say(_real_line(plan, theirs))
+        say("REMINDER: re-issue any learner/relay revocation published in the lost window (unpublished engineering notes §0 item 6)")
+        if a.execute:
+            say("REFUSED_EXECUTE_ON_PRODUCTION: the halt-resume operator key stays in the vault: the kit signs nothing "
+                "in a production run; run the line above yourself where the key lives")
+            return 1
+        say("STORE_AUTHORIZE_NOT_EXECUTED (run the line above where the halt-resume operator key lives, then verify with `mesh.control.store_recovery log`)")
+        return 0
+    if not a.operator_seed_file:
+        say("REFUSED_NO_OPERATOR_SEED: --execute needs --operator-seed-file (the halt-resume operator seed ON the ceremony host)")
+        return 1
+    cmd = f"{base} --operator-key {shlex.quote(a.operator_seed_file)}"
+    rc, out = rsh(ctx, cer, cmd, timeout=120, check=False)
+    for ln in out.strip().splitlines()[-20:]:
+        say(ln)
+    if rc != 0:
+        say(f"STORE_AUTHORIZE_FAILED exit={rc}")
+        return rc
+    log_cmd = (
+        f"{env_prefix} "
+        f"\"$PY\" -u -m mesh.control.store_recovery log --run-dir \"$WORK/run\" "
+        f"--etcd-endpoints {shlex.quote(eps)}"
+    )
+    rc2, out2 = rsh(ctx, cer, log_cmd, timeout=60, check=False)
+    say("STORE_RECOVERY_LOG " + " | ".join(out2.strip().splitlines()[-5:]))
+    say(f"STORE_AUTHORIZE_DONE log_exit={rc2}")
+    return 0 if rc2 == 0 else rc2
+
+
 def cmd_join_command(a) -> int:
     ctx = Ctx(a)
     plan = ctx.plan
@@ -1683,6 +2218,16 @@ def main(argv=None) -> int:
     p.add_argument("--execute", action="store_true")
     p = common("reenter")
     p.add_argument("--execute", action="store_true")
+    p = common("store-restore")
+    p.add_argument("--target-host", default="", help="host taking over the three voters (default: standby store host)")
+    p.add_argument("--from-snapshot", default="", help="snapshot file path on target host instead of standby data dir")
+    p.add_argument("--bump-revision", type=int, default=1_000_000, help="raise restored store revision by this much (default 1,000,000)")
+    p.add_argument("--etcdctl", default="", help="etcdctl binary path on target host (default <bin>/etcdctl or PATH)")
+    p.add_argument("--mark-only", action="store_true", help="stop after marking store-restore/pending so operator can repoint DNS first")
+    p = common("store-authorize")
+    p.add_argument("--last-lost-head-seq", type=int, default=None, help="newest head seq seen by any surviving relay/validator (default: restored + 1)")
+    p.add_argument("--operator-seed-file", default="", help="proof runs with --execute: halt-resume operator seed ON ceremony host")
+    p.add_argument("--execute", action="store_true")
     p = common("join-command")
     p.add_argument("--os", choices=("linux", "mac"), required=True)
     a = ap.parse_args(argv)
@@ -1691,7 +2236,8 @@ def main(argv=None) -> int:
     return {"plan": cmd_plan, "bootstrap": cmd_bootstrap, "keys": cmd_keys, "genesis": cmd_genesis, "pin": cmd_pin,
             "distribute": cmd_distribute, "up": cmd_up, "source-reissue": cmd_source_reissue, "stop": cmd_stop,
             "restart-role": cmd_restart_role, "replace-host": cmd_replace_host, "rotate": cmd_rotate,
-            "reenter": cmd_reenter, "join-command": cmd_join_command}[a.cmd](a)
+            "reenter": cmd_reenter, "store-restore": cmd_store_restore, "store-authorize": cmd_store_authorize,
+            "join-command": cmd_join_command}[a.cmd](a)
 
 
 if __name__ == "__main__":

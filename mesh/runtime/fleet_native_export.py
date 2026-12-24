@@ -446,12 +446,38 @@ class InstalledNativeSources:
         mlx_local_ckpt = None
         initial_step = int(accepted.counters['steps'])
         initial_productive_tokens = int(accepted.counters['productive_tokens'])
-        if policy_trunk == S.TRUNK_AUTHORITY_LEGACY_HOME and local_ckpt_root.is_dir():
+        from mesh.control import trunk_authority as _ta_fne
+        checkpoint_free = _ta_fne.is_checkpoint_free(inputs.run_object)
+        _lo_cache_dirs = __import__('mesh.participant.local_options', fromlist=['get']).get('blob_cache_dirs')
+        published_blob_cache_dir = (
+            _Path(_lo_cache_dirs[0])
+            if (checkpoint_free and _lo_cache_dirs)
+            else ((volume_dir / 'published_blob_cache') if checkpoint_free else None)
+        )
+        if checkpoint_free:
+            print(
+                'LEARNER_CHECKPOINT_MODE '
+                + _json.dumps(
+                    {
+                        'checkpoint_free': True,
+                        'mode': 'checkpoint-free',
+                        'published_blob_cache': str(published_blob_cache_dir),
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
+            print(
+                'LEARNER_HEALTH '
+                + _json.dumps({'checkpoint_mode': 'checkpoint-free'}, sort_keys=True),
+                flush=True,
+            )
+        if not checkpoint_free and policy_trunk == S.TRUNK_AUTHORITY_LEGACY_HOME and local_ckpt_root.is_dir():
             # learner-local ckpt_fallback_previous (absent: nothing is read or changed here): a newest local
             # checkpoint whose trunk state the restore would refuse is set aside before the model is read from it
             from mesh.runtime import local_checkpoint_fallback as _ckpt_fallback
             _ckpt_fallback.preflight_latest(local_ckpt_root)
-        if backend == 'cuda' and policy_trunk == S.TRUNK_AUTHORITY_LEGACY_HOME:
+        if not checkpoint_free and backend == 'cuda' and policy_trunk == S.TRUNK_AUTHORITY_LEGACY_HOME:
             latest_meta_path = local_ckpt_root / 'latest.json'
             if latest_meta_path.is_file():
                 meta = _json.loads(latest_meta_path.read_text(encoding='utf-8'))
@@ -506,7 +532,7 @@ class InstalledNativeSources:
                         local_resumed = True
                         initial_step = int(accepted.counters['steps'])
                         initial_productive_tokens = int(accepted.counters['productive_tokens'])
-        elif backend == 'mlx-metal' and policy_trunk == S.TRUNK_AUTHORITY_LEGACY_HOME:
+        elif not checkpoint_free and backend == 'mlx-metal' and policy_trunk == S.TRUNK_AUTHORITY_LEGACY_HOME:
             latest_meta_path = local_ckpt_root / 'latest.json'
             if latest_meta_path.is_file():
                 meta = _json.loads(latest_meta_path.read_text(encoding='utf-8'))
@@ -881,6 +907,7 @@ class InstalledNativeSources:
                             learner_proof_provider=learner_proof_provider,
                             # sealed dist_mirrors only: the mirrors of the learner's own options are where it reads the signed mirror list
                             dist_bootstrap=__import__('mesh.participant.local_options', fromlist=['get']).get('blob_mirror_urls'),
+                            published_blob_cache_dir=published_blob_cache_dir,
                         )
                     # checkpoint_factory saves trunk_learner_state.pt inside each new step_* dir.
                     adapter._checkpoint_path = None
@@ -920,11 +947,12 @@ class InstalledNativeSources:
                             learner_incarnation=inputs.incarnation,
                             learner_evidence_guard=_owner_guard,
                             expert_state_dir=volume_dir,
+                            published_blob_cache_dir=published_blob_cache_dir,
                         )
-                ckpt_every_steps = int(lth_policy.get('checkpoint_every_steps', 0))
-                ckpt_every_tokens = int(lth_policy.get('checkpoint_every_tokens', 0))
-                ckpt_every_seconds = int(lth_policy.get('checkpoint_every_seconds', 0))
-                ckpt_min_free_gib = int(lth_policy.get('checkpoint_min_free_gib', 60))
+                ckpt_every_steps = 0 if checkpoint_free else int(lth_policy.get('checkpoint_every_steps', 0))
+                ckpt_every_tokens = 0 if checkpoint_free else int(lth_policy.get('checkpoint_every_tokens', 0))
+                ckpt_every_seconds = 0 if checkpoint_free else int(lth_policy.get('checkpoint_every_seconds', 0))
+                ckpt_min_free_gib = 0 if checkpoint_free else int(lth_policy.get('checkpoint_min_free_gib', 60))
                 if ckpt_every_steps > 0 or ckpt_every_tokens > 0 or ckpt_every_seconds > 0:
                     def checkpoint_factory(attached_backend, trunk_adapter):
                         import time as _time
@@ -936,6 +964,8 @@ class InstalledNativeSources:
                             keep_count=keep_count_from_policy(lth_policy),
                         )
                         async_ckpt_writers.append(writer)
+                        if trunk_adapter is not None:
+                            trunk_adapter._async_checkpoint_writer = writer
                         last_ckpt = {
                             'step': int(accepted.counters['steps']),
                             'tokens': int(accepted.counters['productive_tokens']),
@@ -1300,6 +1330,11 @@ def _build_mlx_legacy_hooks(
             learner_proof_provider=learner_proof_provider,
             # sealed dist_mirrors only: the mirrors of the learner's own options are where it reads the signed mirror list
             dist_bootstrap=__import__('mesh.participant.local_options', fromlist=['get']).get('blob_mirror_urls'),
+            published_blob_cache_dir=(
+                (volume_dir / 'published_blob_cache')
+                if bool(lth_policy.get('checkpoint_free', False))
+                else None
+            ),
         )
         adapter._checkpoint_path = None
         return adapter
@@ -1341,6 +1376,11 @@ def _build_mlx_legacy_hooks(
                     learner_incarnation=incarnation,
                     learner_evidence_guard=_owner_guard,
                     expert_state_dir=volume_dir,
+                    published_blob_cache_dir=(
+                        (volume_dir / 'published_blob_cache')
+                        if bool(lth_policy.get('checkpoint_free', False))
+                        else None
+                    ),
                 )
             holder = mlx_assignment_holder or {}
             return attach_legacy_expert_adapter(
@@ -1361,13 +1401,19 @@ def _build_mlx_legacy_hooks(
                 learner_incarnation=incarnation,
                 learner_evidence_guard=_owner_guard,
                 expert_state_dir=volume_dir,
+                published_blob_cache_dir=(
+                    (volume_dir / 'published_blob_cache')
+                    if bool(lth_policy.get('checkpoint_free', False))
+                    else None
+                ),
             )
 
     checkpoint_factory = None
-    ckpt_every_steps = int(lth_policy.get('checkpoint_every_steps', 0))
-    ckpt_every_tokens = int(lth_policy.get('checkpoint_every_tokens', 0))
-    ckpt_every_seconds = int(lth_policy.get('checkpoint_every_seconds', 0))
-    ckpt_min_free_gib = int(lth_policy.get('checkpoint_min_free_gib', 60))
+    _mlx_checkpoint_free = bool(lth_policy.get('checkpoint_free', False))
+    ckpt_every_steps = 0 if _mlx_checkpoint_free else int(lth_policy.get('checkpoint_every_steps', 0))
+    ckpt_every_tokens = 0 if _mlx_checkpoint_free else int(lth_policy.get('checkpoint_every_tokens', 0))
+    ckpt_every_seconds = 0 if _mlx_checkpoint_free else int(lth_policy.get('checkpoint_every_seconds', 0))
+    ckpt_min_free_gib = 0 if _mlx_checkpoint_free else int(lth_policy.get('checkpoint_min_free_gib', 60))
     if ckpt_every_steps > 0 or ckpt_every_tokens > 0 or ckpt_every_seconds > 0:
         def checkpoint_factory(attached_backend, trunk_adapter):
             from mesh.runtime.async_checkpoint import AsyncLocalCheckpointWriter, keep_count_from_policy
@@ -1378,6 +1424,8 @@ def _build_mlx_legacy_hooks(
                 keep_count=keep_count_from_policy(lth_policy),
             )
             async_ckpt_writers.append(writer)
+            if trunk_adapter is not None:
+                trunk_adapter._async_checkpoint_writer = writer
             last_ckpt = {
                 'step': int(initial_step),
                 'tokens': int(initial_tokens),

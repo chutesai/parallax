@@ -1,4 +1,4 @@
-//! X2 acceptance: one-bootstrap discovery, AT-25, AT-2, AT-17, AT-26, G22.
+//! X2 acceptance: one-bootstrap discovery, AT-25, AT-2, AT-17, AT-26, record validation.
 //! NAT/SNAT and AutoNAT quorum are not runnable on this Mac; see WORK_SUMMARY_X2.
 use libp2p::{identity, multiaddr::Protocol, Multiaddr, PeerId};
 use pxp2p::parallax_cbor::*;
@@ -641,13 +641,13 @@ fn signed_gossip_with_a_bad_application_record_does_not_forward() {
             last_health_seq: &BTreeMap::new(),
         },
     );
-    assert!(!verdict.forward(), "G22 forwarded a bad application record");
-    assert!(!verdict.insert_route(), "G22 gossip inserted a route");
+    assert!(!verdict.forward(), "record validation forwarded a bad application record");
+    assert!(!verdict.insert_route(), "signed gossip inserted a route");
     let _ = ctx;
 }
 
 #[test]
-fn at2_at17_at25_g22_and_cert_invalid_on_loopback() {
+fn at2_at17_at25_gossip_and_cert_invalid_on_loopback() {
     let _lock = Lock::acquire();
     let now = now_ms();
     let ports = [free_port(), free_port(), free_port()];
@@ -785,7 +785,7 @@ fn at2_at17_at25_g22_and_cert_invalid_on_loopback() {
     let d3 = base.join("r3");
     install_relay(&d2, &fleet.relays[1], &fleet, false);
     install_relay(&d3, &fleet.relays[2], &fleet, false);
-    // G22 payload: signed by a relay key, expiry is not time+15000. r3 publishes
+    // record validation payload: signed by a relay key, expiry is not time+15000. r3 publishes
     // it later with a valid libp2p signature. Respawn-on-the-same-port races
     // TIME_WAIT, so the already-running relay carries the bytes.
     let evil_body = sign(
@@ -910,7 +910,7 @@ fn at2_at17_at25_g22_and_cert_invalid_on_loopback() {
     );
     assert_eq!(denied["status"], "ROLE_DENIED", "{denied}");
 
-    // G22 live: valid libp2p signature, bad application record, not inserted.
+    // record validation live: valid libp2p signature, bad application record, not inserted.
     // Discovery readiness permits a checked, diversity-unmet candidate. Such
     // a relay rejects gossip as local RETRY_UNAVAILABLE without penalizing
     // its sender. Wait for adoption before testing application rejection.
@@ -923,7 +923,7 @@ fn at2_at17_at25_g22_and_cert_invalid_on_loopback() {
         if statuses.iter().all(|st| st["adopted"] == true) {
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(20), "G22 adoption: {statuses:?}");
+        assert!(start.elapsed() < Duration::from_secs(20), "record validation adoption: {statuses:?}");
         std::thread::sleep(Duration::from_millis(100));
     }
     let rejects_before = http(&origin.api, "GET", "/v1/status", None)["gossip_reject"]
@@ -947,7 +947,7 @@ fn at2_at17_at25_g22_and_cert_invalid_on_loopback() {
             break;
         }
         if start.elapsed() > Duration::from_secs(15) {
-            panic!("G22 origin did not reject: origin={st}; publisher={}\n{}{}",
+            panic!("record validation origin did not reject: origin={st}; publisher={}\n{}{}",
                 http(&r3.api, "GET", "/v1/status", None), origin.err(), r3.err());
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -958,7 +958,7 @@ fn at2_at17_at25_g22_and_cert_invalid_on_loopback() {
             assert_eq!(
                 row["health_seq"].as_u64(),
                 Some(0),
-                "G22 inserted health {row}"
+                "record validation inserted health {row}"
             );
         }
     }

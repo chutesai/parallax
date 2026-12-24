@@ -36,6 +36,7 @@ TOOLS = [
     ("Production-shape helper", "ops/launch/fine3/prodshape_ctl.py", ["ops/launch/fine3/prodshape_ctl.py"]),
     ("Learner join", "ops/launch/fine3/learner_join.py", ["ops/launch/fine3/learner_join.py"]),
     ("Fleet controller", "ops/launch/fine3/fleet_ctl.py", ["ops/launch/fine3/fleet_ctl.py"]),
+    ("Multi-host fleet planner", "python -m ops.launch.fine3.fleet.fleetctl", ["-m", "ops.launch.fine3.fleet.fleetctl"]),
     ("Public-parameters server", "python -m ops.launch.fine3.public_params", ["-m", "ops.launch.fine3.public_params"]),
     ("Node supervisor", "python -m mesh.node_supervisor", ["-m", "mesh.node_supervisor"]),
     ("Relay runtime", "python -m mesh.runtime.backbone.run_backbone", ["-m", "mesh.runtime.backbone.run_backbone"]),

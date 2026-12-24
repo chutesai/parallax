@@ -60,7 +60,7 @@ the state after the install.
 | Standard blob | none | Block scale is the absolute maximum divided by 7; values are rounded and clamped to -7..7. |
 | Exact delta | `exact_publication` | Wrapping 16-bit difference of bf16 bit patterns. A pure function of the two states ([exact_delta.py](../../mesh/runtime/trunk_syncer/exact_delta.py)). |
 | Grid | `publication_grid` | Integer operations on bit patterns and exact scaling by powers of two ([pub_grid.py](../../mesh/runtime/trunk_syncer/pub_grid.py)). PROOF-ONLY. |
-| Additive | `publication_additive` | One binary32 addition per value, then bf16 rounding on the bit pattern ([pub_additive.py](../../mesh/runtime/trunk_syncer/pub_additive.py)). PROOF-ONLY. |
+| Additive | `publication_additive` | One binary32 addition per value, then bf16 rounding on the bit pattern ([pub_additive.py](../../mesh/runtime/trunk_syncer/pub_additive.py)). ALLOWED. |
 | zstd container | `publication_zstd_level` | See below. |
 
 The zstd container is the exception. Compressed bytes differ between library versions, so a replay does

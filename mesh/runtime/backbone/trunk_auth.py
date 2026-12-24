@@ -1879,6 +1879,8 @@ class RelayTrunkAuthVerifier:
             # Sealed legacy_trunk_home.signed_terms: this relay stores and hands on a record only when the
             # term it is signed at was granted to the signing home by the validators (the grant rides in
             # the proof and is verified here, by this relay, against the sealed validator keys).
+            if not book.allows(int(rec["fragment_id"]), term, expected_pub) and TERM_GRANT_FIELD not in proof:
+                self._refresh_term_grant(book, int(rec["fragment_id"]))
             require_granted_term(book, int(rec["fragment_id"]), term, expected_pub, proof)
             if TERM_GRANT_FIELD not in proof:
                 # The term is granted (this relay holds the grant) but the proof came without it: a home

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Sequence
 
 ARCHES = ("x86_64", "aarch64")
-BINARY_NAMES = ("pxp2p", "etcd")
+BINARY_NAMES = ("pxp2p", "etcd", "wire_math")
 # beside the default paths of the stamped release: what `uv sync --frozen` needs on the host
 EXTRA_RELEASE_PATHS = ("pyproject.toml", "uv.lock")
 

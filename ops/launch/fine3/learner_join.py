@@ -722,6 +722,13 @@ def run_supervisor_foreground(argv: list[str], env: dict[str, str]) -> int:
     this process then waits for it: a learner stopped by the pid of its join client is stopped, not orphaned."""
     import signal
 
+    try:
+        vol_idx = argv.index("--volume")
+    except ValueError:
+        vol_idx = -1
+    if vol_idx >= 0 and vol_idx + 1 < len(argv):
+        (Path(argv[vol_idx + 1]) / "supervisor_exit.json").unlink(missing_ok=True)
+
     proc = subprocess.Popen(argv, env=env)
 
     def _pass_on(signum, _frame):

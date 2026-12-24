@@ -17,7 +17,7 @@ A run has the production shape when its run object seals every key that [product
 | `relay_tier_policy` | `relay_count`, `classed_admission`, `relay_session_recovery: true`, `authority_loss_exit_s` in 30 to 86400 |
 | `ownership_epochs` | `enabled` |
 | `canon_corpus` | manifest digests, `https://` block server URLs, `corrupt_quarantine_threshold` of at least 2 |
-| `legacy_trunk_home` | home keys, `relay_egress_budget` with `refuse`, `outer_arithmetic`, the four relay intake caps, `expert_lane_config` |
+| `legacy_trunk_home` | `checkpoint_free: true`, home keys, `relay_egress_budget` with `refuse`, `outer_arithmetic`, the four relay intake caps, `expert_lane_config` |
 | `legacy_trunk_home.outage` | `generation_from_records` |
 | expert lane profile | Poll caller check, open-fleet sparse fold, trusted owner hosting, owner host slots, the digest of the owner slots' genesis bank |
 | top level | `data_source: canon_server`, `trunk_authority: legacy_home`, `native_lr_schedule`, `credential_validity`, `state_paging`, `max_nodes`, `production_launch: true` |
@@ -26,7 +26,9 @@ A run has the production shape when its run object seals every key that [product
 
 Optional production blocks (ALLOWED): `relay_tier_policy.store_recovery` (non-voting standby and operator-signed restore when voters share one host), `relay_tier_policy.wide_area` (cross-region link timers; `wide_area.grant_queue_ms` and `wide_area.anchor_reads_together` stay PROOF-ONLY) and `expert_lane_env.MESH_EVL_OWNER_HOST_REPLICA=1` with `MESH_EVL_OWNER_HOST_REPLICA_CKPT_EVERY=0` (standby owner-host journal replication).
 
-Keys a production run may not seal include `scale_profile`, `native_kernels`, `template.join_transport`, `relay_tier_policy.relay_capacity`, `update_guards.small_cohort_reference_*`, `update_guards.spot_*`, `run.attestation`, `run.learner_protection` and the `cpu_*` blocks (all PROOF-ONLY), and `failpoints` and `rendezvous_enabled` (FORBIDDEN for every run).
+Production runs require `--checkpoint-free` during template creation and finalization. Omit local checkpoint schedules. Policy allows `template.join_transport`, `relay_tier_policy.relay_capacity`, `legacy_trunk_home.publication_additive`, `update_guards.small_cohort_reference_*` and `update_guards.spot_data_span`.
+
+Keys a production run may not seal include `scale_profile`, `native_kernels`, `update_guards.spot_validation`, `run.attestation`, `run.learner_protection` and the `cpu_*` blocks (all PROOF-ONLY), and `failpoints` and `rendezvous_enabled` (FORBIDDEN for every run).
 
 ## Proof run and production run
 

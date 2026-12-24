@@ -1,0 +1,57 @@
+#!/bin/sh
+# The learner's control script: status | stop | start | logs | uninstall | run
+# It lives in ~/.mesh-learner/pkg and acts only on the installation it is part of.
+set -u
+TAG="[mesh-learner]"
+PKG="$(cd "$(dirname "$0")" && pwd)"
+ML="$(dirname "$PKG")"
+TOOL="$PKG/learner_tool.py"
+[ -f "$ML/install.json" ] || { echo "$TAG not installed here ($ML/install.json is missing): run the operator's install command"; exit 1; }
+field() { sed -n "s/^ *\"$1\": \"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}\$/\1/p" "$ML/install.json" | head -1; }
+PY="$(field python)"; SUP="$(field supervisor)"; UNIT="$(field unit_file)"; LOADED="$(field unit_loaded)"
+UID_N="$(id -u)"
+
+sup_start() {
+  case "$SUP:$LOADED" in
+    systemd:true) systemctl --user daemon-reload && systemctl --user enable --now mesh-learner.service;;
+    launchd:true) launchctl bootout "gui/$UID_N/ai.mesh.learner" 2>/dev/null
+                  launchctl bootstrap "gui/$UID_N" "$UNIT" 2>/dev/null || launchctl load -w "$UNIT";;
+    *) nohup /bin/sh "$PKG/mesh-learner" run >> "$ML/logs/supervisor.log" 2>&1 < /dev/null &
+       ;;
+  esac
+}
+sup_stop() {
+  case "$SUP:$LOADED" in
+    systemd:true) systemctl --user disable --now mesh-learner.service 2>/dev/null;;
+    launchd:true) launchctl bootout "gui/$UID_N/ai.mesh.learner" 2>/dev/null || launchctl unload -w "$UNIT" 2>/dev/null;;
+  esac
+  return 0
+}
+
+case "${1:-status}" in
+  run)       exec "$PY" "$TOOL" run --home "$ML";;
+  status)    exec "$PY" "$TOOL" status --home "$ML";;
+  logs)      tail -n "${2:-60}" "$ML/logs/learner.log" 2>/dev/null || echo "$TAG no log yet";;
+  start)     "$PY" "$TOOL" unmark --home "$ML"
+             if [ -f "$ML/run/runner.pid" ] && kill -0 "$(cat "$ML/run/runner.pid")" 2>/dev/null; then echo "$TAG start: already running"; exit 0; fi
+             sup_start && echo "$TAG start: ok";;
+  stop)      # the mark first: whatever supervises the learner must not start it again
+             "$PY" "$TOOL" stop --home "$ML"; sup_stop;;
+  uninstall) KEEP=0; YES=0
+             for a in "$@"; do [ "$a" = --keep-identity ] && KEEP=1; [ "$a" = --yes ] && YES=1; done
+             if [ "$YES" != 1 ]; then
+               printf "%s remove the learner and everything under %s? type yes: " "$TAG" "$ML"; read ANS
+               [ "$ANS" = yes ] || { echo "$TAG uninstall: nothing removed"; exit 1; }
+             fi
+             "$PY" "$TOOL" stop --home "$ML"; sup_stop
+             [ -n "$UNIT" ] && rm -f "$UNIT"
+             [ "$SUP:$LOADED" = systemd:true ] && systemctl --user daemon-reload 2>/dev/null
+             if [ "$KEEP" = 1 ] && [ -f "$ML/work/volume/node.key" ]; then
+               SAVE="$(dirname "$ML")/.mesh-learner-identity"; mkdir -p "$SAVE" && chmod 700 "$SAVE"
+               cp -p "$ML/work/volume/node.key" "$SAVE/node.key"
+               echo "$TAG uninstall: the identity key is kept in $SAVE (copy it back to ~/.mesh-learner/work/volume/ before the first start of a new installation to rejoin as the same identity)"
+             fi
+             cd / && rm -rf "$ML"
+             echo "$TAG uninstall: ok (removed $ML${UNIT:+ and $UNIT})";;
+  *) echo "usage: sh $0 status | stop | start | logs [lines] | uninstall [--keep-identity] [--yes]"; exit 2;;
+esac

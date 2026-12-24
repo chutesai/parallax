@@ -3308,6 +3308,20 @@ class HeadService:
                                 DynStatus.RETRY_UNAVAILABLE,
                                 f"missing runtime relay closure blob {cid_b.hex()}",
                             )
+        vl_body = envelope.open_envelope(inp.voter_list_env)["_body"]
+        relays_p = S.Partition(self.binding["run_id"], "relays")
+        for v_entry in (*vl_body.get("voters", ()), *vl_body.get("learners", ())):
+            cert_cid = v_entry.get("role_cert_cid")
+            if isinstance(cert_cid, (bytes, bytearray)) and bytes(cert_cid) not in out:
+                cid_b = bytes(cert_cid)
+                raw = self.sink.get(cid_b)
+                if raw is None:
+                    row, _ = self.store.get(relays_p.key("cert-blob/" + cid_b.hex()))
+                    if row is not None and row.value and ids.cid(row.value) == cid_b:
+                        raw = bytes(row.value)
+                        self.sink.put(cid_b, raw)
+                if raw is not None and ids.cid(raw) == cid_b:
+                    out[cid_b] = raw
         if self.relay_delivery:
             # The policy commits the order array by CID. The combined snapshot
             # need not contain the order rows. Each serving relay needs the

@@ -105,8 +105,20 @@ def test_the_simulators_trunk_policy_with_the_variant_applied_passes_the_trunk_p
     assert TA.sealed_scale_env({"legacy_trunk_home": sealed}) == TA.sealed_scale_env({"legacy_trunk_home": base})
 
 
-def test_the_variant_is_a_proof_run_name_and_the_key_is_proof_only():
-    assert "legacy_trunk_home.publication_additive" in PP._active_proof_only_keys(
+def test_the_variant_is_a_proof_run_name_and_the_key_requires_aggregate_bounds():
+    row = PP.classify_key("legacy_trunk_home.publication_additive")
+    assert row.policy_class is PP.PolicyClass.ALLOWED
+    assert row.requires_keys == tuple(
+        f"legacy_trunk_home.{k}" for k in PP.PUBLICATION_ADDITIVE_REQUIRED_BOUND_KEYS
+    )
+    assert "legacy_trunk_home.publication_additive" not in PP._active_proof_only_keys(
         {"legacy_trunk_home": {"publication_additive": dict(SEALED)}})
+    with pytest.raises(PP.ProductionPolicyError, match="REFUSED_MISSING_CROSS_KEY_REQUIREMENT"):
+        PP._check_additive_requires_aggregate_bounds(
+            {"publication_additive": dict(SEALED)},
+            additive_sealed=True,
+            where="test",
+            as_system_exit=False,
+        )
     with pytest.raises(PP.ProductionPolicyError, match="REFUSED_PROOF_RUN_PROFILE"):
         PP.enforce_no_proof_only_keys({SP.BLOCK_KEY: {"name": "scale_1k_v2_qh_pa5"}}, where="test")

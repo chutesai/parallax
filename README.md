@@ -31,13 +31,15 @@ flowchart LR
   O -->|expert versions| R
 ```
 
-## Status (2026-12-20)
+## Status (2026-12-23)
 
 | | |
 | --- | --- |
 | Runs today | Every trusted role and two learners run from the operator procedure on one machine (CPU, small proof shape; 14 of 14 matrix checks pass on macOS and Linux), training trunk and experts. Earlier hardware runs exercised two GB10 machines with a GPU learner. `reference_worker --backend native_cpu` screens cohorts 1 to 10 across 10 real CPU learners. |
-| Verified scale | Simulator runs pass 256 learners under production defaults and 1,024 learners across 10 of 10 seeds under a PROOF-ONLY relay capacity profile (1,536 failed twice). Owner-host takeover with standby replication completed in 41.2 s with an exact fold check; killed heads leader survived 200 of 200 macOS and 205 of 205 Linux trials. Largest hardware run: two machines. |
-| Not done | The launch checklist reads NO-GO at internal, invited and public stages; no production run has launched from the full procedure. The Apple MLX learner has not completed a step on the production shape. The reference worker has no `spark` or `mlx` GPU backend. `small_cohort_reference_*`, `spot_*`, `join_transport`, `relay_capacity`, `attestation` and `learner_protection` stay PROOF-ONLY. |
+| Verified scale | Simulator runs pass 256 learners under production defaults and 1,024 learners across 10 of 10 seeds under a separate relay capacity profile (1,536 failed twice). Owner-host takeover with standby replication completed in 41.2 s with an exact fold check; killed heads leader survived 200 of 200 macOS and 205 of 205 Linux trials. Largest hardware run: two machines. |
+| Not done | The launch checklist reads NO-GO at internal, invited and public stages; no production run has launched from the full procedure. The Apple MLX learner has not completed a step on the production shape. The reference worker has no `spark` or `mlx` GPU backend. `spot_validation`, `attestation` and `learner_protection` stay PROOF-ONLY. |
+
+Production learners recover from verified backbone state without local training checkpoints. The [four-host pilot](docs/run/operator/host-layout.md) includes inventory planning and credential renewal. Its example caps admission at 16 learners.
 
 ## Quick start: volunteer
 

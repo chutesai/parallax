@@ -534,6 +534,7 @@ def issue_run_cert(
     is_server: bool = True,
     is_client: bool = True,
     validity_days: int = 365,
+    validity_seconds: int | None = None,
 ) -> dict[str, str]:
     """Issue a run-bound leaf certificate signed by the Run CA."""
     out = Path(out_dir)
@@ -587,7 +588,11 @@ def issue_run_cert(
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(minutes=5))
-        .not_valid_after(now + datetime.timedelta(days=int(validity_days)))
+        .not_valid_after(
+            now + datetime.timedelta(seconds=int(validity_seconds))
+            if validity_seconds is not None
+            else now + datetime.timedelta(days=int(validity_days))
+        )
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(
             x509.KeyUsage(
@@ -1424,4 +1429,9 @@ def make_etcd_ssl_context(
             "REFUSED_MTLS_CONTROL: sealed mtls_control requires a run CA client certificate for the "
             f"control store via {ENV_ETCD_TLS_CERT}/{ENV_ETCD_TLS_KEY}"
         )
-    return pq_kex.apply_to_context(ctx, what="control store client")
+    ctx = pq_kex.apply_to_context(ctx, what="control store client")
+    try:
+        ctx._mesh_tls_paths = (eff_ca, eff_cert, eff_key)  # type: ignore[attr-defined]
+    except Exception:
+        pass
+    return ctx

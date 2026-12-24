@@ -528,6 +528,54 @@ def _rpc_or_error(tolerate: bool, ep: str, method: str, payload: dict, *, timeou
                 "reason": f"{type(exc).__name__}: {str(exc)[:200]}"}
 
 
+def collect_probe_evidence_from_validators(
+    validator_endpoints: Iterable[str],
+    *,
+    binding: dict,
+    relay_record: dict,
+    certificates: Iterable[bytes],
+    threshold: int,
+    probe_timeout_s: float = 3.0,
+    startup_wait_s: float = 10.0,
+    tolerate_unreachable: bool = False,
+) -> bytes:
+    """Run Round 1 across independent validator OS processes and assemble canonical signed probe_evidence."""
+    ep_list = list(validator_endpoints)
+    cert_list = [bytes(c) for c in certificates]
+    if tolerate_unreachable:
+        ep_list, _unreachable = _reachable_validators(ep_list, threshold=int(threshold), timeout_s=startup_wait_s)
+    else:
+        wait_validators_ready(ep_list, timeout_s=startup_wait_s)
+    receipts: list[dict] = []
+    probe_errors: list[dict] = []
+    for ep in ep_list:
+        r = _rpc_or_error(
+            tolerate_unreachable,
+            ep,
+            METHOD_PROBE_AND_SIGN_ADMIT,
+            {
+                "relay_record": relay_record,
+                "certificates": cert_list,
+                "probe_timeout_ms": max(200, int(probe_timeout_s * 1000)),
+            },
+            timeout_s=max(5.0, probe_timeout_s + 3.0),
+        )
+        if r.get("ok"):
+            receipts.append(r["receipt"])
+        else:
+            probe_errors.append(r)
+    if len(receipts) < int(threshold):
+        raise DynError(
+            D.REFUSED_RECEIPT,
+            f"validator probe quorum unmet ({len(receipts)}/{threshold}): {probe_errors}",
+        )
+    return rm.assemble_probe_evidence(
+        binding=binding,
+        target_peer_id=bytes(relay_record["peer_id"]),
+        receipts=receipts,
+    )
+
+
 def collect_quorum_admission_from_validators(
     validator_endpoints: Iterable[str],
     *,

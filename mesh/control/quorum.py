@@ -335,6 +335,57 @@ class QuorumWorkflow:
         return T.commit(self.store, self.p, q=q, phash=phash,
                         read_suffixes=["cluster/membership", "policy", "replay/index/quorum"], build=build)
 
+    def sync_cert_renewal_revision(self, guard: T.ElectionGuard, cert_snapshot: dict[str, int]) -> T.Outcome:
+        """Advance ``services/0/cluster/membership["membership_revision"]`` atomically when
+        committed ``relays/0/control-member-cert/*`` renewals change any voter's role certificate,
+        keeping ``VoterList["membership_revision"]`` strictly monotone and synchronized with
+        ``cluster/membership`` across all head acceptors."""
+        norm = {str(k): int(v) for k, v in sorted(cert_snapshot.items()) if int(v) > 0}
+        if not norm:
+            return T.Outcome(DynStatus.OK, 0)
+        snap_bytes = cbor.encode(norm)
+        digest = hashlib.sha256(snap_bytes).digest()
+        snap_key = "cluster/cert-renewal-snapshot"
+        existing, _ = self.store.get(self.p.key(snap_key))
+        if existing is not None and existing.value == snap_bytes:
+            return T.Outcome(DynStatus.OK, int(existing.mod_revision))
+        q = T.q_key("membership-cert-renew", digest.hex()[:32])
+        phash = T.payload_hash({"cert_snapshot_digest": digest, **S.binding_of(self.binding)})
+        prior, rev = T.get_receipt(self.store, self.p, q)
+        if prior is not None:
+            return T._receipt_outcome(prior, phash, rev)
+
+        def build(r: T.Reads) -> T.Txn:
+            tx = T.Txn(self.p)
+            tx.lineage(self.binding)
+            tx.leader(guard, service="quorum")
+            tx.policy(r.get("policy"), supported_versions=self.policy_versions)
+            cur_row = r.get("cluster/membership")
+            if cur_row is None:
+                raise T.Refuse(DynStatus.REFUSED_STATE, "cluster/membership not initialized")
+            cur = S.CLUSTER_MEMBERSHIP.decode(cur_row.value)
+            prev_snap = r.get(snap_key)
+            if prev_snap is not None and prev_snap.value == snap_bytes:
+                raise T.Refuse(DynStatus.OK, "already synchronized")
+            nxt = self.membership_value(
+                int(cur["term"]),
+                int(cur["membership_revision"]) + 1,
+                list(cur["voter_ids"]),
+                list(cur["learner_ids"]),
+                str(cur["etcd_cluster_id"]),
+            )
+            tx.row("cluster/membership", cur_row).row(snap_key, prev_snap)
+            tx.put("cluster/membership", S.CLUSTER_MEMBERSHIP.encode(nxt))
+            tx.put(snap_key, snap_bytes)
+            tx.charge_replay("quorum", r.get("replay/index/quorum"), live_window=self.live_window,
+                             source_lineage=self.binding["lineage_id"])
+            tx.receipt(q, phash, "OK", self.binding)
+            return tx
+
+        return T.commit(self.store, self.p, q=q, phash=phash,
+                        read_suffixes=["cluster/membership", snap_key, "policy", "replay/index/quorum"],
+                        build=build)
+
     # -- records -----------------------------------------------------------------------
     def _record(self, *, workflow_id: str, phase: str, steady: int, target: bytes, role: str, old: list[bytes],
                 new: list[bytes], endpoints: Sequence[dict], api_intent: str, member_list_digest: bytes,

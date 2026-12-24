@@ -785,7 +785,7 @@ def main(argv: list[str] | None = None) -> int:
         now = time.time()
         if args.status_out and (n or now - last_status > 3.0):
             doc = {"backend": backend.name, "workers": 1, "shard_index": shard_index, "shard_count": shard_count, "pid": os.getpid(), "started_unix": started, "now_unix": now, "kinds": stats}
-            tmp = Path(args.status_out).with_suffix(".tmp")
+            tmp = Path(f"{args.status_out}.tmp.{os.getpid()}")
             tmp.write_text(json.dumps(doc, sort_keys=True))
             os.replace(tmp, args.status_out)
             last_status = now

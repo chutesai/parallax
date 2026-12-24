@@ -679,17 +679,19 @@ def native_fine3_bindings(*, model, coordinator, bridge, numerics, trunk_optimiz
         + tuple(extra_state or {})
     )
     if is_cpu:
-        from .packed import cpu_reference_backend
+        from .packed import cpu_reference_backend, cpu_ternary_backend
 
         def _refresh_cpu_moe(moe):
             state = moe.runtime.state
             eids = torch.arange(moe.runtime.n_experts, device=state.device, dtype=torch.long)
             up_c, dn_c = state.ternary_rows(eids)
-            moe.packed.backend = cpu_reference_backend(
-                up_c.to('cpu'), dn_c.to('cpu'),
-                state.a_up.detach().float().to('cpu'),
-                state.a_dn.detach().float().to('cpu'),
-            )
+            up_cpu, dn_cpu = up_c.to('cpu'), dn_c.to('cpu')
+            a_up = state.a_up.detach().float().to('cpu')
+            a_dn = state.a_dn.detach().float().to('cpu')
+            if up_cpu.numel() + dn_cpu.numel() <= 1_000_000:
+                moe.packed.backend = cpu_reference_backend(up_cpu, dn_cpu, a_up, a_dn)
+            else:
+                moe.packed.backend = cpu_ternary_backend(up_cpu, dn_cpu, a_up, a_dn)
 
         def refresh_execution():
             if head.active:

@@ -508,6 +508,10 @@ def _verify_learner_offer_signature(*, run_id: str, fragment_id: int, offer_id: 
             gids = kept.get("grant_ids") or env.get("grant_ids")
             if gids:
                 doc["grant_ids"] = [str(g) for g in gids]
+            if env.get("state_root"):
+                doc["state_root"] = str(env["state_root"])
+            if env.get("data_span"):
+                doc["data_span"] = str(env["data_span"])
             if binding >= 2:
                 doc["control"] = {
                     "run_epoch": int(env.get("run_epoch", 0) or 0), "term": int(env.get("term", 0) or 0),

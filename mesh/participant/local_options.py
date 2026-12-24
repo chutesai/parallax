@@ -185,11 +185,22 @@ def reset() -> None:
     _VOLUME.clear()
 
 
-def apply_blob_sources(reads, volume) -> dict:
-    """Supervisor side: install the volume's options and hand its blob sources to the reads object."""
+def apply_blob_sources(reads, volume, *, default_cache_dir=None) -> dict:
+    """Supervisor side: install the volume's options and hand its blob sources to the reads object.
+
+    When ``default_cache_dir`` is provided (checkpoint-free runs) and the learner did not explicitly
+    configure ``blob_cache_dirs``, enables a write-through digest-verified published blob cache at
+    ``default_cache_dir`` and turns on ``export_read_report`` so cache hit vs network bytes are logged.
+    """
     options = install(volume)
-    cache_dirs = options.get('blob_cache_dirs') or []
-    mirror_urls = options.get('blob_mirror_urls') or []
+    cache_dirs = list(options.get('blob_cache_dirs') or [])
+    mirror_urls = list(options.get('blob_mirror_urls') or [])
+    cache_write = bool(options.get('blob_cache_write', False))
+    auto_cache = False
+    if not cache_dirs and default_cache_dir is not None:
+        cache_dirs = [str(Path(default_cache_dir).resolve())]
+        cache_write = True
+        auto_cache = True
     if cache_dirs or mirror_urls:
         bounds = {}
         if options.get('blob_cache_max_gib') or options.get('blob_cache_min_free_gib'):
@@ -198,11 +209,11 @@ def apply_blob_sources(reads, volume) -> dict:
         reads.use_local_sources(
             cache_dirs=tuple(cache_dirs),
             mirror_urls=tuple(mirror_urls),
-            cache_write=bool(options.get('blob_cache_write', False)),
+            cache_write=cache_write,
             **bounds,
         )
     if options.get('export_read_single_flight'):
         reads.cache.single_flight = True
-    if options.get('export_read_report'):
+    if options.get('export_read_report') or auto_cache:
         reads.export_read_report = True
     return options

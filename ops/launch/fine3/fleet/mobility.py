@@ -57,16 +57,35 @@ PROOF_ONLY_ON_PURPOSE = ("validator_quorum.rotation", "relay_tier_policy.genesis
 
 
 def sheet_lines(plan: dict) -> dict:
-    """{"template": [...], "finalize": [...], "after_finalize": [...]} for the plan (all empty without mobility)."""
-    if not plan.get("mobility"):
+    """{"template": [...], "finalize": [...], "after_finalize": [...]} for the plan."""
+    any_ext = any(
+        plan.get(k)
+        for k in ("mobility", "store_role_auth", "relay_cert_renewal", "control_member_cert_renewal", "head_signer_replacement")
+    )
+    if not any_ext:
         return {"template": [], "finalize": [], "after_finalize": [], "readback": ""}
     vals = " ".join(f"--validator {v['id']}={v['address']}" for v in plan["validators"])
+    tsets = list(TEMPLATE_SETS) if plan.get("mobility") else []
+    proof_keys = list(PROOF_ONLY_ON_PURPOSE) if plan.get("mobility") else []
+    if plan.get("relay_cert_renewal"):
+        tsets.append("relay_tier_policy.relay_cert_renewal=true")
+    if plan.get("control_member_cert_renewal"):
+        tsets.append("relay_tier_policy.control_member_cert_renewal=true")
+    if plan.get("head_signer_replacement"):
+        tsets.append("relay_tier_policy.head_signer_replacement=true")
+    if plan.get("store_role_auth"):
+        tsets.append("relay_tier_policy.store_role_auth=true")
+    need_val_certs = any(
+        plan.get(k)
+        for k in ("mobility", "relay_cert_renewal", "control_member_cert_renewal", "head_signer_replacement")
+    )
     return {
-        "template": [f"  --set {x} \\" for x in TEMPLATE_SETS],
-        "finalize": [f"  {x} \\" for x in FINALIZE_FLAGS],
-        "after_finalize": [f'"$PY" -m ops.launch.fine3.fleet.mobility validator-certs --work "$WORK" {vals}'],
+        "template": [f"  --set {x} \\" for x in tsets],
+        "finalize": [f"  {x} \\" for x in FINALIZE_FLAGS] if plan.get("mobility") else [],
+        "after_finalize": ([f'"$PY" -m ops.launch.fine3.fleet.mobility validator-certs --work "$WORK" {vals}']
+                           if need_val_certs else []),
         # the read-back of a proof run expects the proof marker and then, by name, a key sealed on purpose
-        "readback": "".join(f" --proof-only-key {k}" for k in PROOF_ONLY_ON_PURPOSE),
+        "readback": "".join(f" --proof-only-key {k}" for k in proof_keys),
     }
 
 

@@ -1096,6 +1096,13 @@ def build_run_object(spec: dict, route: list[dict], corpus_cid: bytes | None, *,
             ],
             key=lambda e: e['validator_id'],
         )
+        if isinstance(vq.get('rotation'), dict) and 'operator_pubkeys' in vq['rotation']:
+            rot = dict(vq['rotation'])
+            rot['operator_pubkeys'] = [
+                bytes.fromhex(p) if isinstance(p, str) else bytes(p)
+                for p in rot['operator_pubkeys']
+            ]
+            vq['rotation'] = rot
         body['validator_quorum'] = _oa.validate_validator_quorum(vq)
     if 'open_admission' in spec and spec['open_admission'] is not None:
         from mesh.control import open_admission as _oa

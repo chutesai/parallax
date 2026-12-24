@@ -662,7 +662,11 @@ def _issue_cluster_tls_certs(
         from mesh.runtime.backbone.tls import ROLE_ADMISSION_COORDINATOR, ROLE_ADMISSION_SIGNER
         adm_ips: list[str] = ['127.0.0.1']
         adm_dns: list[str] = ['localhost']
-        _adm_hosts = [str(spec['host']) for spec in relay_specs] + list(home_hosts or ())
+        _adm_hosts = (
+            [str(spec['host']) for spec in relay_specs]
+            + [str(ip) for ip in (relay_listen_ips or {}).values() if ip]
+            + list(home_hosts or ())
+        )
         _adm_hosts += [(_urlsplit(str(e.get('client', ''))).hostname or '') for e in (etcd_nodes or ())]
         for _h in _adm_hosts:
             _ips, _dns = _host_sans(_h)
@@ -885,13 +889,34 @@ def _cmd_etcd(args) -> int:
             resume_snapshot_count = int(getattr(args, 'snapshot_count', None) or prev.get('snapshot_count') or DEFAULT_ETCD_SNAPSHOT_COUNT)
             resume_max_wals = int(getattr(args, 'max_wals', None) or prev.get('max_wals') or DEFAULT_ETCD_MAX_WALS)
             resume_max_snapshots = int(getattr(args, 'max_snapshots', None) or prev.get('max_snapshots') or DEFAULT_ETCD_MAX_SNAPSHOTS)
-            print(
-                f'[etcd] resuming 3-voter etcd from {work / "etcd"} (cluster_id={prev["cluster_id_hex"]}, '
-                f'compaction={resume_mode}:{resume_retention}, quota={resume_quota}) ...',
-                flush=True,
-            )
             etcd_dir = work / 'etcd'
             nodes = prev['nodes']
+            resume_tls = bool(prev.get('tls_enabled')) or any(
+                str(n.get('client', '')).startswith('https://') or str(n.get('peer', '')).startswith('https://')
+                for n in nodes
+            ) or any(str(ep).startswith('https://') for ep in (prev.get('endpoints') or ()))
+            resume_pki = None
+            if resume_tls:
+                prep_info_path = work / 'prep_info.json'
+                if prep_info_path.is_file():
+                    try:
+                        _pi = json.loads(prep_info_path.read_text(encoding='utf-8'))
+                        if isinstance(_pi, dict) and isinstance(_pi.get('pki'), dict):
+                            resume_pki = _pi['pki']
+                    except Exception:
+                        resume_pki = None
+                if not (isinstance(resume_pki, dict) and resume_pki.get('ca_cert_path')
+                        and isinstance(resume_pki.get('etcd_voters'), dict)
+                        and len(resume_pki['etcd_voters']) >= len(nodes)):
+                    raise SystemExit(
+                        f'REFUSED_MTLS_RESUME: {work / "etcd_info.json"} requires TLS resume but '
+                        f'{prep_info_path} has no complete pki.etcd_voters/ca_cert_path'
+                    )
+            print(
+                f'[etcd] resuming 3-voter {"mTLS " if resume_tls else ""}etcd from {work / "etcd"} '
+                f'(cluster_id={prev["cluster_id_hex"]}, compaction={resume_mode}:{resume_retention}, quota={resume_quota}) ...',
+                flush=True,
+            )
             initial = ','.join(f'{_etcd_node_name(i, n)}={n["peer"]}' for i, n in enumerate(nodes))
             metric_ports = _allocate('127.0.0.1', len(nodes))
             for idx, n in enumerate(nodes):
@@ -921,6 +946,27 @@ def _cmd_etcd(args) -> int:
                     '--max-wals', str(resume_max_wals),
                     '--max-snapshots', str(resume_max_snapshots),
                 ]
+                if resume_tls and resume_pki is not None:
+                    ca_cert_path = str(resume_pki['ca_cert_path'])
+                    vc = resume_pki['etcd_voters'].get(str(idx))
+                    if not isinstance(vc, dict) or not vc.get('cert_path') or not vc.get('key_path'):
+                        raise SystemExit(f'REFUSED_MTLS_RESUME: missing voter {idx} cert/key in prep_info.json')
+                    argv.extend([
+                        '--cert-file', str(vc['cert_path']),
+                        '--key-file', str(vc['key_path']),
+                        '--client-cert-auth',
+                        '--trusted-ca-file', ca_cert_path,
+                        '--peer-cert-file', str(vc['cert_path']),
+                        '--peer-key-file', str(vc['key_path']),
+                        '--peer-client-cert-auth',
+                        '--peer-trusted-ca-file', ca_cert_path,
+                    ])
+                    from ops.launch.fine3.fleet import hostcerts as _hostcerts
+                    _crl = _hostcerts.crl_path_beside(ca_cert_path)
+                    if _crl.is_file():
+                        argv.extend(['--client-crl-file', str(_crl)])
+                else:
+                    _enforce_control_store_mtls(work, argv)
                 etcd_env = {
                     'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
                     'TMPDIR': os.environ.get('TMPDIR', str(etcd_dir)),
@@ -937,18 +983,46 @@ def _cmd_etcd(args) -> int:
                     start_new_session=True,
                 )
                 table.add(proc, argv, f'etcd-{n_name}')
-            from urllib.request import urlopen as _urlopen
-            deadline = time.monotonic() + 30.0
-            for ep in prev['endpoints']:
-                while time.monotonic() < deadline:
-                    try:
-                        with _urlopen(f'{ep}/health', timeout=1.0) as resp:
-                            if resp.status == 200:
+            if resume_tls and resume_pki is not None:
+                from mesh.control.client import EtcdControlStore as _EtcdStore
+                from mesh.runtime.backbone import tls as _btls
+
+                cc = resume_pki.get('control_client')
+                if not isinstance(cc, dict) or not cc.get('cert_path') or not cc.get('key_path'):
+                    raise SystemExit('REFUSED_MTLS_RESUME: missing control_client cert/key in prep_info.json')
+                _btls.adopt_sealed_pq_kex_from_work_dir(work)
+                ssl_ctx = _btls.make_etcd_ssl_context(
+                    ca_path=str(resume_pki['ca_cert_path']),
+                    cert_path=str(cc['cert_path']),
+                    key_path=str(cc['key_path']),
+                )
+                deadline = time.monotonic() + 45.0
+                for ep in prev['endpoints']:
+                    while time.monotonic() < deadline:
+                        try:
+                            st = _EtcdStore([ep], timeout=3.0, ssl_context=ssl_ctx)
+                            st.get('__probe__')
+                            cid_hex = format(int(st.cluster_id), 'x')
+                            if cid_hex and cid_hex == str(prev.get('cluster_id_hex') or cid_hex):
                                 break
-                    except Exception:
-                        time.sleep(0.2)
-                else:
-                    raise RuntimeError(f'resumed etcd endpoint {ep} not healthy within 30s')
+                        except Exception:
+                            time.sleep(0.25)
+                    else:
+                        raise RuntimeError(f'resumed mTLS etcd endpoint {ep} not healthy within 45s')
+                prev['tls_enabled'] = True
+            else:
+                from urllib.request import urlopen as _urlopen
+                deadline = time.monotonic() + 30.0
+                for ep in prev['endpoints']:
+                    while time.monotonic() < deadline:
+                        try:
+                            with _urlopen(f'{ep}/health', timeout=1.0) as resp:
+                                if resp.status == 200:
+                                    break
+                        except Exception:
+                            time.sleep(0.2)
+                    else:
+                        raise RuntimeError(f'resumed etcd endpoint {ep} not healthy within 30s')
             prev['pid'] = os.getpid()
             prev['auto_compaction_mode'] = resume_mode
             prev['auto_compaction_retention'] = resume_retention
@@ -959,7 +1033,8 @@ def _cmd_etcd(args) -> int:
             (work / 'etcd_info.json').write_text(json.dumps(prev, indent=2), encoding='utf-8')
             print(
                 f'[etcd] ETCD_READY cluster_id={prev["cluster_id_hex"]} endpoints={prev["endpoints"]} '
-                f'compaction={resume_mode}:{resume_retention} quota={resume_quota} resumed=true',
+                f'{"tls=true " if resume_tls else ""}compaction={resume_mode}:{resume_retention} '
+                f'quota={resume_quota} resumed=true',
                 flush=True,
             )
         else:
@@ -1161,6 +1236,22 @@ def _cmd_etcd(args) -> int:
         table.close()
 
 
+def _etcd_multiaddr_ipv4(host: str) -> str:
+    """Resolve a repointable voter hostname to IPv4 for Stage-1 /ip4/ multiaddr encoding while
+    preserving DNS names in client_urls / peer_urls."""
+    import ipaddress
+    h = str(host or '').strip()
+    if not h:
+        return '127.0.0.1'
+    try:
+        return str(ipaddress.IPv4Address(h))
+    except ValueError:
+        try:
+            return str(ipaddress.IPv4Address(socket.gethostbyname(h)))
+        except (OSError, ValueError):
+            return '127.0.0.1'
+
+
 def _cmd_etcd_voter(args) -> int:
     """Start a single etcd store voter process on its own host/work_dir with optional mTLS."""
     work = Path(args.work_dir).resolve()
@@ -1173,13 +1264,30 @@ def _cmd_etcd_voter(args) -> int:
     data_dir.parent.mkdir(parents=True, exist_ok=True)
     cluster_state = 'existing' if getattr(args, 'resume', False) else str(args.initial_cluster_state)
 
+    def _listen_url(url: str) -> str:
+        """Resolve DNS voter hostnames to an IP for etcd --listen-*-urls (etcd rejects non-IP bind URLs)
+        while preserving the repointable DNS name in --advertise-*-urls."""
+        import ipaddress
+        from urllib.parse import urlsplit as _us
+        u = _us(url)
+        host = u.hostname or ''
+        if not host or host == 'localhost':
+            return url
+        try:
+            ipaddress.ip_address(host)
+            return url
+        except ValueError:
+            ip = socket.gethostbyname(host)
+            port = f':{u.port}' if u.port else ''
+            return f'{u.scheme}://{ip}{port}'
+
     argv = [
         str(etcd_bin),
         '--name', voter_name,
         '--data-dir', str(data_dir),
-        '--listen-client-urls', str(args.client_url),
+        '--listen-client-urls', _listen_url(str(args.client_url)),
         '--advertise-client-urls', str(args.client_url),
-        '--listen-peer-urls', str(args.peer_url),
+        '--listen-peer-urls', _listen_url(str(args.peer_url)),
         '--initial-advertise-peer-urls', str(args.peer_url),
         '--initial-cluster', str(args.initial_cluster),
         '--initial-cluster-token', str(args.initial_cluster_token),
@@ -2525,6 +2633,7 @@ def _build_export_config_for_prep(
     accumulation: int = 1,
     accumulation_by_class: dict[str, int] | None = None,
     owner_host_genesis_bank_dir: str | None = None,
+    from_backbone_checkpoint: str | None = None,
 ) -> dict:
     """Build export_genesis config directly from staged prep_info.
 
@@ -2552,6 +2661,8 @@ def _build_export_config_for_prep(
     if owner_host_genesis_bank_dir:
         # trusted owner hosts: the export also writes the experts' first versions for the owner slots
         cfg['owner_host_genesis_bank_dir'] = str(owner_host_genesis_bank_dir)
+    if from_backbone_checkpoint:
+        cfg['from_backbone_checkpoint'] = str(from_backbone_checkpoint)
     if prep_info.get('reserved_participants') and not oa_enabled:
         cfg['reserved_participants'] = list(prep_info['reserved_participants'])
     canon_info = prep_info.get('canon_corpus')
@@ -2598,6 +2709,7 @@ def _run_kit_export_genesis(
     accumulation: int = 1,
     accumulation_by_class: dict[str, int] | None = None,
     owner_host_genesis_bank_dir: str | None = None,
+    from_backbone_checkpoint: str | None = None,
 ) -> Path:
     export_dir = Path(work) / 'export'
     export_dir.mkdir(parents=True, exist_ok=True)
@@ -2608,6 +2720,7 @@ def _run_kit_export_genesis(
         accumulation=accumulation,
         accumulation_by_class=accumulation_by_class,
         owner_host_genesis_bank_dir=owner_host_genesis_bank_dir,
+        from_backbone_checkpoint=from_backbone_checkpoint,
     )
     cfg_path = export_dir / 'export_cfg.json'
     out_path = export_dir / 'export_meta.json'
@@ -3261,6 +3374,11 @@ def _finalize_ceremony(args, work: Path, etcd_info: dict, template: dict, prep_i
             owner_host_genesis_bank_dir=(
                 str(Path(_owner_bank_arg).resolve()) if _owner_bank_arg else None
             ),
+            from_backbone_checkpoint=(
+                str(Path(getattr(args, 'from_backbone_checkpoint', '')).resolve())
+                if str(getattr(args, 'from_backbone_checkpoint', '') or '').strip()
+                else None
+            ),
         )
         export_meta = json.loads(export_meta_path.read_text(encoding='utf-8'))
         _require_open_admission_class_templates(oa_prep_early, export_meta)
@@ -3666,7 +3784,7 @@ def _finalize_ceremony(args, work: Path, etcd_info: dict, template: dict, prep_i
                 'family': 'public',
                 'service': 'etcd',
                 'transport': 'tcp',
-                'multiaddr': f'/ip4/{e_ep_host}/tcp/{e_ep_port}',
+                'multiaddr': f'/ip4/{_etcd_multiaddr_ipv4(e_ep_host)}/tcp/{e_ep_port}',
             }]
         relays.append(entry)
 
@@ -4133,6 +4251,7 @@ def _finalize_ceremony(args, work: Path, etcd_info: dict, template: dict, prep_i
             if ckpt_steps_override is not None and int(ckpt_steps_override) >= 0
             else int(lth_tmpl.get('checkpoint_every_steps', 0))
         )
+        checkpoint_free_val = bool(getattr(args, 'checkpoint_free', False)) or bool(lth_tmpl.get('checkpoint_free', False))
         ckpt_mins_override = getattr(args, 'checkpoint_every_minutes', None)
         ckpt_secs_val = (
             max(0, int(round(float(ckpt_mins_override) * 60.0)))
@@ -4150,11 +4269,12 @@ def _finalize_ceremony(args, work: Path, etcd_info: dict, template: dict, prep_i
             expert_lane=bool(lth_tmpl.get('expert_lane', True)),
             auth_mode=str(lth_tmpl.get('auth_mode', 'fleet_ed25519')),
             install_mode=str(lth_tmpl.get('install_mode', 'safe_point_journaled')),
-            checkpoint_every_steps=ckpt_steps_val,
-            checkpoint_every_tokens=int(lth_tmpl.get('checkpoint_every_tokens', 0)),
-            checkpoint_every_seconds=ckpt_secs_val,
-            checkpoint_min_free_gib=int(lth_tmpl.get('checkpoint_min_free_gib', 60)),
-            checkpoint_keep_count=int(lth_tmpl.get('checkpoint_keep_count', 0)),
+            checkpoint_every_steps=0 if checkpoint_free_val else ckpt_steps_val,
+            checkpoint_every_tokens=0 if checkpoint_free_val else int(lth_tmpl.get('checkpoint_every_tokens', 0)),
+            checkpoint_every_seconds=0 if checkpoint_free_val else ckpt_secs_val,
+            checkpoint_min_free_gib=0 if checkpoint_free_val else int(lth_tmpl.get('checkpoint_min_free_gib', 60)),
+            checkpoint_keep_count=0 if checkpoint_free_val else int(lth_tmpl.get('checkpoint_keep_count', 0)),
+            checkpoint_free=checkpoint_free_val,
             small_fleet_cohort=bool(lth_tmpl.get('small_fleet_cohort', True)),
             p1_partial=(bool(lth_tmpl['p1_partial']) if 'p1_partial' in lth_tmpl else None),
             run_epoch=int(lth_tmpl.get('run_epoch', 0)),
@@ -8048,6 +8168,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_fin.add_argument('--home-status-port-base', type=int, default=None)
     p_fin.add_argument('--checkpoint-every-steps', '--checkpoint-every-updates', dest='checkpoint_every_steps', type=int, default=None, help='Override template legacy_trunk_home.checkpoint_every_steps (updates)')
     p_fin.add_argument('--checkpoint-every-minutes', type=float, default=None, help='Override template legacy_trunk_home.checkpoint_every_seconds (in minutes)')
+    p_fin.add_argument('--checkpoint-free', action='store_true', default=False, help='Seal legacy_trunk_home.checkpoint_free=True (REQUIRED on production runs: learners write no local checkpoints)')
+    p_fin.add_argument('--from-backbone-checkpoint', default='', help='Verified mesh-backbone-checkpoint:1 directory to seed the new run step-0 trunk, router, and expert banks from')
     p_fin.add_argument('--trunk-outage', default=None,
                        help='seal legacy_trunk_home.outage: name=value,... (mesh/control/trunk_outage.py); default: not sealed')
     p_fin.add_argument('--view-handoff-budget-s', type=int, default=None,

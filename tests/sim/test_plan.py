@@ -44,11 +44,11 @@ def test_a_share_of_the_workers_has_a_home_uplink_shared_by_all_its_links(tmp_pa
 
 def test_places_make_a_learner_near_some_hosts_and_far_from_others(tmp_path):
     w = _plan(tmp_path, "learner_places=1;learner_rtt_ms=10-40", workers=64)
-    assert set(w.worker_place.values()) == {"relay_a", "hongkong", "relay_d", "relay_c", *P.LEARNER_PLACES}
+    assert set(w.worker_place.values()) == {"hosta", "hostd", "hostc", "hostb", *P.LEARNER_PLACES}
     for site, place in w.worker_place.items():
         access = w.worker_rtt[site]
-        to = {h: w.rtt_ms(site, h) for h in ("h0", "h1", "h2", "h3")}       # relay_a, hongkong, relay_d, relay_c
-        if place == "relay_a":
+        to = {h: w.rtt_ms(site, h) for h in ("h0", "h1", "h2", "h3")}       # hosta, hostd, hostc, hostb
+        if place == "hosta":
             assert to == {"h0": access, "h1": 50 + access, "h2": 90 + access, "h3": 230 + access}
         if place == "saopaulo":
             assert to == {"h0": 270 + access, "h1": 310 + access, "h2": 180 + access, "h3": 230 + access}

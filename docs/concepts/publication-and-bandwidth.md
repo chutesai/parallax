@@ -18,7 +18,7 @@ Bytes that give another state are not installed, whatever container or coding ca
 | Exact delta | `exact_publication` | ALLOWED | [exact_delta.py](../../mesh/runtime/trunk_syncer/exact_delta.py) |
 | Compressed container | `publication_zstd_level` with `publication_zstd_library` | ALLOWED, only as a pair | [zblob.py](../../mesh/runtime/trunk_syncer/zblob.py) |
 | Coarse grid | `publication_grid` | PROOF-ONLY | [pub_grid.py](../../mesh/runtime/trunk_syncer/pub_grid.py) |
-| Sparse additive | `publication_additive` | PROOF-ONLY | [pub_additive.py](../../mesh/runtime/trunk_syncer/pub_additive.py) |
+| Sparse additive | `publication_additive` | ALLOWED | [pub_additive.py](../../mesh/runtime/trunk_syncer/pub_additive.py) |
 | Chain compaction | `sync_compact` | PROOF-ONLY | [compact.py](../../mesh/runtime/trunk_syncer/compact.py) |
 
 The classes are rows of `POLICY_TABLE` in [production_policy.py](../../mesh/control/production_policy.py).

@@ -728,7 +728,7 @@ class RpcAuthenticator:
             reject(S.PAYLOAD_FORK, 'payload digest differs from signed wrapper')
         if b['incarnation'] == 0:
             if method != 'Join':
-                reject(S.WRONG_INCARNATION, 'incarnation zero is Join-only (G21)')
+                reject(S.WRONG_INCARNATION, 'incarnation zero is Join-only')
             if join_node_pubkey is None or len(join_node_pubkey) != 32 or b['participant_id'] != ids.participant_id(join_node_pubkey):
                 reject(S.WRONG_INCARNATION, 'Join identity differs from node key')
             pub = join_node_pubkey

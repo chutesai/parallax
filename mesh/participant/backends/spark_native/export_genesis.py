@@ -157,6 +157,7 @@ def export_spark_genesis(
     class_template_classes: list[str] | None = None,
     accumulation_by_class: dict[str, int] | None = None,
     owner_host_genesis_bank_dir: str | Path | None = None,
+    from_backbone_checkpoint: str | Path | None = None,
 ) -> dict:
     """Export real CUDA spark-main-v2 checkpoints + cold FAA seeds for all declared owners.
 
@@ -372,6 +373,21 @@ def export_spark_genesis(
         for r_idx, rpart in enumerate(reserved_sorted)
     ] + template_items
 
+    restore_trunk: dict | None = None
+    restore_experts: dict | None = None
+    restore_manifest: dict | None = None
+    if from_backbone_checkpoint is not None:
+        from mesh.runtime.backbone_checkpoint import load_checkpoint_tensors_for_restore
+        restore_trunk, restore_experts, restore_manifest = load_checkpoint_tensors_for_restore(
+            Path(from_backbone_checkpoint),
+            expected_shape_id=shape_id,
+        )
+        print(
+            f'[export] restoring step-0 state from verified backbone checkpoint '
+            f'{Path(from_backbone_checkpoint)} (manifest_sha256={restore_manifest["manifest_sha256"][:16]})',
+            flush=True,
+        )
+
     owner_host_bank = None
     if owner_host_genesis_bank_dir:
         from mesh.runtime.expert_owner_host_genesis import BankWriter
@@ -409,10 +425,28 @@ def export_spark_genesis(
 
             runtimes = []
             for ordinal in range(layers):
-                up = _make_paired_ternary(experts, moe_inter, moe_latent, exp_gen, device=gen_dev)
-                down = _make_paired_ternary(experts, moe_latent, moe_inter, exp_gen, device=gen_dev)
-                a_up = torch.full((experts,), 1.0 / 64.0, device=gen_dev, dtype=torch.float32)
-                a_dn = torch.full((experts,), 1.0 / 32.0, device=gen_dev, dtype=torch.float32)
+                if restore_experts is not None:
+                    up = torch.stack(
+                        [restore_experts[(ordinal, _e)][0] for _e in range(experts)], dim=0
+                    ).to(device=gen_dev, dtype=torch.int8).contiguous()
+                    down = torch.stack(
+                        [restore_experts[(ordinal, _e)][1] for _e in range(experts)], dim=0
+                    ).to(device=gen_dev, dtype=torch.int8).contiguous()
+                    a_up = torch.tensor(
+                        [restore_experts[(ordinal, _e)][2] for _e in range(experts)],
+                        device=gen_dev,
+                        dtype=torch.float32,
+                    )
+                    a_dn = torch.tensor(
+                        [restore_experts[(ordinal, _e)][3] for _e in range(experts)],
+                        device=gen_dev,
+                        dtype=torch.float32,
+                    )
+                else:
+                    up = _make_paired_ternary(experts, moe_inter, moe_latent, exp_gen, device=gen_dev)
+                    down = _make_paired_ternary(experts, moe_latent, moe_inter, exp_gen, device=gen_dev)
+                    a_up = torch.full((experts,), 1.0 / 64.0, device=gen_dev, dtype=torch.float32)
+                    a_dn = torch.full((experts,), 1.0 / 32.0, device=gen_dev, dtype=torch.float32)
                 owned_e = sorted(e for l, e in owned_slots if l == ordinal)
                 if owner_host_bank is not None and idx == 0:
                     # every export item draws the same experts (one seed): the first one fills the bank
@@ -471,6 +505,21 @@ def export_spark_genesis(
             if cfg.tie_word_embeddings:
                 from mesh.backends.spark_gb10.learner.fine3_runtime import initialize_tied_head
                 initialize_tied_head(model)
+            if restore_trunk is not None:
+                sd_live = model.state_dict()
+                missing_keys = [k for k in restore_trunk if k not in sd_live]
+                if missing_keys:
+                    raise RuntimeError(
+                        f'backbone checkpoint trunk keys absent from Fine3Model: {missing_keys[:8]}'
+                    )
+                with torch.no_grad():
+                    for k, val in restore_trunk.items():
+                        dst_t = sd_live[k]
+                        if tuple(dst_t.shape) != tuple(val.shape):
+                            raise RuntimeError(
+                                f'backbone checkpoint shape mismatch for {k}: {tuple(val.shape)} != {tuple(dst_t.shape)}'
+                            )
+                        dst_t.copy_(val.to(device=dst_t.device, dtype=dst_t.dtype))
 
             named_params = dict(model.named_parameters())
             adapter_ids = {id(p) for r in runtimes for p in r.parameters}
@@ -1084,6 +1133,7 @@ def main(argv=None) -> int:
         class_template_classes=cfg.get('class_template_classes'),
         accumulation_by_class=cfg.get('accumulation_by_class'),
         owner_host_genesis_bank_dir=cfg.get('owner_host_genesis_bank_dir') or None,
+        from_backbone_checkpoint=cfg.get('from_backbone_checkpoint') or None,
     )
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(result, indent=2), encoding='utf-8')

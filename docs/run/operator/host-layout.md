@@ -98,7 +98,27 @@ State of the multi-host path:
 
 - `prodshape_ctl.py` does not read an inventory. Its `start` runs a role on the host where it is invoked.
 - `fleet_ctl.py prepare` refuses an inventory that contains validator hosts.
-- This documentation describes no start procedure for a layout of more than two trusted hosts and claims no run of one.
+
+## Four-host pilot
+
+The [fleet planner](../../../ops/launch/fine3/fleet/fleetctl.py) uses a separate inventory format,
+`fine3-fleet-inventory:1`. The [pilot inventory](../../../ops/launch/fine3/fleet/inventories/pilot_four_hosts.json)
+places 16 relay processes and 24 trunk homes across four trusted hosts, with a separate corpus host.
+It caps admission at 16 learners. All three voters share a host, so losing that host loses quorum.
+
+Copy the example to `pilot.json`. Replace the example addresses, host names, user names and paths.
+Supply distinct public keys for revocation and halt/resume from the operator vault. Keep the private keys
+off the fleet. Generate the plan locally and review the host assignments before deploying anything.
+
+```bash
+python -m ops.launch.fine3.fleet.fleetctl plan --inventory pilot.json --plan-dir ./pilot-plan
+```
+
+Once the fleet is provisioned, inspect credential expirations with the [renewal command](../../../ops/launch/fine3/fleet/renew.py).
+
+```bash
+python -m ops.launch.fine3.fleet.fleetctl renew --plan-dir ./pilot-plan --list
+```
 
 ## See also
 

@@ -45,18 +45,45 @@ class _Entry:
 
 
 class DeadlineWatch:
-    def __init__(self, name: str = "store-deadline-watch"):
+    def __init__(
+        self,
+        name: str = "store-deadline-watch",
+        *,
+        stall_threshold_s: float = 0.25,
+        monitor_poll_s: float = 0.05,
+    ):
         self._name = name
+        self._stall_threshold_s = max(0.01, float(stall_threshold_s))
+        self._monitor_poll_s = max(0.005, float(monitor_poll_s))
         self._cv = threading.Condition()
         self._entries: dict[int, tuple[float, object]] = {}
         self._seq = 0
         self._next_wake = 0.0
+        self._worker_gen = 0
+        self._active_cb_started: float | None = None
         self._thread: threading.Thread | None = None
+        self._monitor_thread: threading.Thread | None = None
         self.armed = 0          # counters, read by tests and by the relay's log line
         self.fired = 0
+        self.stall_recoveries = 0
 
     def timer(self, delay_s: float, fn) -> _Entry:
         return _Entry(self, delay_s, fn)
+
+    def _ensure_threads_locked(self) -> None:
+        if self._thread is None or not self._thread.is_alive():
+            self._worker_gen += 1
+            gen = self._worker_gen
+            self._active_cb_started = None
+            self._thread = threading.Thread(
+                target=self._run, args=(gen,), name=f"{self._name}-{gen}", daemon=True
+            )
+            self._thread.start()
+        if self._monitor_thread is None or not self._monitor_thread.is_alive():
+            self._monitor_thread = threading.Thread(
+                target=self._monitor, name=f"{self._name}-liveness", daemon=True
+            )
+            self._monitor_thread.start()
 
     def _add(self, when: float, fn) -> int:
         with self._cv:
@@ -64,11 +91,9 @@ class DeadlineWatch:
             key = self._seq
             self._entries[key] = (when, fn)
             self.armed += 1
-            if self._thread is None or not self._thread.is_alive():
-                self._thread = threading.Thread(target=self._run, name=self._name, daemon=True)
-                self._thread.start()
-            elif when < self._next_wake:
-                self._cv.notify()
+            self._ensure_threads_locked()
+            if when < self._next_wake or self._next_wake == 0.0:
+                self._cv.notify_all()
             return key
 
     def _drop(self, key: int) -> None:
@@ -79,21 +104,68 @@ class DeadlineWatch:
         with self._cv:
             return len(self._entries)
 
-    def _run(self) -> None:
+    def _monitor(self) -> None:
+        """Liveness monitor: if the active watch worker stalls inside a callback past
+        ``_stall_threshold_s``, detach it and spawn a replacement watch thread so other
+        deadlines still fire promptly."""
         while True:
+            time.sleep(self._monitor_poll_s)
             with self._cv:
                 now = time.monotonic()
-                due = [key for key, (when, _fn) in self._entries.items() if when <= now]
-                if not due:
+                stalled = (
+                    self._active_cb_started is not None
+                    and (now - self._active_cb_started) >= self._stall_threshold_s
+                )
+                dead_with_work = (
+                    bool(self._entries)
+                    and (self._thread is None or not self._thread.is_alive())
+                )
+                if stalled or dead_with_work:
+                    old_gen = self._worker_gen
+                    self._worker_gen += 1
+                    new_gen = self._worker_gen
+                    elapsed = (now - self._active_cb_started) if self._active_cb_started is not None else 0.0
+                    self._active_cb_started = None
+                    self._next_wake = 0.0
+                    if stalled:
+                        self.stall_recoveries += 1
+                        log.error(
+                            "DeadlineWatch %s worker gen=%d stalled for %.3fs (> %.3fs); "
+                            "spawning replacement worker gen=%d (recoveries=%d)",
+                            self._name, old_gen, elapsed, self._stall_threshold_s, new_gen, self.stall_recoveries,
+                        )
+                    self._thread = threading.Thread(
+                        target=self._run, args=(new_gen,), name=f"{self._name}-{new_gen}", daemon=True
+                    )
+                    self._thread.start()
+                    self._cv.notify_all()
+
+    def _run(self, gen: int) -> None:
+        while True:
+            with self._cv:
+                if self._worker_gen != gen:
+                    return
+                now = time.monotonic()
+                due_key = None
+                due_when = 0.0
+                for key, (when, _fn) in self._entries.items():
+                    if when <= now and (due_key is None or when < due_when):
+                        due_key = key
+                        due_when = when
+                if due_key is None:
                     earliest = min((when for when, _fn in self._entries.values()), default=now + SLEEP_MAX_S)
                     self._next_wake = min(earliest, now + SLEEP_MAX_S)
                     self._cv.wait(max(0.0005, self._next_wake - now))
                     continue
-                fns = [self._entries.pop(key)[1] for key in due]
-                self.fired += len(fns)
+                _, fn = self._entries.pop(due_key)
+                self.fired += 1
                 self._next_wake = 0.0
-            for fn in fns:
-                try:
-                    fn()
-                except Exception:        # noqa: BLE001  (a deadline function must not end the watch)
-                    log.exception("deadline function failed")
+                self._active_cb_started = now
+            try:
+                fn()
+            except Exception:        # noqa: BLE001  (a deadline function must not end the watch)
+                log.exception("deadline function failed")
+            finally:
+                with self._cv:
+                    if self._worker_gen == gen:
+                        self._active_cb_started = None

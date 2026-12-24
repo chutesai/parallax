@@ -1,4 +1,4 @@
-"""Tests for W2 (s56_own) ranked scale limits from RESEARCH_kit_limits_1k_20261214.md.
+"""Tests for W2 ranked scale limits.
 
 Covers:
   - Rank 1.9: literal 128 block bounds lifted to geometry.B / MAX_GEOMETRY_BLOCKS

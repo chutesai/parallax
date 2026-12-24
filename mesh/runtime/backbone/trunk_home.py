@@ -2138,10 +2138,10 @@ class TrunkHome:
                     md = None
                     verifier = getattr(self, "_auth_verifier", None)
                     if verifier is not None:
-                        proofs = verifier.proofs_for_records(run_id, [rec])
+                        from mesh.runtime.backbone.trunk_auth import RECORD_SIG_HEADER, proofs_with_grants
+                        proofs = proofs_with_grants(verifier.proofs_for_records(run_id, [rec]))
                         pkey = f"{int(rec['fragment_id'])}:{int(rec['version'])}"
                         if pkey in proofs:
-                            from mesh.runtime.backbone.trunk_auth import RECORD_SIG_HEADER
                             md = [(RECORD_SIG_HEADER, json.dumps(proofs[pkey], sort_keys=True, separators=(",", ":")))]
                     ack = self._stub(peer).TrunkPublishVersion(
                         publish_frames(run_id, rec, blob, phase="mirror"), timeout=self.peer_timeout_s,

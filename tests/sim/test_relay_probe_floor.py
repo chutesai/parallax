@@ -2,7 +2,7 @@
 
 The defect (the relay link sweep): ``peer_alive`` gives its first Ping 0.25 s whenever little more than one
 query window is left, and the grant shard balance probes with 0.4 s. A first request on a new connection over a
-230 ms link (Relay_a to Relay_c) is answered after about four round trips, 0.92 s: the far relay is skipped as a
+230 ms link (hosta to hostb) is answered after about four round trips, 0.92 s: the far relay is skipped as a
 candidate and never chosen to take a shard. Sealed ``relay_tier_policy.wide_area.peer_probe_ms`` is the floor.
 
 Real processes: a relay stand-in behind the delay proxy at 230 ms, and the product's ``RelayChannel``.

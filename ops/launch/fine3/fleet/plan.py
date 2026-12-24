@@ -40,7 +40,7 @@ from typing import Any
 INVENTORY_SCHEMA = "fine3-fleet-inventory:1"
 PLAN_SCHEMA = "fine3-fleet-plan:1"
 
-ROLES = ("voter", "validator", "relay", "gateway", "home", "owner", "dist", "corpus-origin", "ceremony")
+ROLES = ("voter", "store-standby", "validator", "relay", "gateway", "home", "owner", "dist", "corpus-origin", "ceremony")
 LEARNER_FACING_ROLES = ("relay", "gateway", "dist")
 WORLD = "0.0.0.0/0"
 
@@ -59,13 +59,30 @@ HOME_DECODE_WORKERS = 4
 
 DEFAULT_PORTS = {
     "voter_client": 2379, "voter_peer": 2380, "voter_metrics": 2381,
+    "standby_client": 2479, "standby_peer": 2480, "standby_metrics": 2481,
     "relay_backbone": 7400, "relay_discovery": 7401,      # + 2 x slot for a second relay of one host
     "public_params": 9720, "admission_coordinator": 9710,
     "admission_signer": 9701, "relay_validator": 9702, "home_map_validator": 9703,
+    "term_signer": 9731,
     "canon_origin": 9600, "canon_replica": 9601, "blob_mirror": 9651, "release": 9730,
     "home_status": 9800,                                   # + home index; loopback only
     "owner_state": 9820,                                   # an owner host's receiver of other owner hosts' slot state
     "ssh": 22,
+}
+
+# Socket buffer maximums for owner hosts (unpublished engineering notes 7.2 & 7.4; design ruling addendum I):
+# 32 MiB lets a 1 Gbit/s 230 ms link saturate ~125 MB/s (13 GiB first copy in ~1.9 min instead of ~8.9 min).
+OWNER_SOCKET_BUFFER_MAX = 33554432
+OWNER_TCP_RMEM = "4096 1048576 33554432"
+OWNER_TCP_WMEM = "4096 1048576 33554432"
+DEFAULT_OWNER_COMPACTION = {
+    "bank_memory": "mapped",
+    "replica_compactors": 2,
+    "replica_compact_records": 32,
+    "replica_compact_nice": 10,
+    "degraded_compactors": 1,
+    "degraded_compact_records": 64,
+    "degraded_compact_nice": 15,
 }
 
 # open files: the admission services of a production run refuse to start under 8192
@@ -106,6 +123,34 @@ def load_inventory(path: Path | str) -> dict:
     return normalize_inventory(doc)
 
 
+def _normalize_small_cohort_ref(raw: Any) -> dict[str, Any] | None:
+    if raw is None or raw is False:
+        return None
+    if raw is True:
+        return {
+            "enabled": True,
+            "max_cohort": 10,
+            "min_cosine_ppm": 200_000,
+            "timeout_ms": 60_000,
+            "workers": 2,
+            "threads": 2,
+            "max_replay_steps": 0,
+        }
+    if not isinstance(raw, dict):
+        raise InventoryError("small_cohort_reference must be a boolean or mapping")
+    if raw.get("enabled") is False:
+        return None
+    return {
+        "enabled": True,
+        "max_cohort": int(raw.get("max_cohort", 10)),
+        "min_cosine_ppm": int(raw.get("min_cosine_ppm", 200_000)),
+        "timeout_ms": int(raw.get("timeout_ms", 60_000)),
+        "workers": max(1, int(raw.get("workers", 2))),
+        "threads": max(1, int(raw.get("threads", 2))),
+        "max_replay_steps": max(0, int(raw.get("max_replay_steps", 0))),
+    }
+
+
 def normalize_inventory(doc: Any) -> dict:
     """The inventory with defaults filled in; refuses what cannot be planned at all (shape errors).
     Whether the fleet is ALLOWED is ``check_plan``'s question, not this function's."""
@@ -117,10 +162,18 @@ def normalize_inventory(doc: Any) -> dict:
     known = {"schema", "run_name", "shape", "production", "private_cidrs", "mgmt_cidrs", "service_user", "paths",
              "ports", "validator_quorum", "operator_keys", "hosts", "trunk_homes", "owner_slots", "python",
              "admission", "notes", "voters_on_one_host", "limits", "corpus", "max_nodes", "mobility",
-             "private_path_nat", "relays_replaced", "owner_state_per_host", "alarms", "relay_cert_renewal"}
+             "private_path_nat", "relays_replaced", "owner_state_per_host", "alarms", "relay_cert_renewal",
+             "signed_terms", "control_relay_placement", "voter_hostnames", "standby_hostname", "store_recovery",
+             "blackout_reentry", "wide_area", "t_hb_max_ms", "outage_heads_resume", "checkpoint_free",
+             "relay_workers", "admission_tls", "owner_compaction",
+             "control_member_cert_renewal", "head_signer_replacement", "store_role_auth",
+             "small_cohort_reference"}
     extra = sorted(set(doc) - known)
     if extra:
         raise InventoryError(f"unknown inventory keys {extra} (known: {sorted(known)})")
+    max_nodes = int(doc.get("max_nodes") or MAX_NODES_WITHOUT_SIGNED_TERMS)
+    signed_terms = bool(doc.get("signed_terms")) if "signed_terms" in doc else (max_nodes > MAX_NODES_WITHOUT_SIGNED_TERMS)
+    comp = {**DEFAULT_OWNER_COMPACTION, **dict(doc.get("owner_compaction") or {})}
     inv: dict[str, Any] = {
         "schema": INVENTORY_SCHEMA, "run_name": run, "shape": str(doc.get("shape") or "fine3_p20_e96_k10_f7168"),
         "production": bool(doc.get("production", True)),
@@ -130,7 +183,21 @@ def normalize_inventory(doc: Any) -> dict:
         "validator_quorum": int(doc.get("validator_quorum") or 0),
         "operator_keys": dict(doc.get("operator_keys") or {}),
         "trunk_homes": int(doc.get("trunk_homes") or 0), "owner_slots": int(doc.get("owner_slots") or 0),
-        "max_nodes": int(doc.get("max_nodes") or MAX_NODES_WITHOUT_SIGNED_TERMS),
+        "max_nodes": max_nodes,
+        "signed_terms": signed_terms,
+        "control_relay_placement": str(doc.get("control_relay_placement") or ""),
+        "voter_hostnames": [str(x).strip() for x in (doc.get("voter_hostnames") or []) if str(x).strip()],
+        "standby_hostname": str(doc.get("standby_hostname") or "").strip(),
+        "store_recovery": dict(doc.get("store_recovery") or {}) if doc.get("store_recovery") is not None else {},
+        "blackout_reentry": dict(doc.get("blackout_reentry") or {}) if doc.get("blackout_reentry") is not None else {},
+        "wide_area": dict(doc.get("wide_area") or {}) if doc.get("wide_area") is not None else {},
+        "t_hb_max_ms": int(doc.get("t_hb_max_ms") or 0),
+        "outage_heads_resume": bool(doc.get("outage_heads_resume", False)),
+        "checkpoint_free": bool(doc.get("checkpoint_free", False)),
+        "relay_workers": int(doc.get("relay_workers") or 0),
+        "admission_tls": bool(doc.get("admission_tls", True)),
+        "admission_tls_explicit_false": ("admission_tls" in doc and doc.get("admission_tls") is False),
+        "owner_compaction": comp,
         "python": dict(doc.get("python") or {"mode": "uv"}),
         "admission": dict(doc.get("admission") or {}),
         "alarms": dict(doc.get("alarms") or {}),
@@ -156,6 +223,10 @@ def normalize_inventory(doc: Any) -> dict:
         # {"interval_s": 60, "due_fraction": 0.33}. Absent or false: no such unit, nothing changes
         "relay_cert_renewal": (dict(doc["relay_cert_renewal"]) if isinstance(doc.get("relay_cert_renewal"), dict)
                                else bool(doc.get("relay_cert_renewal", False))),
+        "control_member_cert_renewal": bool(doc.get("control_member_cert_renewal", False)),
+        "head_signer_replacement": bool(doc.get("head_signer_replacement", False)),
+        "store_role_auth": bool(doc.get("store_role_auth", False)),
+        "small_cohort_reference": _normalize_small_cohort_ref(doc.get("small_cohort_reference")),
         "ports": {**DEFAULT_PORTS, **{k: int(v) for k, v in (doc.get("ports") or {}).items()}},
     }
     bad = sorted(set(inv["ports"]) - set(DEFAULT_PORTS))
@@ -258,15 +329,34 @@ def build_plan(inv: dict) -> dict:
     run = inv["run_name"]
 
     voters = []
+    v_names = list(inv.get("voter_hostnames") or [])
     for h in by_role["voter"]:
         a = _addr(h, private=True)
         for slot in range(max(1, h["voter_slots"])):
             i = len(voters)
-            voters.append({"index": i, "name": f"v{i}", "host": h["name"], "address": a, "slot": slot,
+            host_label = v_names[i] if i < len(v_names) else a
+            voters.append({"index": i, "name": f"v{i}", "host": h["name"], "address": a,
+                           "hostname": v_names[i] if i < len(v_names) else "",
+                           "slot": slot,
                            "client_port": P["voter_client"] + 10 * slot, "peer_port": P["voter_peer"] + 10 * slot,
-                           "client_url": f"https://{a}:{P['voter_client'] + 10 * slot}",
-                           "peer_url": f"https://{a}:{P['voter_peer'] + 10 * slot}",
+                           "client_url": f"https://{host_label}:{P['voter_client'] + 10 * slot}",
+                           "peer_url": f"https://{host_label}:{P['voter_peer'] + 10 * slot}",
                            "metrics_url": f"http://127.0.0.1:{P['voter_metrics'] + 10 * slot}"})
+    standby_hosts = by_role["store-standby"]
+    standby_store = None
+    if standby_hosts:
+        sh = standby_hosts[0]
+        sa = _addr(sh, private=True)
+        shost = inv.get("standby_hostname") or sa
+        standby_store = {
+            "name": "standby-0", "host": sh["name"], "address": sa,
+            "hostname": inv.get("standby_hostname") or "",
+            "client_port": P["standby_client"], "peer_port": P["standby_peer"],
+            "client_url": f"https://{shost}:{P['standby_client']}",
+            "peer_url": f"https://{shost}:{P['standby_peer']}",
+            "metrics_url": f"http://127.0.0.1:{P['standby_metrics']}",
+        }
+    adm_scheme = "https" if inv.get("admission_tls", True) else "http"
     validators = []
     for i, h in enumerate(by_role["validator"]):
         vid = h["validator_id"] or f"val-{i:02d}"
@@ -277,28 +367,47 @@ def build_plan(inv: dict) -> dict:
                            # (unpublished engineering notes section 1 item 3), and so does the owner map assigner
                            # ("not_a_sealed_validator", seen in rehearsal r5); it signs admissions
                            **({"rotated_in": True} if h.get("validator_rotated_in") else {}),
-                           "signer_url": f"http://{a}:{P['admission_signer']}",
+                           "signer_url": f"{adm_scheme}://{a}:{P['admission_signer']}",
+                           "term_signer_url": f"http://{a}:{P['term_signer']}",
                            "relay_validator": f"{a}:{P['relay_validator']}"})
     relays = []
-    for h in by_role["relay"]:
-        for slot in range(max(1, h["relay_slots"])):
-            i = len(relays)
-            # the relay's region label is its alias in the trunk home map: it must be unique per relay (two relays
-            # labelled r0 made `finalize` stop with "inconsistent relay alias r0"); the host's own region is its site
-            relays.append({"index": i, "host": h["name"], "slot": slot, "region": f"r{i}", "site": h["region"],
-                           **({"runtime": True, **inv["relays_replaced"][str(i)]} if str(i) in (inv.get("relays_replaced") or {}) else {}),
-                           "public_ip": _addr(h, private=False), "private_ip": _bind(h),
-                           "trusted_ip": _addr(h, private=True),
-                           "backbone_port": P["relay_backbone"] + 2 * slot,
-                           # a relay key admitted in a lost relay's place listens with its sidecar on ANOTHER port
-                           # (replace.py: the root-signed bootstrap list names the lost key at the ceremony's port)
-                           "discovery_port": int((inv.get("relays_replaced") or {}).get(str(i), {}).get("discovery_port")
-                                                 or P["relay_discovery"] + 2 * slot)})
+    relay_hosts_list = by_role["relay"]
+    placement = inv.get("control_relay_placement") or (
+        "stripe" if (inv.get("voters_on_one_host") and len(relay_hosts_list) >= 3) else "host_order"
+    )
+    if placement == "stripe" and relay_hosts_list:
+        max_slots = max(max(1, h["relay_slots"]) for h in relay_hosts_list)
+        ordered_relay_slots = [
+            (h, slot)
+            for slot in range(max_slots)
+            for h in relay_hosts_list
+            if slot < max(1, h["relay_slots"])
+        ]
+    else:
+        ordered_relay_slots = [
+            (h, slot)
+            for h in relay_hosts_list
+            for slot in range(max(1, h["relay_slots"]))
+        ]
+    for h, slot in ordered_relay_slots:
+        i = len(relays)
+        # the relay's region label is its alias in the trunk home map: it must be unique per relay (two relays
+        # labelled r0 made `finalize` stop with "inconsistent relay alias r0"); the host's own region is its site
+        relays.append({"index": i, "host": h["name"], "slot": slot, "region": f"r{i}", "site": h["region"],
+                       "is_control": i < len(voters) if voters else i < 3,
+                       **({"runtime": True, **inv["relays_replaced"][str(i)]} if str(i) in (inv.get("relays_replaced") or {}) else {}),
+                       "public_ip": _addr(h, private=False), "private_ip": _bind(h),
+                       "trusted_ip": _addr(h, private=True),
+                       "backbone_port": P["relay_backbone"] + 2 * slot,
+                       # a relay key admitted in a lost relay's place listens with its sidecar on ANOTHER port
+                       # (replace.py: the root-signed bootstrap list names the lost key at the ceremony's port)
+                       "discovery_port": int((inv.get("relays_replaced") or {}).get(str(i), {}).get("discovery_port")
+                                             or P["relay_discovery"] + 2 * slot)})
     gateways = []
     for h in by_role["gateway"]:
         pub = _addr(h, private=False)
         gateways.append({"host": h["name"], "params_url": f"https://{pub}:{P['public_params']}",
-                         "admission_url": f"http://{pub}:{P['admission_coordinator']}", "public_ip": pub})
+                         "admission_url": f"{adm_scheme}://{pub}:{P['admission_coordinator']}", "public_ip": pub})
     # One fragment a home process (ruling 3 with the fit lane's second approval): an inventory that names neither
     # trunk_homes nor home_slots gets one home for each fragment of the shape, spread over the home hosts.
     n_homes = inv["trunk_homes"] or sum(h["home_slots"] for h in by_role["home"]) or TRUNK_FRAGMENTS
@@ -339,6 +448,21 @@ def build_plan(inv: dict) -> dict:
         for a in (h["public_addr"], h["private_addr"]):
             if a and a not in san:
                 san.append(a)
+    for v in voters:
+        if v.get("hostname") and v["hostname"] not in san:
+            san.append(v["hostname"])
+    if standby_store and standby_store.get("hostname") and standby_store["hostname"] not in san:
+        san.append(standby_store["hostname"])
+
+    store_recovery = None
+    if standby_store is not None or inv.get("store_recovery"):
+        sr_in = dict(inv.get("store_recovery") or {})
+        standby_urls = list(sr_in.get("standby_peer_urls") or ([standby_store["peer_url"]] if standby_store else []))
+        store_recovery = {
+            "v": 1,
+            **({"standby_peer_urls": standby_urls} if standby_urls else {}),
+            "max_lost_heads": int(sr_in.get("max_lost_heads", 2)),
+        }
 
     plan: dict[str, Any] = {
         "schema": PLAN_SCHEMA, "run_name": run, "shape": inv["shape"], "production": inv["production"],
@@ -349,10 +473,30 @@ def build_plan(inv: dict) -> dict:
         "alarms": dict(inv.get("alarms") or {}),      # webhook_url, interval_s of the watcher units (fleet/opsglue.py)
         "owner_slots": inv["owner_slots"] or (OWNER_SLOTS_PER_HOST * len(by_role["owner"])) or 4,
         "max_nodes": int(inv.get("max_nodes") or MAX_NODES_WITHOUT_SIGNED_TERMS),
+        "signed_terms": bool(inv.get("signed_terms", False)),
+        "control_relay_placement": placement,
         "trunk_homes": n_homes,
         "voters_on_one_host": inv["voters_on_one_host"], "limits": inv["limits"], "corpus": inv["corpus"],
+        "standby_store": standby_store,
+        "standby_store_count": len(standby_hosts),
+        "store_recovery": store_recovery,
+        "blackout_reentry": dict(inv.get("blackout_reentry") or {}) or None,
+        "wide_area": dict(inv.get("wide_area") or {}) or None,
+        "t_hb_max_ms": int(inv.get("t_hb_max_ms") or 0),
+        "outage_heads_resume": bool(inv.get("outage_heads_resume", False)),
+        "checkpoint_free": bool(inv.get("checkpoint_free", False)),
+        "relay_workers": int(inv.get("relay_workers") or 0),
+        "admission_tls": bool(inv.get("admission_tls", True)),
+        "admission_tls_explicit_false": bool(inv.get("admission_tls_explicit_false", False)),
+        "owner_compaction": dict(inv.get("owner_compaction") or DEFAULT_OWNER_COMPACTION),
         "mobility": bool(inv.get("mobility", False)),
         **({"relay_cert_renewal": inv["relay_cert_renewal"]} if inv.get("relay_cert_renewal") else {}),
+        **({"control_member_cert_renewal": True} if inv.get("control_member_cert_renewal") else {}),
+        **({"head_signer_replacement": True} if inv.get("head_signer_replacement") else {}),
+        **({"store_role_auth": True} if inv.get("store_role_auth") else {}),
+        **({"small_cohort_reference": inv["small_cohort_reference"]}
+           if isinstance(inv.get("small_cohort_reference"), dict) and inv["small_cohort_reference"].get("enabled")
+           else {}),
         "owner_state_per_host": inv.get("owner_state_per_host", ""),
         "private_path_nat": bool(inv.get("private_path_nat", True)),
         "service_group": "mesh", "users": sorted({f"mesh-{g}" for g in ROLE_GROUP.values()}),
@@ -381,7 +525,8 @@ def build_plan(inv: dict) -> dict:
         plan["hosts"][h["name"]] = {
             **{k: h[k] for k in ("name", "roles", "public_addr", "private_addr", "public_on_nic", "arch", "cores",
                                  "memory_gib", "data_dir", "ssh", "ssh_port", "region", "python_bin")},
-            "units": _units_of(plan, h), "firewall": [], "sysctl": _sysctl_of(h),
+            "units": _units_of(plan, h), "firewall": [],
+            "sysctl": _sysctl_of(h, owner_replicated=(inv.get("owner_state_per_host") == OWNER_STATE_REPLICATED)),
         }
         _resources(plan, plan["hosts"][h["name"]])
         plan["hosts"][h["name"]]["dirs"] = _dirs_of(plan, plan["hosts"][h["name"]])
@@ -392,15 +537,15 @@ def build_plan(inv: dict) -> dict:
     return plan
 
 
-def _sysctl_of(h: dict) -> dict:
+def _sysctl_of(h: dict, *, owner_replicated: bool = False) -> dict:
     ct = max(CONNTRACK_MAX.get(r, CONNTRACK_MAX["default"]) for r in h["roles"])
-    sc: dict[str, int | str] = {
+    sc: dict[str, Any] = {
         "net.netfilter.nf_conntrack_max": ct,
         "net.core.somaxconn": 4096,
         "fs.file-max": 2097152,
         "net.ipv4.tcp_max_syn_backlog": 8192,
     }
-    if "owner" in h["roles"]:
+    if "owner" in h["roles"] or owner_replicated and "owner" in h["roles"]:
         sc["net.core.rmem_max"] = OWNER_SOCKET_BUF_BYTES
         sc["net.core.wmem_max"] = OWNER_SOCKET_BUF_BYTES
         sc["net.ipv4.tcp_rmem"] = f"4096 87380 {OWNER_SOCKET_BUF_BYTES}"
@@ -422,10 +567,12 @@ def _sysctl_of(h: dict) -> dict:
 UNIT_TABLE = {
     # kind: (restart, restart_sec, needs)
     "voter": ("always", 2, ()),
+    "store-standby": ("always", 2, ()),
     "relay": ("always", 5, ()),
     "public-params": ("always", 3, ()),
     "admission-coordinator": ("always", 3, ()),
     "admission-signer": ("always", 3, ()),
+    "term-signer": ("always", 3, ()),
     "ownership-validator": ("always", 3, ()),
     "owner-assigner": ("always", 3, ()),
     # mobility only: the validator's vote on relay membership (a new relay key is probed and admitted by a quorum)
@@ -446,8 +593,10 @@ HOME_GUARD_EXIT = 78
 
 # the user a unit runs as: one per role group, so that a role's keys are readable by that role only
 ROLE_GROUP = {
-    "voter": "voter", "relay": "relay", "public-params": "relay", "admission-coordinator": "gateway",
-    "admission-signer": "validator", "ownership-validator": "validator", "owner-assigner": "validator",
+    "voter": "voter", "store-standby": "voter", "relay": "relay", "public-params": "relay",
+    "admission-coordinator": "gateway",
+    "admission-signer": "validator", "term-signer": "validator",
+    "ownership-validator": "validator", "owner-assigner": "validator",
     "relay-validator": "validator",
     "home": "home", "reference-worker": "home", "owner-host": "owner",
     "canon-origin": "dist", "canon-replica": "dist", "blob-mirror": "dist", "release-server": "dist",
@@ -457,7 +606,8 @@ ROLE_GROUP = {
 # 3 GiB to the corpus origin and 1.5 GiB to a replica; the rest are generous guesses that only stop one role
 # from taking the whole host. A fraction is of the host's memory. Override per kind in the inventory:
 # "limits": {"home": {"memory_gib": 48, "cpu_quota_pct": 800}}.
-MEMORY_GIB = {"voter": 8, "relay": 8, "public-params": 1, "admission-coordinator": 2, "admission-signer": 2,
+MEMORY_GIB = {"voter": 8, "store-standby": 8, "relay": 8, "public-params": 1, "admission-coordinator": 2,
+              "admission-signer": 2, "term-signer": 2,
               "ownership-validator": 4, "owner-assigner": 2, "relay-validator": 2, "home": 0.30, "reference-worker": 8, "owner-host": 0.20,
               "canon-origin": 4, "canon-replica": 4, "blob-mirror": 2, "release-server": 1, "ops-watch": 1, "relay-renew": 1}
 
@@ -513,6 +663,9 @@ def _dirs_of(plan: dict, h: dict) -> list[dict]:
         if k == "voter":
             own(f"{p['state']}/voter", "voter")
             own(f"{p['work']}/pki/etcd_voters/{arg}", "voter")
+        elif k == "store-standby":
+            own(f"{p['state']}/voter", "voter")
+            own(f"{p['state']}/standby_store", "voter")
         elif k == "relay":
             own(f"{p['work']}/volumes/relay-{arg}", "relay")
             own(f"{p['work']}/pki/relays/{arg}", "relay")
@@ -555,6 +708,15 @@ def unit_name(plan_or_run: Any, instance: str) -> str:
     return f"mesh-{run}-{instance.replace(':', '-')}.service"
 
 
+def needs_relay_validators(plan: dict) -> bool:
+    """True when validator hosts need relay-validator units and validator TLS certs."""
+    return bool(
+        plan.get("mobility")
+        or plan.get("control_member_cert_renewal")
+        or plan.get("head_signer_replacement")
+    )
+
+
 def _units_of(plan: dict, h: dict) -> list[dict]:
     """The role instances of one host, in start order within the host. ``instance`` is what the unit hands to
     ``role_exec`` (kind[:argument])."""
@@ -569,17 +731,21 @@ def _units_of(plan: dict, h: dict) -> list[dict]:
     for v in plan["voters"]:
         if v["host"] == name:
             add(f"voter:{v['index']}", "store")
+    if plan.get("standby_store") and plan["standby_store"]["host"] == name:
+        add("store-standby:0", "store")
     for d in plan["dist"]:
         if d["host"] == name and d["kind"] == "origin":
             add("canon-origin", "dist")
     for v in plan["validators"]:
         if v["host"] == name:
             add(f"admission-signer:{v['id']}", "validators")
+            if plan.get("signed_terms"):
+                add(f"term-signer:{v['id']}", "validators")
             # a validator that was rotated in runs its ownership validator and its owner map assigner too: both follow
             # the signed validator chain since an internal lane (31a9f1d76). Its relay membership validator stays out.
             add(f"ownership-validator:{v['id']}", "validators")
             add(f"owner-assigner:{v['id']}", "owners")
-            if plan.get("mobility") and not v.get("rotated_in"):
+            if needs_relay_validators(plan) and (not v.get("rotated_in") or plan.get("head_signer_replacement")):
                 add(f"relay-validator:{v['id']}", "validators")
     for r in plan["relays"]:
         if r["host"] == name:
@@ -601,11 +767,12 @@ def _units_of(plan: dict, h: dict) -> list[dict]:
     for o in plan["owners"]:
         if o["host"] == name:
             add(f"owner-host:{o['index']}", "owners")
-    if plan.get("relay_cert_renewal"):
-        # the relays of the ceremony that are control members (the first ones, one a control store voter) have no
-        # renewal in this tree: no unit for them (`fleetctl renew role-cert --stage` names each)
+    if plan.get("relay_cert_renewal") or plan.get("control_member_cert_renewal"):
+        cm_renew = bool(plan.get("control_member_cert_renewal"))
+        ord_renew = bool(plan.get("relay_cert_renewal"))
         for r in plan["relays"]:
-            if r["host"] == name and (r.get("runtime") or r["index"] >= len(plan["voters"])):
+            is_voter_relay = not r.get("runtime") and r["index"] < len(plan["voters"])
+            if r["host"] == name and ((cm_renew and is_voter_relay) or (ord_renew and not is_voter_relay)):
                 add(f"relay-renew:{r['index']}", "watch")
     if out:
         add("ops-watch", "watch")       # last: it watches what the units above write
@@ -725,7 +892,7 @@ def _trusted_sources(plan: dict, roles: tuple[str, ...]) -> list[str]:
     return sorted(out)
 
 
-ALL_TRUSTED = ("voter", "validator", "relay", "gateway", "home", "owner", "dist", "corpus-origin", "ceremony")
+ALL_TRUSTED = ("voter", "store-standby", "validator", "relay", "gateway", "home", "owner", "dist", "corpus-origin", "ceremony")
 
 
 OWNER_STATE_REPLICATED = "replicated"
@@ -745,18 +912,29 @@ def firewall_rules(plan: dict, host: str) -> list[dict]:
     for v in plan["voters"]:
         if v["host"] == host:
             allow(v["client_port"], _trusted_sources(plan, ALL_TRUSTED), "control store clients: trusted hosts only")
-            allow(v["peer_port"], _trusted_sources(plan, ("voter",)), "control store peers: voters only")
+            allow(v["peer_port"], _trusted_sources(plan, ("voter", "store-standby")), "control store peers: voters and standby only")
+    st = plan.get("standby_store")
+    if st and st["host"] == host:
+        allow(st["client_port"], _trusted_sources(plan, ALL_TRUSTED), "standby store client: trusted hosts only")
+        allow(st["peer_port"], _trusted_sources(plan, ("voter", "store-standby")), "standby store peer: voters only")
+        # Ready to take over the three voters' ports if the voters' host is lost and restored onto this host
+        for v in plan["voters"]:
+            allow(v["client_port"], _trusted_sources(plan, ALL_TRUSTED), "restored control store clients (standby failover host)")
+            allow(v["peer_port"], _trusted_sources(plan, ("voter", "store-standby")), "restored control store peers (standby failover host)")
     for v in plan["validators"]:
         if v["host"] == host:
             allow(P["admission_signer"], _trusted_sources(plan, ("gateway",)), "admission signer: the coordinator only")
-            if plan.get("mobility") and v.get("rotated_in"):
+            if plan.get("signed_terms"):
+                allow(P["term_signer"], _trusted_sources(plan, ("home", "validator", "ceremony")),
+                      "trunk term signer: homes, validators and ceremony host only")
+            if needs_relay_validators(plan) and v.get("rotated_in") and not plan.get("head_signer_replacement"):
                 allow(P["admission_signer"], _trusted_sources(plan, ("ceremony",)),
                       "admission signer: the operator's rotation step (ceremony host)")
-            elif plan.get("mobility"):
-                # the operator's commands run on the ceremony host: a validator rotation asks every admission signer
-                # for its signature, a relay admission asks every relay membership validator for its vote
+            elif needs_relay_validators(plan):
+                # the operator's commands run on the ceremony host: a validator rotation / head-signer order asks every
+                # admission signer for its signature, a relay admission or renewal asks every relay membership validator
                 allow(P["admission_signer"], _trusted_sources(plan, ("ceremony",)),
-                      "admission signer: the operator's rotation step (ceremony host)")
+                      "admission signer: the operator's rotation/order step (ceremony host)")
                 allow(P["relay_validator"], _trusted_sources(plan, ("relay", "ceremony")),
                       "relay membership validator: relays and the operator's commands (ceremony host)")
     for r in plan["relays"]:
@@ -872,6 +1050,18 @@ def dial_edges(plan: dict) -> list[tuple[str, str, int, str]]:
         for w in plan["voters"]:
             if w["host"] != v["host"]:
                 edges.append((w["host"], v["host"], v["peer_port"], "control store peer"))
+        st = plan.get("standby_store")
+        if st and st["host"] != v["host"]:
+            edges.append((st["host"], v["host"], v["peer_port"], "standby store peer to voter"))
+            edges.append((v["host"], st["host"], st["peer_port"], "voter peer to standby store"))
+    if plan.get("signed_terms"):
+        for v in plan["validators"]:
+            for hm_host in sorted({hm["host"] for hm in plan["homes"]}):
+                if hm_host != v["host"]:
+                    edges.append((hm_host, v["host"], P["term_signer"], "home to term signer"))
+            for ov in plan["validators"]:
+                if ov["host"] != v["host"]:
+                    edges.append((ov["host"], v["host"], P["term_signer"], "validator to term signer"))
     for r in plan["relays"]:
         for n in trusted:
             if n != r["host"]:
@@ -883,12 +1073,17 @@ def dial_edges(plan: dict) -> list[tuple[str, str, int, str]]:
         for v in plan["validators"]:
             if v["host"] != g["host"]:
                 edges.append((g["host"], v["host"], P["admission_signer"], "coordinator to signer"))
-    if plan.get("mobility") and plan.get("ceremony"):
+    if needs_relay_validators(plan) and plan.get("ceremony"):
         for v in plan["validators"]:
-            if v["host"] != plan["ceremony"] and not v.get("rotated_in"):
-                edges.append((plan["ceremony"], v["host"], P["relay_validator"], "operator's relay admission to the validator"))
+            if v["host"] != plan["ceremony"] and (not v.get("rotated_in") or plan.get("head_signer_replacement")):
+                edges.append((plan["ceremony"], v["host"], P["relay_validator"], "operator's relay admission/renewal to the validator"))
             if v["host"] != plan["ceremony"]:
-                edges.append((plan["ceremony"], v["host"], P["admission_signer"], "operator's rotation step to the signer"))
+                edges.append((plan["ceremony"], v["host"], P["admission_signer"], "operator's rotation/order step to the signer"))
+        if plan.get("control_member_cert_renewal") or plan.get("relay_cert_renewal"):
+            for r_host in sorted({r["host"] for r in plan["relays"]}):
+                for v in plan["validators"]:
+                    if r_host != v["host"] and (not v.get("rotated_in") or plan.get("head_signer_replacement")):
+                        edges.append((r_host, v["host"], P["relay_validator"], "relay renewal timer to relay membership validator"))
     origin = [d for d in plan["dist"] if d["kind"] == "origin"]
     for d in plan["dist"]:
         if d["kind"] == "replica" and origin and origin[0]["host"] != d["host"]:
@@ -997,6 +1192,29 @@ def check_plan(plan: dict, *, repo: Path | None = None) -> list[str]:
         h = H[v["host"]]
         if not h["private_addr"] or not is_private(plan, h["private_addr"]):
             refuse("VOTER_NOT_PRIVATE", f"voter host {v['host']} has no address inside private_cidrs {plan['private_cidrs']}")
+        if plan.get("store_recovery") and not v.get("hostname"):
+            refuse("VOTER_ADDRESS_NOT_NAME", f"voter {v['name']} on {v['host']} uses a bare IP ({v['client_url']}) instead of a "
+                   "repointable DNS/hosts name (voter_hostnames): store_recovery requires names that can be repointed to the "
+                   "standby host on restore (design ruling 3)")
+    if int(plan.get("standby_store_count") or 0) > 1:
+        refuse("STANDBY_STORE_COUNT", f"{plan['standby_store_count']} hosts hold role store-standby; etcd allows at most one non-voting standby member")
+    st = plan.get("standby_store")
+    if st:
+        sh = H[st["host"]]
+        if not sh["private_addr"] or not is_private(plan, sh["private_addr"]):
+            refuse("STANDBY_NOT_PRIVATE", f"standby store host {st['host']} has no address inside private_cidrs {plan['private_cidrs']}")
+        if plan.get("voters_on_one_host") and st["host"] in vhosts:
+            refuse("STANDBY_ON_VOTER_HOST", f"standby store member is on {st['host']}, the same host as the control store voters: "
+                   "place the standby store member on a SECOND host (design ruling 3)")
+    if plan.get("voters_on_one_host") and plan.get("store_recovery") and len({r["host"] for r in plan["relays"]}) >= 3:
+        ctrl_hosts = {r["host"] for r in plan["relays"][:max(1, nv)]}
+        if ctrl_hosts <= vhosts:
+            refuse("CONTROL_RELAYS_ON_VOTER_HOST", f"all {nv} control relays are on the voters' host ({sorted(vhosts)}): "
+                   "if that host dies, restoring the store leaves nobody able to sign a head. Set control_relay_placement='stripe' "
+                   "(design ruling 3)")
+    if plan.get("mobility") and (plan.get("admission_tls_explicit_false") or (prod and not plan.get("admission_tls"))):
+        refuse("HTTP_SIGNER_UNDER_ROTATION", "admission_tls=false with mobility=true plans plain HTTP admission signers under "
+               "validator rotation; set admission_tls=true so signers and validator-rotate use run-CA mTLS (https://)")
     n_val, q = len(plan["validators"]), int(plan["validator_quorum"])
     if n_val < req["min_validators"]:
         refuse("VALIDATOR_COUNT", f"{n_val} validators; production needs at least {req['min_validators']}")
@@ -1111,6 +1329,38 @@ def check_plan(plan: dict, *, repo: Path | None = None) -> list[str]:
                        f"table holds PROOF-ONLY ({what}). A production fleet cannot replace a lost {role} until the ruling "
                        "changes: set mobility=false (the default of a production run) and keep the lost role's keys in the "
                        "operator's backup")
+    sc = plan.get("small_cohort_reference")
+    if isinstance(sc, dict) and sc.get("enabled"):
+        mc = int(sc.get("max_cohort", 0))
+        min_cos = int(sc.get("min_cosine_ppm", 0))
+        tmo = int(sc.get("timeout_ms", 0))
+        if not (1 <= mc <= 64):
+            refuse("SMALL_COHORT_REF_BOUNDS", f"small_cohort_reference.max_cohort={mc} must be in 1..64")
+        if not (-1_000_000 <= min_cos <= 1_000_000):
+            refuse("SMALL_COHORT_REF_BOUNDS", f"small_cohort_reference.min_cosine_ppm={min_cos} must be in -1000000..1000000")
+        if not (500 <= tmo <= 120_000):
+            refuse("SMALL_COHORT_REF_BOUNDS", f"small_cohort_reference.timeout_ms={tmo} must be in 500..120000")
+        ref_be = str((plan.get("python") or {}).get("reference_backend") or "")
+        if prod and ref_be != "native_cpu":
+            refuse("REFERENCE_BACKEND_NOT_LIVE",
+                   f"small_cohort_reference is enabled in a production plan but python.reference_backend={ref_be!r} "
+                   "(must be 'native_cpu' so the reference worker executes real learner arithmetic instead of failing open)")
+        if prod and repo is not None:
+            try:
+                import sys
+                if str(repo) not in sys.path:
+                    sys.path.insert(0, str(repo))
+                from mesh.control import production_policy as _PP  # noqa: PLC0415
+                for k in (
+                    "update_guards.spot_data_span",
+                    "update_guards.small_cohort_reference_max_cohort",
+                    "update_guards.small_cohort_reference_min_cosine_ppm",
+                    "update_guards.small_cohort_reference_timeout_ms",
+                ):
+                    if _PP.classify_key(k).policy_class == _PP.PolicyClass.PROOF_ONLY:
+                        refuse("SMALL_COHORT_REF_PROOF_ONLY", f"{k} is PROOF-ONLY in this tree")
+            except Exception:  # noqa: BLE001
+                pass
     keys = plan["operator_keys"]
     if not _pub_key_ok(keys.get("revocation_operator_pub")):
         refuse("MISSING_REVOCATION_OPERATOR_KEY", "operator_keys.revocation_operator_pub: 64 hex characters or a .pub file "
@@ -1129,13 +1379,14 @@ def signed_terms_refusal(plan: dict, max_nodes: int) -> str:
     missing here."""
     if not bool(plan.get("production")) or int(max_nodes) <= MAX_NODES_WITHOUT_SIGNED_TERMS:
         return ""
+    if plan.get("signed_terms"):
+        return ""
     return (f"REFUSED_SIGNED_TERMS_NOT_PLANNED: an admission cap of {int(max_nodes)} (max_nodes) on a production run "
             f"needs legacy_trunk_home.signed_terms (REQUIRED when open_admission.max_nodes > "
             f"{MAX_NODES_WITHOUT_SIGNED_TERMS}), and a run that seals it needs a term-signer unit beside every "
-            "validator, started before the trunk homes, with its record file written once at genesis. This kit "
-            "plans no term-signer unit and its ceremony does not seal the key: `finalize --production` would "
-            f"refuse this run. Plan at most {MAX_NODES_WITHOUT_SIGNED_TERMS} nodes (the internal stage), or start "
-            "the term authority by the production document (RUN_PRODUCTION_SHAPE.md section 6.6)")
+            "validator, started before the trunk homes, with its record file written once at genesis. Set "
+            "signed_terms=true in the inventory (the kit then plans a term-signer unit on each validator host) "
+            f"or plan at most {MAX_NODES_WITHOUT_SIGNED_TERMS} nodes (the internal stage)")
 
 
 def listening_ports(plan: dict) -> dict[str, dict[int, bool]]:
@@ -1144,9 +1395,14 @@ def listening_ports(plan: dict) -> dict[str, dict[int, bool]]:
     out: dict[str, dict[int, bool]] = {n: {} for n in plan["hosts"]}
     for v in plan["voters"]:
         out[v["host"]].update({v["client_port"]: False, v["peer_port"]: False})
+    st = plan.get("standby_store")
+    if st:
+        out[st["host"]].update({st["client_port"]: False, st["peer_port"]: False})
     for v in plan["validators"]:
         out[v["host"]].update({P["admission_signer"]: False})
-        if plan.get("mobility") and not v.get("rotated_in"):
+        if plan.get("signed_terms"):
+            out[v["host"]].update({P["term_signer"]: False})
+        if needs_relay_validators(plan) and (not v.get("rotated_in") or plan.get("head_signer_replacement")):
             out[v["host"]].update({P["relay_validator"]: False})
     for r in plan["relays"]:
         out[r["host"]].update({r["backbone_port"]: True, r["discovery_port"]: True})
@@ -1203,6 +1459,6 @@ OWNER_STATE_WARNING = ("OWNER_STATE_PER_HOST_ACCEPTED: every owner host keeps it
 def plan_warnings(plan: dict) -> list[str]:
     """What the plan is allowed to do and the operator must know (printed by `plan`, `plan --explain` and `status`)."""
     out = []
-    if len(plan["owners"]) > 1 and not plan["paths"].get("owner_state_shared"):
+    if len(plan["owners"]) > 1 and not plan["paths"].get("owner_state_shared") and plan.get("owner_state_per_host") != "replicated":
         out.append(OWNER_STATE_WARNING)
     return out

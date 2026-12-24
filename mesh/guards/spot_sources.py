@@ -236,11 +236,13 @@ class PubFollower:
         return got[1] if got is not None else None
 
     def last_accepted_base(self, node_id: int, incarnation: int, fragment_id: int, below_version: int) -> int | None:
-        """The base version of the node's last accepted offer on the fragment among the records followed whose
-        base is below `below_version` (an offer accepted in record w was built on base w - 1)."""
+        """The base version of the admitted identity's last accepted offer on the fragment among the
+        records followed whose base is below `below_version` (an offer accepted in record w was built
+        on base w - 1). Follows `node_id` (admitted identity) across ALL incarnations so a
+        checkpoint-free restart as a fresh incarnation cannot escape an owed audit window."""
         best = None
-        for v, n, i in self.accepted.get(int(fragment_id), ()):
-            if n == int(node_id) and i == int(incarnation) and v - 1 < int(below_version):
+        for v, n, _i in self.accepted.get(int(fragment_id), ()):
+            if n == int(node_id) and v - 1 < int(below_version):
                 best = v - 1 if best is None else max(best, v - 1)
         return best
 

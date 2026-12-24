@@ -1,65 +1,65 @@
 {
  "limits": [
-  "One learner, one machine class, 527 steps, learning rate up to 1.3e-4: the values at the schedule's top learning rate are the recorded norms scaled by the ratio of learning rates (the records show norm / lr constant from step 100 on).",
-  "The spread between different machines is not measured.",
-  "The router class is not recalibrated: its 16 rounds were all accepted and its displacement norm is not in the offer header.",
-  "The expert prior is not measured: the run folded no expert evidence."
+  "One machine class (DGX Spark GB10), one learner per run, 1,152 settled offers across a hardware run (527 steps, lr up to 1.32e-4) and a hardware run (1,236 steps, lr up to 3.01e-4): values at the schedule's top learning rate (6e-4) are the recorded norms scaled by the ratio of learning rates.",
+  "The spread between different machine classes is not measured.",
+  "The router class is not recalibrated: its displacement norm is not in the offer header.",
+  "The expert prior is not measured on hardware."
  ],
  "margins": {
   "avg": {
-   "clip_bound": 30.0,
-   "largest_recorded_at_top_lr": 34.40399175101264,
-   "prior": 10.0,
-   "reject_bound": 100.0,
-   "reject_bound_over_largest": 2.9066394598544405,
-   "share_of_recorded_above_the_clip_bound_at_top_lr": 0.08598726114649681
+   "clip_bound": 25.02207,
+   "largest_recorded_at_top_lr": 35.5138756657423,
+   "prior": 8.34069,
+   "reject_bound": 83.4069,
+   "reject_bound_over_largest": 2.3485721689468178,
+   "share_of_recorded_above_the_clip_bound_at_top_lr": 0.109375
   },
   "rda": {
-   "clip_bound": 19.88808,
-   "largest_recorded_at_top_lr": 8.601479404443772,
-   "prior": 6.62936,
-   "reject_bound": 66.2936,
-   "reject_bound_over_largest": 7.707232312356734,
+   "clip_bound": 21.52638,
+   "largest_recorded_at_top_lr": 9.295151992128591,
+   "prior": 7.17546,
+   "reject_bound": 71.7546,
+   "reject_bound_over_largest": 7.719572532085963,
    "share_of_recorded_above_the_clip_bound_at_top_lr": 0.0
   }
  },
  "measured": {
   "norm_at_the_schedule_top_lr": {
    "avg_sent": {
-    "max": 34.40399175101264,
-    "median": 21.48837944686866,
-    "p99": 32.73983634909355
+    "max": 35.5138756657423,
+    "median": 8.340689573691286,
+    "p99": 33.323146257956424
    },
    "rda_g": {
-    "max": 8.601479404443772,
-    "median": 6.629359584731193,
-    "p99": 8.510354151494825
+    "max": 9.295151992128591,
+    "median": 7.175459525929943,
+    "p99": 8.954531640300008
    }
   },
   "norm_over_lr": {
    "avg_sent": {
-    "max": 57339.98625168774,
-    "median": 35813.965744781104,
-    "p5": 20569.67380472556,
-    "p99": 54566.39391515592
+    "max": 59189.79277623717,
+    "median": 13901.149289485478,
+    "p5": 7124.455786354854,
+    "p99": 55538.57709659404
    },
    "rda_g": {
-    "max": 14335.799007406287,
-    "median": 11048.932641218656,
-    "p5": 5456.57623778772,
-    "p99": 14183.92358582471
+    "max": 15491.919986880988,
+    "median": 11959.09920988324,
+    "p5": 6213.658494262832,
+    "p99": 14924.219400500015
    }
   },
-  "rda_e_norm_max_recorded": 9.873002562531925,
+  "rda_e_norm_max_recorded": 20.858992671677367,
   "rda_e_over_g_steps_100_and_later": {
-   "max": 6.952267651187212,
-   "median": 2.9605188297058955
+   "max": 19.82436900674361,
+   "median": 3.124475782675363
   },
   "schedule_top_lr": 0.0006,
   "steps_between_consecutive_offers_of_a_fragment": {
-   "median": 25,
-   "p10": 12,
-   "p90": 43
+   "median": 26.0,
+   "p10": 14,
+   "p90": 42
   },
   "steps_claimed_by_offers": [
    1,
@@ -81,29 +81,30 @@
  "rules": {
   "norm_prior_avg_ppm": "the smaller of (the median sent norm of the recorded offers scaled to the schedule's top learning rate) and (the top of the reviewed production range, 10.0). Margin: reject bound 10 x prior against the largest recorded norm at the top learning rate; clip bound 3 x prior.",
   "norm_prior_rda_ppm": "the median screened rda norm (0.740 x the signed g_norm) of the recorded offers scaled to the schedule's top learning rate (inside the reviewed range). Margin as for avg.",
-  "physical_inner_lr_ppm": "the highest learning rate of the shape's sealed schedule (rung_lrs and group_peak_lrs). The run sealed 300 against a schedule whose first rung is 600.",
+  "physical_inner_lr_ppm": "the highest learning rate of the shape's sealed schedule (rung_lrs and group_peak_lrs).",
   "physical_window_steps": "the learner's fragment period H (= the number of fragments): the median distance between two offers of one fragment is in `measured`, the steps an offer claims are those of one grant."
  },
+ "scope": "reviewed",
  "shape": "fine3_p20_e96_k10_f7168",
- "scope": "provisional",
  "sign_off": {
-  "derived_by": "an internal lane",
-  "reviewed_by": "coordinator, provisional, 2026-12-19: launch shape from one run of 51 steps and one learner; small shape from 17 offers of 2 learners"
+  "derived_by": "an internal lane (combined a hardware run + a hardware run offers, an unpublished measurement)",
+  "reviewed_by": "coordinator / integration shift an internal lane, 2026-12-21, per design ruling item 1: 1,152 settled offers across a hardware run and a hardware run (15 h soak, 1,236 steps), 0 norm refusals, 0 clips"
  },
  "source": {
-  "derived_at_commit": "24f4b531e9339225300eba1d653303b35343a17a",
+  "derived_at_commit": "c939a2fb151d899909c4e577afae84bc44466eee",
   "lr_recorded": [
-   1.0506570422030774e-06,
-   0.00013217273242298148
+   9.117600135445765e-07,
+   0.00030121771767371896
   ],
-  "offers_recorded": 450,
-  "offers_used_steps_100_and_later": 314,
+  "offers_in_the_records": 1459,
+  "offers_recorded": 1385,
+  "offers_used_steps_100_and_later": 1152,
   "records": "an unpublished measurement",
-  "run": "a hardware run (two DGX Sparks, one learner, production mode, 2026-12-18T18:59Z to 2026-12-19T02:38Z)"
+  "run": "a hardware run + a hardware run (two DGX Sparks, production mode, 2026-12-18 to 2026-12-20)"
  },
  "update_guards": {
-  "norm_prior_avg_ppm": 10000000,
-  "norm_prior_rda_ppm": 6629360,
+  "norm_prior_avg_ppm": 8340690,
+  "norm_prior_rda_ppm": 7175460,
   "physical_inner_lr_ppm": 600,
   "physical_window_steps": 24
  },

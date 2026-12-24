@@ -5,7 +5,7 @@ deterministic batches given (round, batch_index) coordinates. This
 ensures all workers in a distributed ES run see the same data per round.
 
 Format: raw binary file of token IDs, loadable via np.memmap.
-Supports uint16 (GPT-2, vocab < 65536) and uint32 (Llama 3, vocab up to 128K+).
+Supports uint16 (vocab < 65536) and uint32 (vocab up to 128K+).
 """
 
 from __future__ import annotations

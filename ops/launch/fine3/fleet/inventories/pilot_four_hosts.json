@@ -1,0 +1,186 @@
+{
+ "schema": "fine3-fleet-inventory:1",
+ "run_name": "fine3-pilot-internal",
+ "shape": "fine3_p20_e96_k10_f7168",
+ "production": true,
+ "private_cidrs": [
+  "10.0.0.0/16"
+ ],
+ "mgmt_cidrs": [
+  "198.51.100.7/32"
+ ],
+ "validator_quorum": 2,
+ "max_nodes": 16,
+ "signed_terms": true,
+ "trunk_homes": 24,
+ "owner_slots": 32,
+ "voters_on_one_host": true,
+ "control_relay_placement": "stripe",
+ "voter_hostnames": [
+  "voter-0.mesh.internal",
+  "voter-1.mesh.internal",
+  "voter-2.mesh.internal"
+ ],
+ "standby_hostname": "standby-store.mesh.internal",
+ "store_recovery": {
+  "max_lost_heads": 2
+ },
+ "blackout_reentry": {
+  "v": 1,
+  "max_outage_s": 600,
+  "max_per_day": 4
+ },
+ "wide_area": {
+  "v": 1,
+  "connect_deadline_ms": 5000,
+  "keepalive_s": 25
+ },
+ "t_hb_max_ms": 45000,
+ "outage_heads_resume": true,
+ "checkpoint_free": true,
+ "store_role_auth": true,
+ "control_member_cert_renewal": true,
+ "head_signer_replacement": true,
+ "small_cohort_reference": {
+  "enabled": true,
+  "max_cohort": 10,
+  "min_cosine_ppm": 100000,
+  "timeout_ms": 120000,
+  "workers": 2,
+  "threads": 2,
+  "max_replay_steps": 0
+ },
+ "relay_workers": 2,
+ "admission_tls": true,
+ "owner_state_per_host": "replicated",
+ "owner_compaction": {
+  "bank_memory": "mapped",
+  "replica_compactors": 2,
+  "replica_compact_records": 32,
+  "replica_compact_nice": 10,
+  "degraded_compactors": 1,
+  "degraded_compact_records": 64,
+  "degraded_compact_nice": 15
+ },
+ "corpus": {
+  "replica_cache_gib": 2048,
+  "hot_window_blocks": 0
+ },
+ "operator_keys": {
+  "revocation_operator_pub": "<64 hex characters, or path to vault revocation_operator.pub>",
+  "halt_resume_operator_pub": "<64 hex characters, or path to vault halt_resume_operator.pub>"
+ },
+ "python": {
+  "mode": "uv",
+  "reference_backend": "native_cpu"
+ },
+ "hosts": [
+  {
+   "name": "hosta",
+   "roles": [
+    "voter",
+    "relay",
+    "home",
+    "owner",
+    "dist"
+   ],
+   "public_addr": "203.0.113.10",
+   "private_addr": "10.0.140.2",
+   "public_on_nic": false,
+   "region": "asia-northeast1",
+   "arch": "x86_64",
+   "cores": 32,
+   "memory_gib": 125,
+   "data_dir": "/mnt/data/mesh",
+   "ssh": "ubuntu@203.0.113.10",
+   "relay_slots": 4,
+   "home_slots": 6,
+   "voter_slots": 3
+  },
+  {
+   "name": "hostd",
+   "roles": [
+    "store-standby",
+    "relay",
+    "validator",
+    "home",
+    "owner",
+    "dist"
+   ],
+   "public_addr": "203.0.113.13",
+   "private_addr": "10.0.143.2",
+   "public_on_nic": false,
+   "region": "asia-east2",
+   "arch": "x86_64",
+   "cores": 32,
+   "memory_gib": 125,
+   "data_dir": "/mnt/data/mesh",
+   "ssh": "ubuntu@203.0.113.13",
+   "relay_slots": 4,
+   "home_slots": 6,
+   "validator_id": "val-00"
+  },
+  {
+   "name": "hostc",
+   "roles": [
+    "ceremony",
+    "relay",
+    "validator",
+    "home",
+    "owner",
+    "dist"
+   ],
+   "public_addr": "203.0.113.12",
+   "private_addr": "10.0.142.2",
+   "public_on_nic": false,
+   "region": "us-west1",
+   "arch": "x86_64",
+   "cores": 32,
+   "memory_gib": 125,
+   "data_dir": "/mnt/data/mesh",
+   "ssh": "ubuntu@203.0.113.12",
+   "relay_slots": 4,
+   "home_slots": 6,
+   "validator_id": "val-01"
+  },
+  {
+   "name": "hostb",
+   "roles": [
+    "gateway",
+    "relay",
+    "validator",
+    "home",
+    "owner",
+    "dist"
+   ],
+   "public_addr": "203.0.113.11",
+   "private_addr": "10.0.141.2",
+   "public_on_nic": false,
+   "region": "europe-north1",
+   "arch": "x86_64",
+   "cores": 32,
+   "memory_gib": 125,
+   "data_dir": "/mnt/data/mesh",
+   "ssh": "ubuntu@203.0.113.11",
+   "relay_slots": 4,
+   "home_slots": 6,
+   "validator_id": "val-02"
+  },
+  {
+   "name": "corpus",
+   "roles": [
+    "corpus-origin"
+   ],
+   "public_addr": "203.0.113.90",
+   "private_addr": "10.0.144.2",
+   "public_on_nic": false,
+   "region": "origin",
+   "arch": "x86_64",
+   "cores": 16,
+   "memory_gib": 64,
+   "data_dir": "/data/mesh",
+   "ssh": "ubuntu@203.0.113.90"
+  }
+ ],
+ "notes": "Replace the example addresses, management network, SSH targets and public keys before preflight. All three voters share one host."
+}

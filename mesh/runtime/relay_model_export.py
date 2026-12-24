@@ -378,13 +378,25 @@ def export_model(*, pack_dir, output, layouts, coverage, indexer_bundle=None, ro
                 raw_logit_scale.append(float(t.detach().float().reshape(-1)[0]))
 
     try:
+        idx_prefixes = list((coverage.get('inference_policy') or {}).get('indexer_prefixes') or ())
+        expected_idx_factors = {f'{prefix}.{f}.weight' for prefix in idx_prefixes for f in _FACTOR_NAMES}
+        trunk_indexer_values = {}
         for values, provenance in iter_trunk_groups(manifest, layouts, coverage, source_bytes):
+            if indexer_bundle is None and expected_idx_factors:
+                for k, v in values.items():
+                    if k in expected_idx_factors:
+                        trunk_indexer_values[k] = v.clone()
             write_group(values, provenance)
         if indexer_bundle is not None:
             header, values = unpack_bundle(indexer_bundle)
             bundle_header, bundle_values = header, values
             write_group(values, dict(lane='indexer', version=header['step'], term=header['term'],
                                     bundle_sha256=hashlib.sha256(indexer_bundle).hexdigest()))
+        elif expected_idx_factors and set(trunk_indexer_values) == expected_idx_factors:
+            # Fine3 runs carry indexer weights inside the published trunk fragments
+            # rather than a separate FAA indexer bundle.
+            bundle_header = {'step': 0, 'term': 0}
+            bundle_values = trunk_indexer_values
         if router_bundle is not None:
             # HOTPATCH 2026-09-18 relay_b: router lane (FAA-owned gate weights bf16 + fp32 expert bias)
             from mesh.runtime import router_faa as _router_core

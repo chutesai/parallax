@@ -1,6 +1,6 @@
 """Failing-first tests for Item 1: deferred evidence ACK correctness.
 
-Covers BOTH defects found in REVIEW_expert3_1k_20261215.md Finding 4:
+Covers BOTH defects:
   1. Permanent stall on rejected, non-owned, or superseded evidence rows:
      one evidence row for a key the owner never publishes (or a row rejected by
      receive_evidence) must NOT pin ack_through at 0 while owned keys fold.

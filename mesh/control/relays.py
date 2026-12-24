@@ -245,6 +245,7 @@ class Registry:
         verify_finish: Callable,
         replay_window=256,
         supported_run_versions=(1,),
+        eligibility_updater: Callable | None = None,
     ):
         self.store, self.p, self.binding, self.leader = (
             store,
@@ -256,6 +257,7 @@ class Registry:
         self.verify_admission, self.verify_finish = verify_admission, verify_finish
         self.replay_window = replay_window
         self.supported_run_versions = S.supported_versions(supported_run_versions)
+        self.eligibility_updater = eligibility_updater
 
     def _effect(self, peer, q, payload, change, *, extra_puts=()):
         key = S.rest("relay", peer.hex())
@@ -263,6 +265,13 @@ class Registry:
         scope = "relay." + peer.hex()
         replay = S.rest("replay", "index", scope)
         fence = S.rest("fence", "relay", peer.hex())
+        elig_key = "relay-eligibility/" + peer.hex()
+        elig_cursor_key = "source/relay-eligibility/" + peer.hex()
+        read_suffixes = ["policy", key, index, "operator-policy", replay, fence,
+                         S.rest("relay-auth", peer), S.rest("relay-sess", peer)]
+        if self.eligibility_updater is not None:
+            read_suffixes.extend([elig_key, elig_cursor_key])
+        read_set = set(read_suffixes)
 
         def build(r):
             tx = (
@@ -303,6 +312,13 @@ class Registry:
                     # T-48.U consumes the gone predecessor's fence in the
                     # same CAS that activates its newly authorized term.
                     tx.delete(fence)
+                if self.eligibility_updater is not None:
+                    for elig_suffix, elig_raw in self.eligibility_updater(
+                        r, updated, auth, r.get(ak).lease, extra_puts
+                    ):
+                        if elig_suffix in read_set:
+                            tx.row(elig_suffix, r.get(elig_suffix))
+                        tx.put(elig_suffix, elig_raw)
             records, _ = _rows(self.store, self.p, revision=r.revision)
             entries = cbor.sorted_iarray(
                 [v for v in records if v["peer_id"] != peer and v["status"] == "active"]
@@ -341,8 +357,7 @@ class Registry:
             self.p,
             q=q,
             phash=T.payload_hash(payload),
-            read_suffixes=["policy", key, index, "operator-policy", replay, fence,
-                           S.rest("relay-auth", peer), S.rest("relay-sess", peer)],
+            read_suffixes=read_suffixes,
             build=build,
         )
 

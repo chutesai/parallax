@@ -282,8 +282,14 @@ def supervisor_service(ctx, result):
         participant_id=result.participant_id, incarnation=result.incarnation,
         timeout_s=ro['limits']['rpc_query_deadline_ms']/1000, cancel=ctx.cancel, blob_get=blob,
         open_admission_reader=open_admission_reader)
+    from mesh.control import trunk_authority as _ta_fp
     from mesh.participant import local_options as _local_options
-    _local_options.apply_blob_sources(reads, ctx.volume)
+    _default_pub_cache = (
+        Path(ctx.volume) / 'published_blob_cache'
+        if _ta_fp.is_checkpoint_free(ro)
+        else None
+    )
+    _local_options.apply_blob_sources(reads, ctx.volume, default_cache_dir=_default_pub_cache)
     if ro['v'] == 2:
         from mesh.participant.relay_reads import ParticipantRelayReads
         relay_reads = ParticipantRelayReads(reads,session.pool,session.poller.signer,

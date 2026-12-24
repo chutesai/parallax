@@ -79,7 +79,7 @@ def find_etcd_bin() -> Path:
     if env_bin and Path(env_bin).is_file():
         return Path(env_bin)
     candidates = [
-        Path("/data/parallax/s56_scale/bin/etcd"),
+        Path("/data/parallax/bin/etcd"),
         REPO_ROOT.parent.parent / "_tools" / "etcd" / "etcd-v3.5.17-darwin-arm64" / "etcd",
         REPO_ROOT.parent.parent / "_tools" / "etcd" / "etcd",
         Path("/opt/parallax/mesh/_tools/etcd/etcd-v3.5.17-darwin-arm64/etcd"),
@@ -100,7 +100,7 @@ def find_pxp2p_bin() -> Path:
     if env_bin and Path(env_bin).is_file():
         return Path(env_bin)
     candidates = [
-        Path("/data/parallax/s56_scale/bin/pxp2p"),
+        Path("/data/parallax/bin/pxp2p"),
         REPO_ROOT / "pxp2p" / "target" / "release" / "pxp2p",
         REPO_ROOT / "pxp2p" / "target" / "debug" / "pxp2p",
         Path("/opt/parallax/mesh/pxp2p/target/release/pxp2p"),

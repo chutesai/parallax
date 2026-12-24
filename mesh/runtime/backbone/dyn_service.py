@@ -394,7 +394,7 @@ class DynDispatcher:
         if max_body < 0 or not callable(handler):
             raise ValueError('invalid handler or body limit')
         if allow_incarnation_zero and (service, method) != ('DynJoin', 'Join'):
-            raise ValueError('G21: incarnation zero is reserved for Join')
+            raise ValueError('incarnation zero is reserved for Join')
         key = service, method
         if key in self._handlers:
             raise ValueError(f'duplicate dyn registration: {key}')

@@ -50,11 +50,14 @@ UNKNOWN = "unknown"
 
 
 # ------------------------------------------------------------------------------------------- scripts
-def probe_script(*, data_dir: str, firewall_file: str, units_dir: str, run_name: str) -> str:
+def probe_script(*, data_dir: str, firewall_file: str, units_dir: str, run_name: str,
+                 resolve_names: list[str] | None = None) -> str:
     """Everything read on one host, in one script. It only reads: no file, directory, rule or process is
     made. A program that is not there gives ``unknown``, never an error."""
+    names_str = " ".join(str(n) for n in (resolve_names or []) if n)
     head = [f"DATA_DIR={shlex.quote(data_dir)}", f"FW={shlex.quote(firewall_file)}",
-            f"UNITS={shlex.quote(units_dir)}", f"RUN={shlex.quote(run_name)}"]
+            f"UNITS={shlex.quote(units_dir)}", f"RUN={shlex.quote(run_name)}",
+            f"RESOLVE_NAMES={shlex.quote(names_str)}"]
     return "\n".join(head) + "\n" + _PROBE
 
 
@@ -87,6 +90,15 @@ if [ -f "$FW" ]; then f kit_firewall_file yes; else f kit_firewall_file no; fi
 if ls "$UNITS"/mesh-"$RUN"-*.service >/dev/null 2>&1; then f kit_units yes; else f kit_units no; fi
 if [ -r /proc/sys/net/core/rmem_max ]; then f rmem_max "$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo unknown)"; else f rmem_max unknown; fi
 if [ -r /proc/sys/net/core/wmem_max ]; then f wmem_max "$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo unknown)"; else f wmem_max unknown; fi
+if [ -w /etc/hosts ] || sudo -n test -w /etc/hosts 2>/dev/null; then f hosts_writable yes; else f hosts_writable no; fi
+if have cargo; then f tool_cargo yes; else f tool_cargo no; fi
+echo "@@RESOLVE"
+if [ -n "${RESOLVE_NAMES:-}" ] && have python3; then
+  python3 -c 'import socket,sys
+for n in sys.argv[1:]:
+    try: print(n, socket.gethostbyname(n))
+    except Exception as e: print(n, "UNRESOLVED")' $RESOLVE_NAMES 2>/dev/null || true
+fi
 echo "@@LISTEN"
 if have ss; then ss -ltnH 2>/dev/null || echo UNKNOWN
 elif have netstat || have lsof; then
@@ -264,9 +276,15 @@ def parse_probe(text: str) -> dict:
                     unmounted.append({"name": b["NAME"], "size_gib": round(int(b.get("SIZE") or 0) / (1 << 30), 1)})
                 except ValueError:
                     pass
+    resolved_names: dict[str, str] = {}
+    for ln in sections.get("RESOLVE", []):
+        tok = ln.split()
+        if len(tok) >= 2:
+            resolved_names[tok[0]] = tok[1]
     return {"facts": facts, "addresses": addrs, "disks": disks, "root": root, "data": data,
             "listening": listening_ports_of(sections.get("LISTEN", ["UNKNOWN"]) or []),
-            "unmounted_disks": unmounted if block is not None else None, "done": "PROBE_DONE" in text}
+            "unmounted_disks": unmounted if block is not None else None,
+            "resolved_names": resolved_names, "done": "PROBE_DONE" in text}
 
 
 # ------------------------------------------------------------------------------------------- the run
@@ -274,6 +292,9 @@ def parse_probe(text: str) -> dict:
 # not 200). Checked against the free space of the host's data_dir when the owner state is kept there (no
 # paths.owner_state_shared): a shared store is not measured by this probe.
 OWNER_STATE_GIB = 450
+# Disk the ceremony/checker host needs for the independent trunk/fold checker store (unpublished engineering notes 7.1: 400-800 GB
+# for fold check state plus check_run_trunk.py offer store).
+CHECKER_STORE_GIB = 450
 
 
 class Findings:
@@ -320,6 +341,18 @@ def measure_clock(t: Transport, host: str, clock: Callable[[str], float], sample
     return best or {"offset_s": None, "round_trip_s": None, "error": err}
 
 
+def _expected_store_names(plan: dict) -> dict[str, str]:
+    """hostname -> expected private IP for voters and standby store member when addressed by DNS/hosts names."""
+    out: dict[str, str] = {}
+    for v in plan.get("voters") or []:
+        if v.get("hostname"):
+            out[v["hostname"]] = v["address"]
+    st = plan.get("standby_store")
+    if st and st.get("hostname"):
+        out[st["hostname"]] = st["address"]
+    return out
+
+
 def probe_host(inv: dict, plan: dict, h: dict, t: Transport, clock: Callable[[str], float]) -> dict:
     name = h["name"]
     p = plan["paths"]
@@ -327,7 +360,8 @@ def probe_host(inv: dict, plan: dict, h: dict, t: Transport, clock: Callable[[st
         k: h[k] for k in ("arch", "cores", "memory_gib", "data_dir", "public_addr", "private_addr", "public_on_nic", "roles")}}
     try:
         rc, out = t.run(probe_script(data_dir=h["data_dir"], firewall_file=p["firewall"], units_dir=p["units"],
-                                     run_name=inv["run_name"]), timeout=55)
+                                     run_name=inv["run_name"],
+                                     resolve_names=sorted(_expected_store_names(plan))), timeout=55)
     except Exception as exc:  # noqa: BLE001 - reported for this host
         rec["error"] = f"{type(exc).__name__}: {exc}"
         return rec
@@ -415,10 +449,51 @@ def judge_host(inv: dict, plan: dict, rec: dict, F: Findings) -> None:
                 F.refuse("OWNER_STATE_DISK", text, name)
             else:
                 F.warn(text + " (a rehearsal under paths.prefix: said, not refused; the owner state of a small shape is small)", name)
+        if "ceremony" in want["roles"]:
+            need_total = CHECKER_STORE_GIB + (OWNER_STATE_GIB if "owner" in want["roles"] and not (plan.get("paths") or {}).get("owner_state_shared") else 0)
+            if data["free_gib"] < need_total:
+                text = (f"data_dir {want['data_dir']} has {data['free_gib']} GiB free; ceremony/checker host needs at least "
+                        f"{need_total} GiB for the independent trunk/fold checker store ({CHECKER_STORE_GIB} GiB)"
+                        + (f" plus owner state ({OWNER_STATE_GIB} GiB)" if need_total > CHECKER_STORE_GIB else ""))
+                if real:
+                    F.refuse("CHECKER_STORE_DISK", text, name)
+                else:
+                    F.warn(text + " (rehearsal under prefix)", name)
     elif rec.get("root"):
         r = rec["root"]
         F.warn(f"the inventory gives no data_dir: everything goes to the root disk ({r['device']}, {r['size_gib']} GiB, "
                f"{r['free_gib']} GiB free)", name)
+    # voter and standby store hostnames: must resolve to the planned private IP and be repointable
+    exp_names = _expected_store_names(plan)
+    if exp_names:
+        got_names = rec.get("resolved_names") or {}
+        for hname, want_ip in sorted(exp_names.items()):
+            got_ip = got_names.get(hname)
+            if not got_ip or got_ip == "UNRESOLVED":
+                F.refuse("VOTER_NAME_UNRESOLVED", f"store hostname {hname!r} does not resolve on {name} (expected {want_ip}): "
+                         "add it to DNS or /etc/hosts on every fleet host so voters can be repointed on restore", name)
+            elif got_ip != want_ip:
+                F.refuse("VOTER_NAME_MISMATCH", f"store hostname {hname!r} resolves to {got_ip} on {name}, expected {want_ip}", name)
+            else:
+                F.ok(f"store hostname {hname} resolves to {got_ip}", name)
+        if f.get("hosts_writable") == "yes":
+            F.ok("/etc/hosts is writable (voter names can be repointed locally if DNS is not used)", name)
+        elif f.get("hosts_writable") == "no" and real:
+            F.warn("/etc/hosts is not writable via sudo -n: ensure voter DNS records can be repointed quickly on restore", name)
+    # socket buffer maximums on owner hosts (unpublished engineering notes 7.2 & 7.4; design ruling addendum I)
+    if "owner" in want["roles"]:
+        want_buf = PL.OWNER_SOCKET_BUFFER_MAX
+        for key in ("rmem_max", "wmem_max"):
+            raw_v = f.get(key, UNKNOWN)
+            try:
+                val = int(raw_v)
+            except (ValueError, TypeError):
+                val = None
+            if val is not None and val < want_buf:
+                F.warn(f"socket buffer net.core.{key}={val} (< {want_buf}, 32 MiB): bootstrap sysctl will raise it so "
+                       "owner-state first copies saturate 1 Gbit/s across 230 ms links", name)
+            elif val is not None:
+                F.ok(f"socket buffer net.core.{key}={val} (>= {want_buf})", name)
     for d in rec.get("unmounted_disks") or []:
         F.warn(f"block device {d['name']} ({d['size_gib']} GiB) is attached and NOT mounted (the kit does not format or mount)", name)
     if rec.get("unmounted_disks") is None and linux:
@@ -688,8 +763,37 @@ def layout_lines(hosts: list[dict]) -> tuple[list[str], list[str]]:
     return paste, mism
 
 
+def check_sidecar_binaries(inv: dict, sidecar_bins: dict[str, str] | None, F: Findings) -> None:
+    """Verify supplied sidecar binaries (--pxp2p-<arch>) exist and report required capabilities, or check local build."""
+    import subprocess as _sp
+    need_arches = sorted({h["arch"] for h in inv["hosts"]})
+    bins = sidecar_bins or {}
+    for arch in need_arches:
+        bp = bins.get(arch)
+        if not bp:
+            F.warn(f"no --pxp2p-{arch} given to preflight: verify the sidecar binary for {arch} before `fleetctl bootstrap`")
+            continue
+        p = Path(bp)
+        if not p.is_file():
+            F.refuse("SIDECAR_MISSING", f"--pxp2p-{arch} {bp} does not exist")
+            continue
+        # On matching host arch, probe capabilities directly
+        import platform as _pf
+        my_arch = {"arm64": "aarch64", "amd64": "x86_64"}.get(_pf.machine(), _pf.machine())
+        if arch == my_arch:
+            cp = _sp.run([str(p), "--parallax-role", "participant", "--print-capabilities"],
+                         capture_output=True, text=True, timeout=15)
+            if cp.returncode == 0 and '"genesis_versions":[1,2,3]' in cp.stdout:
+                F.ok(f"sidecar binary for {arch} ({bp}) passed --print-capabilities")
+            else:
+                F.refuse("SIDECAR_CAPABILITIES", f"sidecar binary for {arch} ({bp}) failed capability probe: {(cp.stdout + cp.stderr)[:200]}")
+        else:
+            F.ok(f"sidecar binary for {arch} ({bp}) exists ({p.stat().st_size} bytes; cross-arch capability probe runs at bootstrap)")
+
+
 def preflight(inv: dict, *, clock: Callable[[str], float] | None = None, transports: dict[str, Transport] | None = None,
-              only: list[str] | None = None, repo: Path | None = _REPO) -> dict:
+              only: list[str] | None = None, repo: Path | None = _REPO,
+              sidecar_bins: dict[str, str] | None = None) -> dict:
     """Run every probe; returns the report (``findings``, ``hosts``, ``pairs``, ``listeners``, ``lines``).
     ``clock(host)``: the operator's clock while that host is measured (default: this machine's)."""
     clock = clock or (lambda _host: time.time())
@@ -712,6 +816,8 @@ def preflight(inv: dict, *, clock: Callable[[str], float] | None = None, transpo
     hosts = [done[h["name"]] for h in wanted]
     for rec in hosts:
         judge_host(inv, plan, rec, F)
+    if sidecar_bins is not None:
+        check_sidecar_binaries(inv, sidecar_bins, F)
     clocks = judge_clocks(hosts, F)
     pairs, listeners = probe_pairs(hosts, T, F)
     try:
@@ -737,7 +843,8 @@ def cmd_preflight(a) -> int:
     except (PL.InventoryError, ValueError, OSError) as exc:
         print(f"PREFLIGHT_REFUSED_INVENTORY {exc}", flush=True)
         return 1
-    rep = preflight(inv, only=list(a.host or []) or None)
+    sb = {arch: getattr(a, f"pxp2p_{arch}", "") for arch in ("x86_64", "aarch64") if getattr(a, f"pxp2p_{arch}", "")}
+    rep = preflight(inv, only=list(a.host or []) or None, sidecar_bins=sb or None)
     for ln in rep["lines"]:
         print(ln, flush=True)
     out = Path(a.out)
@@ -752,6 +859,8 @@ def register(sub) -> None:
     p.add_argument("--inventory", required=True)
     p.add_argument("--out", default="preflight.json", help="where the report is written (default ./preflight.json)")
     p.add_argument("--host", action="append", default=[], help="only this host (repeatable)")
+    p.add_argument("--pxp2p-x86_64", default="", help="optional x86_64 sidecar binary to probe before bootstrap")
+    p.add_argument("--pxp2p-aarch64", default="", help="optional aarch64 sidecar binary to probe before bootstrap")
     p.set_defaults(run=cmd_preflight)
 
 

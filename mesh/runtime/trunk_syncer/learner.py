@@ -518,6 +518,10 @@ class LearnerConfig:
     # asks its trainer to pause (``pause_due``); 0 = keep training. See TRUNK_OUTAGE.md for why the
     # sealed value is H + tau + slack_steps.
     outage_max_local_steps: int = 0
+    # Sealed legacy_trunk_home.checkpoint_free: learners write no training checkpoints, report
+    # "checkpoint-free" in health, and hold offers on fresh incarnations until at least one
+    # completed data grant is available to cite (eliminating guard_retry_grant_id_missing).
+    checkpoint_free: bool = False
     csrda: CoupledSparseRDAConfig = field(default_factory=CoupledSparseRDAConfig)
     # Identity / placement knobs the trainer wiring routes through the config
     # (constructor keyword arguments take precedence when given).
@@ -1437,7 +1441,11 @@ class TrunkLearner:
         self._ops = _learner_ops.OfferOps(node=self.node_id, clock=lambda: self._clock(), unmerged_alarm_s=cfg.unmerged_alarm_s)  # operations lane: counted and said, changes nothing
         if cfg.generation_from_records:
             self._m.update({"generations_adopted": 0, "offers_refused_in_records": 0})
-        self._health: dict = {"state": "ok", "pause": False}
+        self._health: dict = (
+            {"state": "ok", "pause": False, "checkpoint_mode": "checkpoint-free"}
+            if cfg.checkpoint_free
+            else {"state": "ok", "pause": False}
+        )
         self._health_since: float | None = None      # when the current non-ok state began
         self._health_alarm_at: float | None = None   # when its alarm line was last printed
         self._health_epoch: float | None = None      # the first training step (nothing is late before it)
@@ -2123,7 +2131,13 @@ class TrunkLearner:
                 if not fire:
                     continue
             elif offset != due and not slot.rebuild_due:
-                continue
+                if not (
+                    self.cfg.checkpoint_free
+                    and self.grant_citations is not None
+                    and slot.c_steps >= H
+                    and self.grant_citations.backlog(slot.fragment_id) >= 1
+                ):
+                    continue
             self._maybe_offer(slot, step)
 
     # ------------------------------------------------------------- outage
@@ -2321,6 +2335,8 @@ class TrunkLearner:
             health["fragments_refused"] = len(refused_fragments)
             if refused_fragments:
                 health["refused_reasons"] = sorted({self._refused_reason.get(f, "") for f in refused_fragments})
+        if cfg.checkpoint_free:
+            health["checkpoint_mode"] = "checkpoint-free"
         if operator_paused:
             health["operator_pause_seq"] = max(seq for seq, _v in operator_paused.values())
             health["fragments_paused"] = len(operator_paused)
@@ -2362,7 +2378,10 @@ class TrunkLearner:
 
     def health(self) -> dict:
         """The last judgement of ``evaluate_health`` (``{"state": "ok", ...}`` when detection is off)."""
-        return dict(self._health)
+        out = dict(self._health)
+        if self.cfg.checkpoint_free:
+            out.setdefault("checkpoint_mode", "checkpoint-free")
+        return out
 
     def ops_offers(self) -> dict:
         """What became of this learner's offers (merged, refused by reason, age of the last merge):
@@ -2581,6 +2600,10 @@ class TrunkLearner:
                 # in theta and is discarded by the exit re-hydrate.
                 self._bump("quarantine_skips")
                 return
+            if self.cfg.checkpoint_free and self.grant_citations is not None:
+                if self.grant_citations.backlog(slot.fragment_id) < 1:
+                    self._bump("grant_citation_wait_skips")
+                    return
             if recapture:
                 # The previous boundary's offer never left the box (refusal,
                 # encode failure, full lane, hydrate flag) and nothing was

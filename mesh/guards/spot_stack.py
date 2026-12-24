@@ -172,9 +172,23 @@ class ExportObjects:
         return raw
 
     def read(self, cid: bytes) -> bytes:
+        from mesh.wire import cbor
+
         if cid not in self.value["payloads"]:
             raise KeyError("the export names no such payload")
-        return self._object(cid)
+        entry = self.value["payloads"][cid]
+        path = self.dir / bytes(cid).hex()
+        if path.is_file() or not isinstance(entry, (tuple, list)) or len(entry) < 2:
+            return self._object(cid)
+        size, index_cid = int(entry[0]), bytes(entry[1])
+        idx = cbor.decode(self._object(index_cid))
+        if not isinstance(idx, dict) or bytes(idx.get("cid", b"")) != bytes(cid) or int(idx.get("size", -1)) != size:
+            raise ValueError(f"export slice index mismatch for {bytes(cid).hex()}")
+        parts = [self._object(bytes(p)) for p in (idx.get("parts") or ())]
+        raw = b"".join(parts)
+        if len(raw) != size or self._ids.cid(raw) != bytes(cid):
+            raise ValueError(f"reassembled export object {bytes(cid).hex()} failed size/cid check")
+        return raw
 
     def read_value(self, cid: bytes) -> Any:
         from mesh.runtime.fleet_formats.tensors import unpack
@@ -676,7 +690,9 @@ class MemoryRunSource:
         return self.beacons.get((int(fragment_id), int(version)))
 
     def last_accepted_base(self, node_id: int, incarnation: int, fragment_id: int, below_version: int) -> int | None:
-        got = [v - 1 for v, n, i in self.accepted.get(int(fragment_id), ()) if n == int(node_id) and i == int(incarnation) and v - 1 < int(below_version)]
+        # Standing follows admitted identity (node_id) across all incarnations so restarting as a fresh
+        # incarnation cannot escape an owed audit window.
+        got = [v - 1 for v, n, _i in self.accepted.get(int(fragment_id), ()) if n == int(node_id) and v - 1 < int(below_version)]
         return max(got) if got else None
 
     def note_offer(self, node_id: int, fragment_id: int, base_version: int) -> None:
@@ -1064,7 +1080,8 @@ def fleet_stack_and_source(*, run_object: Mapping[str, Any], info: Mapping[str, 
     rounding scope is keyed by the microbatch index, so it must be the learners')."""
     work = Path(work_dir).resolve()
     meta = load_export_meta(work, info)
-    objs = objects_dir or meta.get("objects_dir") or str(work / "export" / "objects")
+    local_objs = work / "export" / "objects"
+    objs = objects_dir or (str(local_objs) if local_objs.is_dir() else (meta.get("objects_dir") or str(local_objs)))
     genesis = work / "trunk_genesis"
     scratch = work / "spot_validator"
     scratch.mkdir(parents=True, exist_ok=True)

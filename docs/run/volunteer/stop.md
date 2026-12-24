@@ -22,7 +22,7 @@ systemctl --user disable --now mesh-learner-learner-1.service
 
 ## Restart
 
-Run the same join command again with the same `--work-dir`.
+Run the same join command again with the same `--work-dir`. A production learner reuses its identity and recovers training state from the backbone. It does not resume a local training checkpoint.
 
 - The identity is reused. `ensure_local_identity` in [learner_join.py](../../../ops/launch/fine3/learner_join.py) opens the existing `volume/node.key` and makes no new key.
 - The public parameters are fetched and verified again under the same two digests.

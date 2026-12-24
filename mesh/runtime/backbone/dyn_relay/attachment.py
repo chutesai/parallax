@@ -209,7 +209,11 @@ def bootstrap_material(run_dir, sink, peer_records, *, followups):
     # material; its chain and peer record come from the relay set entry below, as for a relay
     # admitted after genesis. Absent: every row of the file is packed, as before.
     _tier = envelope.open_envelope(signed["run-object"])["_body"].get("relay_tier_policy")
-    _ordinary = isinstance(_tier, dict) and _tier.get("genesis_relays_ordinary") is True
+    _ordinary = isinstance(_tier, dict) and (
+        _tier.get("genesis_relays_ordinary") is True
+        or _tier.get("control_member_cert_renewal") is True
+        or _tier.get("head_signer_replacement") is True
+    )
     _set_roles = ({e["peer_id"]: e["role_cert_cid"]
                    for e in envelope.open_envelope(signed["relay-set"])["_body"].get("entries", ())}
                   if _ordinary else {})

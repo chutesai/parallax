@@ -102,6 +102,7 @@ class AuditWindows:
         self._tls = threading.local()
         self.selected: dict[int, list[int]] = {}
         self.accepted_base: dict[int, int] = {}
+        self._synced_fragments: set[int] = set()
         self.window: dict[str, Any] | None = None
         self.windows: "collections.deque[dict]" = collections.deque(maxlen=4)
         self.marked: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()
@@ -321,6 +322,37 @@ class AuditWindows:
             learner.state_commitment_fn = state_commitment_fn
         learner.audit_windows = self
 
+    def _sync_prior_accepted(self, fid: int, up_to: int) -> None:
+        """On initial hydrate (e.g. a checkpoint-free restart as a fresh incarnation), seed
+        `accepted_base[fid]` from committed relay records for this admitted `node_id` across all
+        prior incarnations so an honest restarted learner knows about and performs any owed audit."""
+        synced = self.__dict__.setdefault("_synced_fragments", set())
+        if fid in synced or int(up_to) < 1:
+            return
+        synced.add(fid)
+        transport = getattr(self.learner, "transport", None)
+        poll = getattr(transport, "poll_records", None)
+        if not callable(poll):
+            return
+        since = max(0, int(up_to) - A.SCAN)
+        try:
+            rows = poll(int(fid), since, max_records=A.SCAN, include_blobs=False)
+        except Exception:  # noqa: BLE001 - best-effort sync; falls back to current version
+            return
+        nid = int(self.learner.node_id)
+        best = None
+        for rec, _blob in rows or ():
+            ver = int(getattr(rec, "version", 0) or 0)
+            if ver < 1 or ver > int(up_to):
+                continue
+            for c in getattr(rec, "contributors", ()) or ():
+                if int(getattr(c, "node_id", -1)) == nid and str(getattr(c, "disposition", "")) == "accepted":
+                    best = ver - 1 if best is None else max(best, ver - 1)
+                    break
+        if best is not None:
+            with self._lock:
+                self.accepted_base[fid] = max(int(self.accepted_base.get(fid, -1)), int(best))
+
     # ---- selection --------------------------------------------------------------------------------
     def _note_installed(self, before: Mapping[int, int], installed: Any) -> None:
         w = self.window
@@ -332,6 +364,8 @@ class AuditWindows:
             if fid in self.routers:
                 continue
             lo, hi = int(before.get(fid, 0)), int(item.version)
+            if lo == 0 and hi > 0:
+                self._sync_prior_accepted(fid, hi)
             for u in range(max(lo + 1, hi - A.SCAN + 1), hi + 1):
                 self.stats["records_seen"] += 1
                 if self.select_all or A.selected(self.run_id, int(self.learner.node_id), fid, u, self.beacon_of(fid, u), self.mod):

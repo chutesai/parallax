@@ -362,15 +362,20 @@ class ExpertLane(Alarm):
     number, name = 7, "expert_lane_zero_folds_or_slot_unhealthy"
     condition = ("an owner slot whose status file is older than {stale_s:g} s, or fenced, or not in phase 'serving' (for "
                  "{phase_hold_s:g} s); OR no new fold on a slot for {zero_fold_s:g} s while a learner of the operator's is past "
-                 "step {min_step}; OR a RELORA_KEY_QUARANTINED line in a slot's log with a reason other than no_evidence_window "
-                 "(that reason is written for every expert a small fleet does not reach and is judged by the fold condition)")
-    params = {"stale_s": 120.0, "phase_hold_s": 60.0, "zero_fold_s": 3600.0, "min_step": 40, "quiet_s": 600.0}
+                 "step {min_step}; OR verified evidence frames arrived with zero admitted evidence (owner_guard_verified >= "
+                 "{min_verified_zero_admit} with evidence_admitted == 0 and folds_since_this_start == 0, or evidence_batch_zero_admit "
+                 "lines); OR versions minted with unchanged digests (unchanged_digest_versions or keyframe_version_steps > "
+                 "{max_unchanged_digest_versions}); OR a RELORA_KEY_QUARANTINED line in a slot's log with a reason other than "
+                 "no_evidence_window (that reason is written for every expert a small fleet does not reach and is judged by the fold condition)")
+    params = {"stale_s": 120.0, "phase_hold_s": 60.0, "zero_fold_s": 3600.0, "min_step": 40, "quiet_s": 600.0,
+              "min_verified_zero_admit": 1, "max_unchanged_digest_versions": 0}
     hold_s, clear_s = 0.0, 0.0
 
     def __init__(self, **kw: Any) -> None:
         super().__init__(**kw)
         self.folds: dict[str, tuple[int, float]] = {}
         self.ev = _Events()
+        self.zero_admit_ev = _Events()
 
     def evaluate(self, snap: dict) -> list[Finding]:
         now = snap["now"]
@@ -380,11 +385,15 @@ class ExpertLane(Alarm):
             # judges that. Any OTHER quarantine reason is raised.
             if "RELORA_KEY_QUARANTINED" in ln and "reason=no_evidence_window" not in ln:
                 self.ev.see(name[5:], now, ln[-200:])
+            if "evidence_batch_zero_admit" in ln:
+                self.zero_admit_ev.see(name[5:], now, ln[-200:])
         steps = [(it.get("facts") or {}).get("step") for it in _items(snap, "learner")]
         steps = [int(s) for s in steps if isinstance(s, (int, float))]
         learner_past = bool(steps) and max(steps) > int(self.p["min_step"])
         out = []
-        look = "owner_host_*/work/slot_*.log and .status.json; status relay (is its mailbox relay serving?); the assigners' status"
+        look = ("owner_host_*/work/slot_*.log and .status.json (check owner_guard_verified, evidence_admitted, "
+                "quarantine_evidence_fenced, unchanged_digest_versions, keyframe_version_steps); status relay; "
+                "REAL_HOSTS_DAY1.md Alarm 7 response")
         for it in _items(snap, "owner"):
             f = it.get("facts") or {}
             name = it["name"]
@@ -404,6 +413,7 @@ class ExpertLane(Alarm):
             else:
                 out.append(_f(name, False))
             total = int(f.get("folds_all") or 0)
+            folds_now = int(f.get("folds_since_this_start") or 0)
             prev = self.folds.get(name)
             if prev is None or total != prev[0]:
                 self.folds[name] = (total, now)
@@ -415,6 +425,32 @@ class ExpertLane(Alarm):
                 out.append(_f(f"{name} folds", learner_past and idle >= self.p["zero_fold_s"],
                               f"{name}: no new fold for {idle:.0f} s (total {total}) while a learner is at step {max(steps)}: "
                               "the expert lane is not training these experts", look))
+            verified = int(f.get("owner_guard_verified") or 0)
+            admitted_raw = f.get("evidence_admitted")
+            admitted = int(admitted_raw) if admitted_raw is not None else folds_now
+            fenced = float(f.get("quarantine_evidence_fenced") or (f.get("refusals") or {}).get("quarantine_evidence_fenced") or 0.0)
+            zero_log = self.zero_admit_ev.active(name, now, self.p["quiet_s"])
+            zero_admit_bad = (
+                (verified >= int(self.p["min_verified_zero_admit"]) and admitted == 0 and folds_now == 0)
+                or (zero_log is not None and admitted == 0 and folds_now == 0)
+            )
+            out.append(_f(f"{name} zero_admit", zero_admit_bad,
+                          f"{name}: ZERO ADMITTED EVIDENCE WITH VERIFIED FRAMES (owner_guard_verified={verified}, "
+                          f"evidence_admitted=0, quarantine_evidence_fenced={fenced:.0f}"
+                          + (f", log=[{zero_log}]" if zero_log else "")
+                          + "): verified learner evidence is being rejected or fenced before fold",
+                          look, facts={"owner_guard_verified": verified, "evidence_admitted": admitted,
+                                       "quarantine_evidence_fenced": fenced}))
+            rekeys = int(f.get("keyframe_version_steps") or 0)
+            unchanged = int(f.get("unchanged_digest_versions") if f.get("unchanged_digest_versions") is not None else rekeys)
+            max_unch = int(self.p["max_unchanged_digest_versions"])
+            unch_bad = unchanged > max_unch or rekeys > max_unch
+            out.append(_f(f"{name} unchanged_digest", unch_bad,
+                          f"{name}: VERSIONS MINTED WITH UNCHANGED DIGESTS (unchanged_digest_versions={unchanged}, "
+                          f"keyframe_version_steps={rekeys}, quarantine_evidence_fenced={fenced:.0f}): "
+                          "slot is minting no-op/fence keyframes instead of folding learner evidence",
+                          look, facts={"unchanged_digest_versions": unchanged, "keyframe_version_steps": rekeys,
+                                       "quarantine_evidence_fenced": fenced}))
             act = self.ev.active(name, now, self.p["quiet_s"])
             out.append(_f(f"{name} quarantine", act is not None, f"{name}: an expert key was quarantined [{act}]", look))
         return out or [Finding("owner slots", NODATA)]

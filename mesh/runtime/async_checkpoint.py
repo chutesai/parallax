@@ -282,6 +282,8 @@ class AsyncLocalCheckpointWriter:
         self._active = False
         self._closed = False
         self._last_error: str | None = None
+        self._refusal_lock = threading.Lock()
+        self._housekeeping_refusal: dict[str, Any] | None = None
         # Size of the last checkpoint that had to be stopped because writing it
         # would have taken free space below the floor.  begin() refuses up front
         # until the disk has room for that many bytes above the floor.
@@ -313,8 +315,20 @@ class AsyncLocalCheckpointWriter:
             return self._last_error
 
     def _alert(self, payload: dict[str, Any]) -> None:
+        refusal = {
+            "kind": "local_checkpoint",
+            "reason": str(payload.get("reason") or "checkpoint_alert"),
+            **{k: v for k, v in payload.items() if k != "reason"},
+        }
+        with self._refusal_lock:
+            self._housekeeping_refusal = refusal
         print(f"LEGACY_TRUNK_CHECKPOINT_ALERT {json.dumps(payload, sort_keys=True)}", flush=True)
         self._ops().note_alert(payload)   # operations lane: counted, said, shown; changes nothing
+
+    def housekeeping_refusals(self) -> list[dict[str, Any]]:
+        """Current unresolved housekeeping refusals (e.g. skipped checkpoint due to low disk or write error)."""
+        with self._refusal_lock:
+            return [dict(self._housekeeping_refusal)] if self._housekeeping_refusal is not None else []
 
     def _ops(self):
         ops = self.__dict__.get("_ckpt_ops")
@@ -1117,6 +1131,8 @@ class AsyncLocalCheckpointWriter:
                             f"LEGACY_TRUNK_CHECKPOINT_SAVED {json.dumps({'step': current.step, 'tokens': current.tokens, 'dir': str(current.step_dir), 'digest': item.digest_hex[:16], 'next_data_pos': item.data_cursor.get('next_data_pos'), 'trunk_versions': meta.get('trunk_versions', {}), 'async_write_s': dt_s, **saved_stats}, sort_keys=True)}",
                             flush=True,
                         )
+                        with self._refusal_lock:
+                            self._housekeeping_refusal = None
                         self._ops().note_saved()
                         if self._report_hold:
                             with self._lock:

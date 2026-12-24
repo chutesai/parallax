@@ -1043,3 +1043,86 @@ def test_etcd_data_authority_end_to_end_outage_failover_corrupt_resume_and_revis
         else:
             elec1[1].keeper.stop(revoke=True)
         table.close()
+
+
+def test_cidx_concurrent_cold_acquire_counts_double_checked_hits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Concurrent cold CIDX acquires waiting on block_lock must count as cidx_hits on the double-checked path."""
+    import mesh.data.canon_server as CS
+
+    canon_root = tmp_path / "canon"
+    val_dir = tmp_path / "val"
+    cidx_dir = tmp_path / "cidx"
+    _write_synthetic_member(canon_root, "fwhq_sel", n_blocks=4, tokens_per_block=8192, lane="web", domain="web", seed_offset=11)
+    vc = _make_val_artifact(val_dir, "val_mix_s1", n_windows=4, seq_len=4096)
+
+    control_seed = hashlib.sha256(b"ctrl-cidx-dcl").digest()
+    control_pub = envelope.pubkey_of_seed(control_seed)
+    binding = {
+        "run_genesis_id": hashlib.sha256(b"rg-dcl").hexdigest()[:32],
+        "run_id": hashlib.sha256(b"ri-dcl").hexdigest()[:32],
+        "lineage_id": hashlib.sha256(b"li-dcl").hexdigest()[:32],
+    }
+    manifest = build_stage_manifest(
+        canon_root, stage="S1", target_stage_tokens=500_000,
+        val_contracts={"val_mix_s1": vc},
+        seal_block_merkle=True, merkle_cache_dir=cidx_dir,
+        allow_planned_late_reservation=False,
+    )
+    signed_env = sign_canon_manifest(manifest, binding=binding, seed=control_seed)
+    m_json = tmp_path / "manifest.json"
+    m_cbor = tmp_path / "manifest.cbor"
+    m_json.write_text(json.dumps(manifest), encoding="utf-8")
+    m_cbor.write_bytes(signed_env)
+
+    # Clear pre-built CIDX files so the first _acquire_cidx triggers build_cidx under block_lock.
+    for p in cidx_dir.glob("*.cidx"):
+        p.unlink()
+
+    origin = serve_canon(
+        canon_root, m_json,
+        signed_manifest_path=m_cbor, control_pubkey=control_pub,
+        val_dir=val_dir, cidx_cache_dir=cidx_dir,
+        host="127.0.0.1", port=0,
+    )
+    try:
+        real_build = CS.build_cidx
+        in_build = threading.Event()
+        release_build = threading.Event()
+
+        def _gated_build(*args, **kwargs):
+            in_build.set()
+            assert release_build.wait(timeout=10.0), "timed out waiting to release build_cidx"
+            return real_build(*args, **kwargs)
+
+        monkeypatch.setattr(CS, "build_cidx", _gated_build)
+
+        n_waiters = 9
+        waiters_started = threading.Barrier(n_waiters + 1)
+
+        def _first() -> bytes:
+            return origin.store.get_block_frame("fwhq_sel", 0)
+
+        def _waiter(idx: int) -> bytes:
+            waiters_started.wait(timeout=10.0)
+            return origin.store.get_block_frame("fwhq_sel", idx % 4)
+
+        with ThreadPoolExecutor(max_workers=n_waiters + 1) as pool:
+            f0 = pool.submit(_first)
+            assert in_build.wait(timeout=10.0), "first thread did not enter build_cidx"
+            w_futs = [pool.submit(_waiter, i) for i in range(n_waiters)]
+            waiters_started.wait(timeout=10.0)
+            # Let all waiters pass the first _cidx_lock check and queue on block_lock.
+            time.sleep(0.15)
+            release_build.set()
+            frames = [f0.result(timeout=10.0)] + [f.result(timeout=10.0) for f in w_futs]
+
+        assert len(frames) == n_waiters + 1 and all(len(fr) > 100 for fr in frames)
+        st = origin.store.status_dict()
+        assert st["cidx_builds"] == 1, st
+        assert st["cidx_misses"] == 1, st
+        assert st["cidx_hits"] == n_waiters, (
+            f"expected all {n_waiters} waiters to be counted as cidx_hits, got {st['cidx_hits']} (status={st})"
+        )
+        assert st["cidx_hits"] + st["cidx_misses"] == n_waiters + 1, st
+    finally:
+        origin.server_close()

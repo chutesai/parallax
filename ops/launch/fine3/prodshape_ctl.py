@@ -106,7 +106,8 @@ def _record_note(shape: str) -> str:
 def build_template(shape: str, *, tokens_per_step: int, physical_inner_lr_ppm: int | None,
                    checkpoint_min_free_gib: int | None, owner_host_slots: int = 4,
                    relay_count: int = 3, owner_fold_lean: bool = True,
-                   physical_window_steps: int | None = None) -> dict:
+                   physical_window_steps: int | None = None,
+                   checkpoint_free: bool = False) -> dict:
     """The shape's template plus every block production requires. The update guards: the named profile
     public_v2, the calibration rule keys production pins True, and the per-shape keys of the shape's
     calibration record (the priors, the window, the physical rate). ``recorded_ledger`` is sealed by the
@@ -121,6 +122,9 @@ def build_template(shape: str, *, tokens_per_step: int, physical_inner_lr_ppm: i
     from mesh.runtime.legacy_expert_profile import scale_1k_expert_lane_config
 
     tmpl = _json(_REPO / "ops/launch/fine3/templates" / f"{shape}.json")
+    # template.join_transport is ALLOWED since an internal lane Spark cold join proof (15.73 GB < 20 GB);
+    # seal it by default in the production template.
+    tmpl.setdefault("join_transport", "bank-copy-derived+runtime-copies-derived+ternary-mixed")
     guards = UG.public_v2_policy(tokens_per_step=int(tokens_per_step))
     guards.update(UG.GUARD_PRODUCTION_PINNED_RULE_KEYS)
     record = guard_calibration_keys(shape)
@@ -149,7 +153,8 @@ def build_template(shape: str, *, tokens_per_step: int, physical_inner_lr_ppm: i
         guards["physical_window_steps"] = int(physical_window_steps)
     tmpl["update_guards"] = UG.validate_policy(guards)
     tmpl["relay_tier_policy"] = {"v": 1, "relay_count": int(relay_count), "classed_admission": True,
-                                 "services_archive_prune_retain_revs": 20000}
+                                 "services_archive_prune_retain_revs": 20000,
+                                 "store_role_auth": True}
     tmpl["ownership_epochs"] = {"v": 1, "enabled": True}
     canon = tmpl.setdefault("canon", {})
     # production requires at least 2 reports before a corpus block is quarantined (one reporter cannot do it alone)
@@ -174,10 +179,37 @@ def build_template(shape: str, *, tokens_per_step: int, physical_inner_lr_ppm: i
     # still use (without it every fragment checkpoint holds the home's whole window list as decimal text: the
     # relay stores and the homes' memory grew with it); ALLOWED, sealed here, changes no published state.
     lth["guard_windows_live_only"] = True
-    if checkpoint_min_free_gib is not None:
+    if checkpoint_free:
+        lth["checkpoint_free"] = True
+        for _ck_k in (
+            "checkpoint_every_steps",
+            "checkpoint_every_tokens",
+            "checkpoint_every_seconds",
+            "checkpoint_min_free_gib",
+            "checkpoint_keep_count",
+        ):
+            lth.pop(_ck_k, None)
+    elif checkpoint_min_free_gib is not None:
         lth["checkpoint_min_free_gib"] = int(checkpoint_min_free_gib)
-    # design ruling 3: per-address cap sealed at 30x per-learner budget for shared public NAT addresses.
-    lth["relay_egress_budget"] = {"v": 1, "mib_per_learner_hour": 4096, "mib_per_address_hour": 4096 * 30, "refuse": True}
+    # Promoted bounded 5% additive publication (internal.6 & internal.13, real1k_28_additive C1-C7 PASS:
+    # 2.353 MB median regular update, 4.59x reduction vs exact, 7.76-9.31 Mbit/s at 60 v/hr, 0 refusals)
+    # together with the four aggregate bound keys required by design ruling.
+    lth["publication_additive"] = {
+        "v": 1,
+        "per_block": 205,
+        "value_bits": 1,
+        "outlier_x8": 32,
+        "remainder_cap_x8": 24,
+        "remainder_keep_x256": 230,
+        "final_exact": 1,
+    }
+    lth["max_aggregate_rms_ppb"] = 50_000_000
+    lth["max_aggregate_abs_ppb"] = 500_000_000
+    lth["max_cumulative_rms_ppb"] = 200_000_000
+    lth["cumulative_window"] = 24
+    # design ruling 3 + internal.13: 8192 MiB/learner-hr exceeds 60 v/hr additive + 1 catch-up (~5,739 MiB/hr)
+    # while staying well below the 16,384 MiB/hr production policy ceiling; per-address cap sealed at 30x.
+    lth["relay_egress_budget"] = {"v": 1, "mib_per_learner_hour": 8192, "mib_per_address_hour": 8192 * 30, "refuse": True}
     # relay trunk intake caps, REQUIRED in production: one learner may park 4 slots and 256 MiB for one round
     # of one fragment (the relay's own defaults, now sealed); one relay parks at most 2,048 envelopes and 8 GiB
     # for one home. Size the last two to the relay's memory: learners x fragments x one envelope, and no more
@@ -188,9 +220,12 @@ def build_template(shape: str, *, tokens_per_step: int, physical_inner_lr_ppm: i
     lth["max_pending_bytes"] = 8 * 1024 * 1024 * 1024
     # The owner slots' lean fold is the template's default (ruling 2 with design ruling; the key stays ALLOWED):
     # a slot folds an expert in about a third of the processor time and the bits are the same.
+    # max_prepare_pending=32 lets a late or restarted learner catch up 1,920 experts in ~61 steps (~36.6 min at
+    # 36 s/step; 480 routed experts in 16 steps / 9.6 min) instead of 961 steps (~9.6 h at the default 2), while
+    # capping in-flight prepared memory to <= 32 * 28 MiB (< 0.9 GiB) and keeping step overhead bounded.
     lth["expert_lane_config"] = scale_1k_expert_lane_config(
         open_fleet_sparse_fold=True, poll_auth=True, owner_host_slots=int(owner_host_slots),
-        owner_host_fold_lean=bool(owner_fold_lean))
+        owner_host_fold_lean=bool(owner_fold_lean), max_prepare_pending=32)
     return tmpl
 
 
@@ -198,7 +233,8 @@ def _cmd_template(a) -> int:
     tmpl = build_template(a.shape, tokens_per_step=a.tokens_per_step, physical_inner_lr_ppm=a.physical_inner_lr_ppm,
                           checkpoint_min_free_gib=a.checkpoint_min_free_gib, owner_host_slots=a.owner_host_slots,
                           owner_fold_lean=(a.owner_fold_lean == "on"),
-                          physical_window_steps=a.physical_window_steps)
+                          physical_window_steps=a.physical_window_steps,
+                          checkpoint_free=bool(getattr(a, "checkpoint_free", False)))
     if a.signed_terms:
         # validator-signed lease terms: `finalize` seals legacy_trunk_home.signed_terms; the run then needs a
         # term signer beside every validator (section 6.6 of the document)
@@ -608,6 +644,7 @@ def role_command(role: str, a) -> tuple[str, list[str], dict[str, str], list[str
         # The experts' first versions: the genesis bank `finalize --owner-host-genesis-bank` wrote and sealed.
         # The owner host itself refuses a bank that is not the sealed one, and any bank when none is sealed.
         bank = work / GENESIS_BANK_DIR
+        below = int(getattr(a, "owner_slots_below", 0) or 0)   # 0: a worker for every slot the map gives this host
         return "owner_host_0", [py, "-u", "-m", "mesh.runtime.expert_owner_host", "host",
                                 "--run-object", str(work / "run/run-object.cbor"), "--etcd", etcd_eps,
                                 "--cluster-dir", str(work), "--root-pub", pin, "--relay-region", "r0",
@@ -616,7 +653,8 @@ def role_command(role: str, a) -> tuple[str, list[str], dict[str, str], list[str
                                 "--work-dir", str(work / "owner_host_0/work"), "--threads", "4",
                                 # every journal file is kept: `check-folds` recomputes every fold from the first
                                 # version (the default drops the files a checkpoint covers)
-                                "--journal-history", "keep", "--genesis-bank", str(bank)], env, drop
+                                "--journal-history", "keep", "--genesis-bank", str(bank),
+                                *(["--slots-below", str(below)] if below > 0 else [])], env, drop
     if kind == "trunk-homes":
         env["MALLOC_ARENA_MAX"] = "2"
         (work / "reference_spool").mkdir(exist_ok=True)
@@ -1189,9 +1227,23 @@ def _cmd_summary(a) -> int:
         except (OSError, ValueError):
             st = {}
         folds += int(st.get("folds_total", 0) or 0)
+        verified = int(st.get("owner_guard_verified", 0) or 0)
+        admitted = int(st.get("evidence_admitted", 0) or 0)
+        fenced = float(st.get("quarantine_evidence_fenced") or (st.get("refusals") or {}).get("quarantine_evidence_fenced") or 0.0)
+        rekeys = int(st.get("keyframe_version_steps", 0) or 0)
+        unchanged = int(st.get("unchanged_digest_versions", rekeys) or 0)
         _say(f"OWNER_SLOT {p.name} ready_lines={body.count('] READY relay=')} outage_lines={body.count('backbone_outage')} "
              f"term={st.get('term')} folds_total={st.get('folds_total')} evidence_cursor={st.get('cursor')} "
+             f"verified={verified} admitted={admitted} fenced={fenced:.0f} "
+             f"unchanged_digest={unchanged} rekeys={rekeys} "
              f"quarantine_alarms={body.count('RELORA_KEY_QUARANTINED')}")
+        if verified > 0 and admitted == 0 and int(st.get("folds_total", 0) or 0) == 0:
+            _say(f"ALARM_EXPERT_ZERO_ADMIT {p.name} owner_guard_verified={verified} evidence_admitted=0 "
+                 f"quarantine_evidence_fenced={fenced:.0f}: verified learner evidence is not being admitted")
+        if unchanged > 0 or rekeys > 0:
+            _say(f"ALARM_EXPERT_UNCHANGED_DIGEST {p.name} unchanged_digest_versions={unchanged} "
+                 f"keyframe_version_steps={rekeys} quarantine_evidence_fenced={fenced:.0f}: "
+                 f"versions minted with unchanged digests")
     if slots:
         _say(f"OWNER_SLOTS folds of learner evidence, all slots: {folds}"
              + ("  <-- the expert lane has trained NO expert in this run so far" if folds == 0 else ""))
@@ -1513,6 +1565,47 @@ def _cmd_check_folds(a) -> int:
     return 0 if exact else 1
 
 
+def _cmd_backbone_checkpoint(a) -> int:
+    from ops.launch.fine3 import backbone_checkpoint as BC
+
+    argv: list[str] = ["verify", "--checkpoint", str(a.checkpoint)] if a.verify else [
+        "create",
+        "--work-dir", str(a.work_dir),
+        "--root-pub", str(a.root_pub),
+        "--out", str(a.out),
+        "--version", str(a.version),
+    ]
+    if not a.verify:
+        if a.expert_max_version is not None:
+            argv += ["--expert-max-version", str(a.expert_max_version)]
+        for rd in (a.relay_dir or ()):
+            argv += ["--relay-dir", str(rd)]
+        if a.genesis_dir:
+            argv += ["--genesis-dir", str(a.genesis_dir)]
+        if a.offer_store:
+            argv += ["--offer-store", str(a.offer_store)]
+        if a.scratch:
+            argv += ["--scratch", str(a.scratch)]
+        argv += ["--threads", str(int(a.threads)), "--nice", str(int(a.nice))]
+    return BC.main(argv)
+
+
+def _cmd_export_inference(a) -> int:
+    from ops.launch.fine3 import backbone_export_inference as BEI
+
+    argv: list[str] = [
+        "--checkpoint", str(a.checkpoint),
+        "--out", str(a.out),
+        "--attention-mode", str(a.attention_mode),
+        "--disk-reserve-gb", str(int(a.disk_reserve_gb)),
+        "--threads", str(int(a.threads)),
+        "--nice", str(int(a.nice)),
+    ]
+    if a.compact:
+        argv.append("--compact")
+    return BEI.main(argv)
+
+
 # ----------------------------------------------------------------------------------------------- policy readback
 def production_refusals(run_object: dict) -> list[str]:
     """Every refusal the production rule gives the sealed run object, in order: the rule stops at its first, so
@@ -1689,6 +1782,8 @@ def main(argv=None) -> int:
                    help="the learner's fragment period, for a shape WITHOUT a guard calibration record (proof runs only); "
                         "a shape with a record seals the record's value")
     t.add_argument("--checkpoint-min-free-gib", type=int, default=None)
+    t.add_argument("--checkpoint-free", action="store_true", default=False,
+                   help="seal legacy_trunk_home.checkpoint_free=True and omit local learner checkpoint cadence/floor")
     t.add_argument("--owner-host-slots", type=int, default=4)
     t.add_argument("--owner-fold-lean", choices=("on", "off"), default="on",
                    help="seal the owner slots' lean fold, MESH_EVL_OWNER_HOST_FOLD_LEAN (default on: the same bits "
@@ -1806,6 +1901,9 @@ def main(argv=None) -> int:
         p.add_argument("--reference-backend", default="spark", choices=("synthetic", "native_cpu", "spark", "mlx"))
         p.add_argument("--cidx-max-bytes", type=int, default=None,
                        help="cap of the corpus origin's on-disk index cache in bytes (role canon-origin; default: the server's own, 40 GiB)")
+        p.add_argument("--owner-slots-below", type=int, default=0,
+                       help="role owner-host: run slot workers only for the slots numbered below N of those the map "
+                            "gives this host (default 0: every slot; a host whose disk holds only some slots' banks)")
         p.add_argument("--validator-ids", default="",
                        help="role admission-coordinator: exactly these validators' signers (a comma list), in place of "
                             "the first --validators ones")
@@ -1821,10 +1919,35 @@ def main(argv=None) -> int:
     ohk = sub.add_parser("owner-host-key")
     ohk.add_argument("--work-dir", required=True)
 
+    bc = sub.add_parser("backbone-checkpoint", help="Create or verify a trusted-side backbone checkpoint from published records")
+    bc.add_argument("--work-dir", default="", help="Live run work directory (read-only)")
+    bc.add_argument("--root-pub", default="", help="Pinned root.pub outside work-dir")
+    bc.add_argument("--out", default="", help="Destination checkpoint directory (outside work-dir)")
+    bc.add_argument("--version", default="latest", help="Target trunk version: integer N, 'min-head', 'cut:<N>', or 'latest'")
+    bc.add_argument("--expert-max-version", type=int, default=None)
+    bc.add_argument("--relay-dir", action="append", default=[])
+    bc.add_argument("--genesis-dir", default="")
+    bc.add_argument("--offer-store", default="")
+    bc.add_argument("--scratch", default="")
+    bc.add_argument("--threads", type=int, default=4, help="Bound CPU threads (default 4; 0 = unbounded)")
+    bc.add_argument("--nice", type=int, default=10, help="POSIX niceness increment (default 10; 0 = unchanged)")
+    bc.add_argument("--verify", action="store_true", help="Verify an existing backbone checkpoint instead of creating one")
+    bc.add_argument("--checkpoint", default="", help="Checkpoint directory to verify (with --verify)")
+
+    ei = sub.add_parser("export-inference", help="Export a release inference model from a verified backbone checkpoint")
+    ei.add_argument("--checkpoint", required=True, help="Verified backbone checkpoint directory")
+    ei.add_argument("--out", required=True, help="Destination inference export directory")
+    ei.add_argument("--compact", action="store_true", help="Write compact release export (mesh-relay-compact-export:1)")
+    ei.add_argument("--attention-mode", choices=("dense", "sparse"), default="dense")
+    ei.add_argument("--disk-reserve-gb", type=int, default=0)
+    ei.add_argument("--threads", type=int, default=4, help="Bound CPU threads (default 4; 0 = unbounded)")
+    ei.add_argument("--nice", type=int, default=10, help="POSIX niceness increment (default 10; 0 = unchanged)")
+
     a = ap.parse_args(argv)
     return {"start": _cmd_start, "doc-commands": _cmd_doc_commands, "policy-readback": _cmd_policy_readback, "restart": _cmd_restart, "owner-host-key": _cmd_owner_host_key, "template": _cmd_template, "offhost-keys": _cmd_offhost_keys, "cpu-inputs": _cmd_cpu_inputs,
             "pins": _cmd_pins, "sync": _cmd_sync, "wait": _cmd_wait, "summary": _cmd_summary,
             "wait-expert-lane": _cmd_wait_expert_lane, "check-folds": _cmd_check_folds,
+            "backbone-checkpoint": _cmd_backbone_checkpoint, "export-inference": _cmd_export_inference,
             "library-order": _cmd_library_order,
             "stop": _cmd_stop, "stop-learner": _cmd_stop_learner}[a.cmd](a)
 

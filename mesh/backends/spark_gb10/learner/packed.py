@@ -205,3 +205,34 @@ class DenseReferenceBackend:
 
     def backward(self, dy, counts, which, step):
         return torch.bmm(dy, getattr(self, which))
+
+
+class TernaryCpuBackend:
+    """Memory-bounded CPU ternary frozen backend for full-width shapes.
+
+    Retains int8 ternary codes and scalar FP32 scales without materializing all experts in BF16/FP32 at once;
+    computes each active expert's BF16 projection on demand with identical arithmetic to DenseReferenceBackend.
+    """
+    def __init__(self, up_codes, dn_codes, up_scales, dn_scales):
+        self.up_codes, self.dn_codes = up_codes, dn_codes
+        self.up_scales, self.dn_scales = up_scales, dn_scales
+
+    def forward(self, x, counts, which):
+        codes = self.up_codes if which == 'up' else self.dn_codes
+        scales = self.up_scales if which == 'up' else self.dn_scales
+        out = torch.zeros((x.shape[0], x.shape[1], codes.shape[1]), dtype=x.dtype, device=x.device)
+        for e, c in enumerate(counts):
+            if c > 0:
+                w = (codes[e].float() * scales[e]).bfloat16()
+                out[e, :c] = torch.matmul(x[e, :c], w.transpose(0, 1))
+        return out
+
+    def backward(self, dy, counts, which, step):
+        codes = self.up_codes if which == 'up' else self.dn_codes
+        scales = self.up_scales if which == 'up' else self.dn_scales
+        dx = torch.zeros((dy.shape[0], dy.shape[1], codes.shape[2]), dtype=dy.dtype, device=dy.device)
+        for e, c in enumerate(counts):
+            if c > 0:
+                w = (codes[e].float() * scales[e]).bfloat16()
+                dx[e, :c] = torch.matmul(dy[e, :c], w)
+        return dx

@@ -216,13 +216,11 @@ CONTROL_MEMBER = ("its relay, control-member and head-signer certificates are na
 
 
 KNOWN_DEFECT = (
-    "REFUSED_KNOWN_DEFECT role-cert --stage: in this tree the installation of a renewed certificate STOPS THE FLEET. The relay "
-    "leaves and is admitted again with the new certificate (89 s in four rehearsal runs), and within two minutes the head "
-    "publisher refuses every head: the re-admitted relay writes its relay-eligibility source again with the new certificate's "
-    "id and the proof vector of the earlier certificate (mesh/runtime/backbone/dyn_relay/runtime.py, "
-    "_resume_or_reestablish_relay_session), which no vector declares (`head omits imported source proof dependencies`); the "
-    "control head goes stale and every learner ends (an unpublished measurement, r6_stopped, r7_stopped; "
-    "unpublished engineering notes). Nothing was signed or carried. `--accept-known-defect` goes on regardless (rehearsals only)")
+    "REFUSED_KNOWN_DEFECT role-cert --stage: this run does NOT seal relay_tier_policy.relay_cert_renewal. "
+    "Without that sealed key the registry leader does not issue a new relay-eligibility source and dependency vector at "
+    "same-key re-admission, so renewing a genesis relay's role certificate stops head publication "
+    "(`head omits imported source proof dependencies`). Nothing was signed or carried. Seal "
+    "relay_tier_policy.relay_cert_renewal=true (or pass --accept-known-defect for diagnostics only)")
 
 
 def _copy(F, ctx, src_host: str, src: str, dst_host: str, dst: str, *, user: str = "") -> None:
@@ -246,23 +244,27 @@ def stage_role_certs(F, ctx, a) -> int:
     if execute and not a.operator_seed_file:
         F.say("REFUSED_NO_OPERATOR_SEED: --execute needs --operator-seed-file (the path, ON the ceremony host, of the run operator's seed)")
         return 2
-    if not getattr(a, "accept_known_defect", False):
+    sealed = F.sealed_keys(ctx)
+    if not sealed.get("relay_cert_renewal") and not sealed.get("control_member_cert_renewal") and not getattr(a, "accept_known_defect", False):
         F.say(KNOWN_DEFECT)
         return 4
-    ordinary = bool(F.sealed_keys(ctx).get("genesis_relays_ordinary"))
+    ordinary = bool(sealed.get("genesis_relays_ordinary"))
+    cm_sealed = bool(sealed.get("control_member_cert_renewal"))
     refused = waits = staged = 0
     for r in plan["relays"]:
         i, h = r["index"], r["host"]
         if getattr(a, "relay", None) not in (None, i):
             continue
+        is_voter = False
         if not r.get("runtime"):
             _, out = F.rsh(ctx, cer, f"\"$PY\" -m ops.launch.fine3.fleet.mobility lost-relay --work \"$WORK\" --endpoint "
                                      f"{r['public_ip']}:{r['backbone_port']} --out-dir \"$VAR/mobility/lost-relay-{i}\"", timeout=120)
-            if json.loads(out[out.index("LOST_RELAY ") + 11:].splitlines()[0]).get("is_voter"):
+            is_voter = bool(json.loads(out[out.index("LOST_RELAY ") + 11:].splitlines()[0]).get("is_voter"))
+            if is_voter and not cm_sealed:
                 F.say(f"REFUSED_CONTROL_MEMBER relay {i} on {h}: {CONTROL_MEMBER}")
                 refused += 1
                 continue
-            if not ordinary:
+            if not is_voter and not ordinary:
                 F.say(f"REFUSED_NOT_SEALED relay {i} on {h}: a relay of the ceremony is renewed by its leave and a new admission, "
                       "and this run does not seal relay_tier_policy.genesis_relays_ordinary (its record cannot be retired)")
                 refused += 1
@@ -272,11 +274,21 @@ def stage_role_certs(F, ctx, a) -> int:
         show = json.loads(out[out.index("RENEW_SHOW ") + 11:].splitlines()[0])
         od = f"{p['var']}/renewal/relay-{i}"
         seed = a.operator_seed_file or "<the run operator's seed>"
-        body = (f"\"$PY\" -m ops.launch.fine3.fleet.relay_renew sign --work \"$WORK\" --node-pubkey-hex {show['node_pubkey_hex']} "
-                f"--operator-seed-file {seed} --serial {int(time.time())} "
-                + (f"--valid-s {a.valid_s:g} " if a.valid_s else "") + f"--out-dir {shlex.quote(od)}")
-        ready = (f"if [ -f {shlex.quote(od)}/relay-role-cert.cbor ] && {{ [ ! -e {shlex.quote(od)}/sent ] || "
-                 f"[ {shlex.quote(od)}/relay-role-cert.cbor -nt {shlex.quote(od)}/sent ]; }}; then echo RENEWAL_READY; fi")
+        if is_voter and cm_sealed:
+            seq = int(time.time())
+            body = (f"\"$PY\" -m ops.launch.fine3.fleet.relay_renew sign-control --work \"$WORK\" --node-pubkey-hex {show['node_pubkey_hex']} "
+                    f"--operator-seed-file {seed} --seq {seq} --serial {seq * 10} "
+                    + (f"--valid-s {a.valid_s:g} " if a.valid_s else "") + f"--out-dir {shlex.quote(od)}")
+            ready_file = f"{od}/control-member-bundle.cbor"
+            copy_files = ("control-member-bundle.cbor",)
+        else:
+            body = (f"\"$PY\" -m ops.launch.fine3.fleet.relay_renew sign --work \"$WORK\" --node-pubkey-hex {show['node_pubkey_hex']} "
+                    f"--operator-seed-file {seed} --serial {int(time.time())} "
+                    + (f"--valid-s {a.valid_s:g} " if a.valid_s else "") + f"--out-dir {shlex.quote(od)}")
+            ready_file = f"{od}/relay-role-cert.cbor"
+            copy_files = ("operator-cert.cbor", "relay-role-cert.cbor")
+        ready = (f"if [ -f {shlex.quote(ready_file)} ] && {{ [ ! -e {shlex.quote(od)}/sent ] || "
+                 f"[ {shlex.quote(ready_file)} -nt {shlex.quote(od)}/sent ]; }}; then echo RENEWAL_READY; fi")
         if execute:
             _, out = F.rsh(ctx, cer, body, timeout=180)
             doc = json.loads(out[out.index("RENEWAL_SIGNED ") + 15:].splitlines()[0])
@@ -288,7 +300,7 @@ def stage_role_certs(F, ctx, a) -> int:
             F.say(F._real_line(plan, f"    cd \"$REL\" && PYTHONPATH=\"$REL\" {body}"))
             waits += 1
             continue
-        if float(show["expires_in_s"]) <= 0 and show.get("certs_b64"):
+        if not is_voter and float(show["expires_in_s"]) <= 0 and show.get("certs_b64"):
             # The certificate in use has LAPSED: the validators no longer take a leave signed by the relay's key under
             # it (fourth rehearsal run). The operator revokes the relay's record; the host's unit then goes on with
             # the admission under the new certificate.
@@ -309,7 +321,7 @@ def stage_role_certs(F, ctx, a) -> int:
                 for ln in revoke.splitlines():
                     F.say("    " + ln[:400])
         vol = f"{p['work']}/volumes/relay-{i}/renewal"
-        for name in ("operator-cert.cbor", "relay-role-cert.cbor"):
+        for name in copy_files:
             _copy(F, ctx, cer, f"{od}/{name}", h, f"{vol}/{name}", user="mesh-relay")
         if getattr(a, "now", False):
             F.rsh(ctx, h, f"touch {shlex.quote(vol)}/install-now", pre=False, user="mesh-relay")
@@ -325,6 +337,61 @@ def stage_role_certs(F, ctx, a) -> int:
     return 1 if refused else 0
 
 
+def stage_voter_tls(F, ctx, a) -> int:
+    """Issue fresh TLS server/peer certificates for control-store voters on the ceremony host and install
+    them atomically on each voter host (etcd v3.5 reloads certificates on disk with zero voter restart)."""
+    plan = ctx.plan
+    p, cer = plan["paths"], plan["ceremony"]
+    valid_s = int(float(a.valid_s)) if getattr(a, "valid_s", 0) else 365 * 86400
+    done = 0
+    for v in plan["voters"]:
+        idx, h = int(v["index"]), v["host"]
+        if getattr(a, "relay", None) not in (None, idx):
+            continue
+        addrs = list(dict.fromkeys([v["address"], "127.0.0.1"]))
+        py = (f"import json, os; from ops.launch.fine3.fleet import hostcerts as HC; "
+              f"crt, key = HC.issue_voter_tls(os.environ['WORK'], {idx}, addresses={addrs!r}, valid_s={valid_s}); "
+              f"print('VOTER_TLS_ISSUED ' + json.dumps({{'index': {idx}, 'cert': crt, 'key': key}}))")
+        _, out = F.rsh(ctx, cer, F._env_py({}, py), timeout=120)
+        info = json.loads(out[out.index("VOTER_TLS_ISSUED ") + 17:].splitlines()[0])
+        if h != cer:
+            _copy(F, ctx, cer, info["key"], h, info["key"], user="mesh-voter")
+            F.rsh(ctx, h, f"chmod 600 {shlex.quote(info['key'])}", pre=False, user="mesh-voter")
+            _copy(F, ctx, cer, info["cert"], h, info["cert"], user="mesh-voter")
+        F.say(f"VOTER_TLS_RENEWED voter={idx} host={h} valid_s={valid_s} cert={info['cert']}")
+        done += 1
+    return 0 if done else 1
+
+
+def renewal_alarms(F, ctx) -> int:
+    """Inspect ``<volume>/renewal/status.json`` on every relay host and print operator alarms."""
+    from ops.launch.fine3.fleet import relay_renew as RR  # noqa: PLC0415
+
+    plan = ctx.plan
+    p = plan["paths"]
+    rows = []
+    for r in plan["relays"]:
+        st_path = f"{p['work']}/volumes/relay-{r['index']}/renewal/{RR.STATUS_FILE}"
+        rc, out = F.rsh(ctx, r["host"], f"cat {shlex.quote(st_path)} 2>/dev/null || true", pre=False, check=False)
+        text = out.strip()
+        if rc == 0 and text.startswith("{"):
+            try:
+                rows.append(json.loads(text))
+                continue
+            except ValueError:
+                pass
+        rows.append({
+            "host": r["host"], "relay": r["index"],
+            "is_control_member": (not r.get("runtime")) and r["index"] < len(plan.get("voters") or ()),
+            "state": "unknown", "last_step": "status", "last_error": "no status.json yet",
+            "consecutive_failures": 0, "expires_in_s": None,
+        })
+    res = RR.format_status_alarms(rows)
+    for ln in res["lines"]:
+        F.say(ln)
+    return int(res["exit_code"])
+
+
 def cmd_renew(a) -> int:
     from ops.launch.fine3.fleet import fleetctl as F  # noqa: PLC0415
 
@@ -337,6 +404,8 @@ def cmd_renew(a) -> int:
         return 0
     ctx = F.Ctx(a)
     plan = ctx.plan
+    if getattr(a, "alarms", False):
+        return renewal_alarms(F, ctx)
     if a.list or not a.what:
         per_host = collect(F, ctx, warn_days=float(a.warn_days))
         rows, code = table(per_host, warn_days=float(a.warn_days))
@@ -361,6 +430,8 @@ def cmd_renew(a) -> int:
         return 0
     if what == "role-cert" and getattr(a, "stage", False):
         return stage_role_certs(F, ctx, a)
+    if what == "tls-cert" and getattr(a, "stage", False):
+        return stage_voter_tls(F, ctx, a)
     if what == "role-cert":
         runtime = [r for r in plan["relays"] if r.get("runtime")]
         F.say(f"REFUSED_NO_RENEWAL_IN_TREE role-cert of the {len(plan['relays']) - len(runtime)} relays of the ceremony: {NO_RENEWAL['role-cert']}")
@@ -392,6 +463,7 @@ def register(sub) -> None:
     p.add_argument("--inventory", default=None)
     p.add_argument("what", nargs="?", default="", choices=["", *WHATS])
     p.add_argument("--list", action="store_true")
+    p.add_argument("--alarms", action="store_true", help="check per-host relay renewal status.json and raise alarms on failure/expiry")
     p.add_argument("--warn-days", type=float, default=7.0)
     p.add_argument("--json", action="store_true")
     p.add_argument("--timer", action="store_true", help="print a timer for the operator's machine that runs `renew bootstrap-source`")

@@ -47,6 +47,27 @@ def cpu_reference_backend(up_codes, down_codes, up_scales, down_scales):
                                  down_codes.float() * down_scales[:, None, None])
 
 
+def cpu_ternary_backend(up_codes, down_codes, up_scales, down_scales):
+    """Memory-bounded CPU ternary backend for shapes above the 1M-element dense test oracle cap."""
+    import torch
+    from mesh.runtime.fleet_formats.tensors import require
+    from .learner.packed import TernaryCpuBackend
+
+    require(all(v.device.type == 'cpu' for v in (up_codes, down_codes, up_scales, down_scales)),
+            'cpu ternary backend is CPU only')
+    require(up_codes.dtype == down_codes.dtype == torch.int8 and up_codes.ndim == down_codes.ndim == 3,
+            'logical expert-major int8 matrices required')
+    require(all(bool(((v >= -1) & (v <= 1)).all()) for v in (up_codes, down_codes)),
+            'native FP4 payload is not a logical ternary matrix')
+    require(up_scales.dtype == down_scales.dtype == torch.float32 and
+            up_scales.shape == down_scales.shape == (up_codes.shape[0],), 'scalar FP32 expert scales required')
+    require(all(bool(torch.isfinite(v).all()) and bool((v > 0).all()) for v in (up_scales, down_scales)),
+            'finite positive scales required')
+    require(down_codes.shape == (up_codes.shape[0], up_codes.shape[2], up_codes.shape[1]),
+            'up/down axes differ')
+    return TernaryCpuBackend(up_codes, down_codes, up_scales, down_scales)
+
+
 def native_fine3_bindings(**kwargs):
     """Lazy full tuned graph/main-optimizer binding."""
     from .tuned import native_fine3_bindings as bind

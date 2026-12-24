@@ -114,6 +114,7 @@ def _vars(plan: dict, host: str, release: dict, check_only: bool) -> dict[str, s
         "FW": p["firewall"], "HOST_ENV": p["host_env"],
         "STAGE_DIR": stage_dir(plan), "STAMP": release["stamp"], "TAR": release["tar"], "TAR_SHA": release["tar_sha256"],
         "PXP2P_SHA": (bins.get("pxp2p") or {}).get("sha256", ""), "ETCD_SHA": (bins.get("etcd") or {}).get("sha256", ""),
+        "WIRE_MATH_SHA": (bins.get("wire_math") or {}).get("sha256", ""),
         "PY_MODE": str(py.get("mode") or "uv"), "PY_BIN": h.get("python_bin") or "",
         "PY_IMPORTS": str(py.get("import_check") or DEFAULT_IMPORT_CHECK),
         "UV_VERSION": UV["version"], "UV_SHA": UV["sha256"].get(h["arch"], ""),
@@ -346,6 +347,17 @@ for pair in "pxp2p:$PXP2P_SHA" "etcd:$ETCD_SHA"; do
     CH=1
   fi
 done
+if [ -n "${WIRE_MATH_SHA:-}" ]; then
+  WM_DST="$REL_DIR/mesh/wire/libmesh_wire_math_sealed.so"
+  if [ -L "$WM_DST" ]; then priv rm -f "$WM_DST"; fi
+  if [ ! -f "$WM_DST" ] || [ "$(sha256_of "$WM_DST")" != "$WIRE_MATH_SHA" ]; then
+    [ -f "$STAGE_DIR/bin/wire_math" ] && [ ! -L "$STAGE_DIR/bin/wire_math" ] || refuse BINARY_NOT_STAGED "$STAGE_DIR/bin/wire_math is missing or symlink"
+    GOT="$(sha256_of "$STAGE_DIR/bin/wire_math")"
+    [ "$GOT" = "$WIRE_MATH_SHA" ] || refuse BINARY_DIGEST "wire_math is $GOT, the release says $WIRE_MATH_SHA: not installed"
+    priv install -m 644 "$STAGE_DIR/bin/wire_math" "$WM_DST" || refuse WRITE_FAILED "$WM_DST"
+    CH=1
+  fi
+fi
 CAPS="$("$BIN/pxp2p" --parallax-role participant --print-capabilities 2>&1)"
 case "$CAPS" in *'"genesis_versions":[1,2,3]'*) echo "SIDECAR_CAPABILITIES_OK";; *) refuse SIDECAR_TOO_OLD "pxp2p --print-capabilities gave: $(echo "$CAPS" | head -c 300)";; esac
 put_file "$STAGE_DIR/plan.json" "$PLAN" 644 && CH=1

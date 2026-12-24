@@ -11,6 +11,7 @@ root. See [the start ceremony](../run/operator/start-ceremony.md) for the order 
 | [Production-shape helper](#production-shape-helper) | `ops/launch/fine3/prodshape_ctl.py` |
 | [Learner join](#learner-join) | `ops/launch/fine3/learner_join.py` |
 | [Fleet controller](#fleet-controller) | `ops/launch/fine3/fleet_ctl.py` |
+| [Multi-host fleet planner](#multi-host-fleet-planner) | `python -m ops.launch.fine3.fleet.fleetctl` |
 | [Public-parameters server](#public-parameters-server) | `python -m ops.launch.fine3.public_params` |
 | [Node supervisor](#node-supervisor) | `python -m mesh.node_supervisor` |
 | [Relay runtime](#relay-runtime) | `python -m mesh.runtime.backbone.run_backbone` |
@@ -332,6 +333,8 @@ usage: launch_common.py finalize [-h] [--profile {scale_1k_v1,scale_1k_v2}]
                                  [--home-status-port-base HOME_STATUS_PORT_BASE]
                                  [--checkpoint-every-steps CHECKPOINT_EVERY_STEPS]
                                  [--checkpoint-every-minutes CHECKPOINT_EVERY_MINUTES]
+                                 [--checkpoint-free]
+                                 [--from-backbone-checkpoint FROM_BACKBONE_CHECKPOINT]
                                  [--trunk-outage TRUNK_OUTAGE]
                                  [--view-handoff-budget-s VIEW_HANDOFF_BUDGET_S]
                                  [--clock-judge-offset] [--accum-rows ACCUM_ROWS]
@@ -410,6 +413,11 @@ options:
                         Override template legacy_trunk_home.checkpoint_every_steps (updates)
   --checkpoint-every-minutes CHECKPOINT_EVERY_MINUTES
                         Override template legacy_trunk_home.checkpoint_every_seconds (in minutes)
+  --checkpoint-free     Seal legacy_trunk_home.checkpoint_free=True (REQUIRED on production runs:
+                        learners write no local checkpoints)
+  --from-backbone-checkpoint FROM_BACKBONE_CHECKPOINT
+                        Verified mesh-backbone-checkpoint:1 directory to seed the new run step-0
+                        trunk, router, and expert banks from
   --trunk-outage TRUNK_OUTAGE
                         seal legacy_trunk_home.outage: name=value,...
                         (mesh/control/trunk_outage.py); default: not sealed
@@ -1329,7 +1337,7 @@ options:
 
 ```text
 usage: prodshape_ctl.py [-h]
-                        {template,offhost-keys,cpu-inputs,pins,sync,wait,wait-expert-lane,check-folds,library-order,summary,policy-readback,stop,stop-learner,start,restart,doc-commands,owner-host-key}
+                        {template,offhost-keys,cpu-inputs,pins,sync,wait,wait-expert-lane,check-folds,library-order,summary,policy-readback,stop,stop-learner,start,restart,doc-commands,owner-host-key,backbone-checkpoint,export-inference}
                         ...
 
 Operator helper for RUN_PRODUCTION_SHAPE.md: the steps of that document an operator would otherwise
@@ -1350,7 +1358,10 @@ It seals nothing itself and starts no role. Subcommands:
 ``stop``         end roles by the exact pids in their pid files, with their children
 
 positional arguments:
-  {template,offhost-keys,cpu-inputs,pins,sync,wait,wait-expert-lane,check-folds,library-order,summary,policy-readback,stop,stop-learner,start,restart,doc-commands,owner-host-key}
+  {template,offhost-keys,cpu-inputs,pins,sync,wait,wait-expert-lane,check-folds,library-order,summary,policy-readback,stop,stop-learner,start,restart,doc-commands,owner-host-key,backbone-checkpoint,export-inference}
+    backbone-checkpoint
+                        Create or verify a trusted-side backbone checkpoint from published records
+    export-inference    Export a release inference model from a verified backbone checkpoint
 
 options:
   -h, --help            show this help message and exit
@@ -1364,7 +1375,7 @@ usage: prodshape_ctl.py template [-h] [--port-base PORT_BASE] --shape SHAPE --ou
                                  [--physical-inner-lr-ppm PHYSICAL_INNER_LR_PPM]
                                  [--physical-window-steps PHYSICAL_WINDOW_STEPS]
                                  [--checkpoint-min-free-gib CHECKPOINT_MIN_FREE_GIB]
-                                 [--owner-host-slots OWNER_HOST_SLOTS]
+                                 [--checkpoint-free] [--owner-host-slots OWNER_HOST_SLOTS]
                                  [--owner-fold-lean {on,off}] [--signed-terms]
                                  [--set dotted.key=JSON]
 
@@ -1387,6 +1398,8 @@ options:
                         the learner's fragment period, for a shape WITHOUT a guard calibration
                         record (proof runs only); a shape with a record seals the record's value
   --checkpoint-min-free-gib CHECKPOINT_MIN_FREE_GIB
+  --checkpoint-free     seal legacy_trunk_home.checkpoint_free=True and omit local learner
+                        checkpoint cadence/floor
   --owner-host-slots OWNER_HOST_SLOTS
   --owner-fold-lean {on,off}
                         seal the owner slots' lean fold, MESH_EVL_OWNER_HOST_FOLD_LEAN (default
@@ -1620,8 +1633,9 @@ usage: prodshape_ctl.py start [-h] --work-dir WORK_DIR [--pin-dir PIN_DIR] [--ho
                               [--etcd-auto-compaction-retention ETCD_AUTO_COMPACTION_RETENTION]
                               [--validators VALIDATORS]
                               [--reference-backend {synthetic,native_cpu,spark,mlx}]
-                              [--cidx-max-bytes CIDX_MAX_BYTES] [--validator-ids VALIDATOR_IDS]
-                              [--moved]
+                              [--cidx-max-bytes CIDX_MAX_BYTES]
+                              [--owner-slots-below OWNER_SLOTS_BELOW]
+                              [--validator-ids VALIDATOR_IDS] [--moved]
                               role
 
 positional arguments:
@@ -1651,6 +1665,10 @@ options:
   --cidx-max-bytes CIDX_MAX_BYTES
                         cap of the corpus origin's on-disk index cache in bytes (role canon-
                         origin; default: the server's own, 40 GiB)
+  --owner-slots-below OWNER_SLOTS_BELOW
+                        role owner-host: run slot workers only for the slots numbered below N of
+                        those the map gives this host (default 0: every slot; a host whose disk
+                        holds only some slots' banks)
   --validator-ids VALIDATOR_IDS
                         role admission-coordinator: exactly these validators' signers (a comma
                         list), in place of the first --validators ones
@@ -1669,8 +1687,9 @@ usage: prodshape_ctl.py restart [-h] --work-dir WORK_DIR [--pin-dir PIN_DIR] [--
                                 [--etcd-auto-compaction-retention ETCD_AUTO_COMPACTION_RETENTION]
                                 [--validators VALIDATORS]
                                 [--reference-backend {synthetic,native_cpu,spark,mlx}]
-                                [--cidx-max-bytes CIDX_MAX_BYTES] [--validator-ids VALIDATOR_IDS]
-                                [--moved]
+                                [--cidx-max-bytes CIDX_MAX_BYTES]
+                                [--owner-slots-below OWNER_SLOTS_BELOW]
+                                [--validator-ids VALIDATOR_IDS] [--moved]
                                 role
 
 positional arguments:
@@ -1700,6 +1719,10 @@ options:
   --cidx-max-bytes CIDX_MAX_BYTES
                         cap of the corpus origin's on-disk index cache in bytes (role canon-
                         origin; default: the server's own, 40 GiB)
+  --owner-slots-below OWNER_SLOTS_BELOW
+                        role owner-host: run slot workers only for the slots numbered below N of
+                        those the map gives this host (default 0: every slot; a host whose disk
+                        holds only some slots' banks)
   --validator-ids VALIDATOR_IDS
                         role admission-coordinator: exactly these validators' signers (a comma
                         list), in place of the first --validators ones
@@ -1725,6 +1748,55 @@ usage: prodshape_ctl.py owner-host-key [-h] --work-dir WORK_DIR
 options:
   -h, --help           show this help message and exit
   --work-dir WORK_DIR
+```
+
+### Production-shape helper: `backbone-checkpoint`
+
+```text
+usage: prodshape_ctl.py backbone-checkpoint [-h] [--work-dir WORK_DIR] [--root-pub ROOT_PUB]
+                                            [--out OUT] [--version VERSION]
+                                            [--expert-max-version EXPERT_MAX_VERSION]
+                                            [--relay-dir RELAY_DIR] [--genesis-dir GENESIS_DIR]
+                                            [--offer-store OFFER_STORE] [--scratch SCRATCH]
+                                            [--threads THREADS] [--nice NICE] [--verify]
+                                            [--checkpoint CHECKPOINT]
+
+options:
+  -h, --help            show this help message and exit
+  --work-dir WORK_DIR   Live run work directory (read-only)
+  --root-pub ROOT_PUB   Pinned root.pub outside work-dir
+  --out OUT             Destination checkpoint directory (outside work-dir)
+  --version VERSION     Target trunk version: integer N, 'min-head', 'cut:<N>', or 'latest'
+  --expert-max-version EXPERT_MAX_VERSION
+  --relay-dir RELAY_DIR
+  --genesis-dir GENESIS_DIR
+  --offer-store OFFER_STORE
+  --scratch SCRATCH
+  --threads THREADS     Bound CPU threads (default 4; 0 = unbounded)
+  --nice NICE           POSIX niceness increment (default 10; 0 = unchanged)
+  --verify              Verify an existing backbone checkpoint instead of creating one
+  --checkpoint CHECKPOINT
+                        Checkpoint directory to verify (with --verify)
+```
+
+### Production-shape helper: `export-inference`
+
+```text
+usage: prodshape_ctl.py export-inference [-h] --checkpoint CHECKPOINT --out OUT [--compact]
+                                         [--attention-mode {dense,sparse}]
+                                         [--disk-reserve-gb DISK_RESERVE_GB] [--threads THREADS]
+                                         [--nice NICE]
+
+options:
+  -h, --help            show this help message and exit
+  --checkpoint CHECKPOINT
+                        Verified backbone checkpoint directory
+  --out OUT             Destination inference export directory
+  --compact             Write compact release export (mesh-relay-compact-export:1)
+  --attention-mode {dense,sparse}
+  --disk-reserve-gb DISK_RESERVE_GB
+  --threads THREADS     Bound CPU threads (default 4; 0 = unbounded)
+  --nice NICE           POSIX niceness increment (default 10; 0 = unchanged)
 ```
 
 ## Learner join
@@ -2413,6 +2485,488 @@ options:
   --label LABEL
   --git-ref GIT_REF    Optional git commit/ref to build release from
   --stage-only
+```
+
+## Multi-host fleet planner
+
+`python -m ops.launch.fine3.fleet.fleetctl`
+
+```text
+usage: fleetctl.py [-h]
+                   {preflight,plan,bootstrap,keys,genesis,pin,distribute,up,audit-keys,revoke-host-certs,status,pause,resume,gate,renew,source-reissue,stop,restart-role,replace-host,rotate,reenter,store-restore,store-authorize,join-command}
+                   ...
+
+The operator's one tool: from an inventory of blank hosts to a running, supervised control plane.
+
+    fleetctl plan       check the inventory against the production rules; write the plan, the unit files, the
+                        firewall rules and the two ceremony sheets (nothing is touched)
+    fleetctl bootstrap  make every host ready (user, release, directories, units, firewall, limits) and make
+                        the host-local keys on their own hosts
+    fleetctl genesis    conduct the ceremony: sheet 1 (prepare) on the ceremony host, the control store voters,
+                        sheet 2 (finalize), the root key pin on every host
+    fleetctl up         distribute to each host what its roles read, then start the roles in order with a
+                        health gate between the steps
+    fleetctl status     every unit of every host, restarts, alarms
+
+    also: keys, pin, distribute, audit-keys, stop, restart-role, replace-host, rotate, reenter, join-command,
+          pause, resume, renew, gate
+
+Every health gate runs ON the host it judges, through the same transport as everything else (plain ssh on
+real hosts): the operator's machine needs no route to a role's port and the firewall opens none for it.
+The kit never makes, reads or copies the root key: in a production run the two ceremony sheets are run by
+the operator where the root key lives, and the kit only verifies the public half against the digest the
+operator read from his own ceremony output.
+
+positional arguments:
+  {preflight,plan,bootstrap,keys,genesis,pin,distribute,up,audit-keys,revoke-host-certs,status,pause,resume,gate,renew,source-reissue,stop,restart-role,replace-host,rotate,reenter,store-restore,store-authorize,join-command}
+    preflight           facts of every host of an inventory; changes nothing, needs no plan
+    audit-keys          on every host: each private-looking file, its owner and mode, judged
+                        against the plan
+    revoke-host-certs   a host is lost: name every certificate whose key it held in the run's
+                        revocation list (the control store then refuses them)
+    status              one screen: the operations lane's seven answers, the units of every host,
+                        the watchers' alarms
+    pause               pause the trunk of the whole run (the halt-resume operator key)
+    resume              resume the run after `fleetctl pause` (the halt-resume operator key)
+    gate                the launch checklist for this fleet (go_no_go.py), run on the ceremony
+                        host
+    renew               what expires, where, when, who can renew it; and the renewal where the
+                        tree offers one
+
+options:
+  -h, --help            show this help message and exit
+```
+
+### Multi-host fleet planner: `preflight`
+
+```text
+usage: fleetctl.py preflight [-h] --inventory INVENTORY [--out OUT] [--host HOST]
+                             [--pxp2p-x86_64 PXP2P_X86_64] [--pxp2p-aarch64 PXP2P_AARCH64]
+
+options:
+  -h, --help            show this help message and exit
+  --inventory INVENTORY
+  --out OUT             where the report is written (default ./preflight.json)
+  --host HOST           only this host (repeatable)
+  --pxp2p-x86_64 PXP2P_X86_64
+                        optional x86_64 sidecar binary to probe before bootstrap
+  --pxp2p-aarch64 PXP2P_AARCH64
+                        optional aarch64 sidecar binary to probe before bootstrap
+```
+
+### Multi-host fleet planner: `plan`
+
+```text
+usage: fleetctl.py plan [-h] [--plan-dir PLAN_DIR] --inventory INVENTORY [--ceremony NAME=VALUE]
+                        [--explain]
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+  --ceremony NAME=VALUE
+                        a value of ceremony.env (CANON_ROOT, VAL_DIR, MIX_WEIGHTS, CIDX_DIR,
+                        LR_SCHED, ...)
+  --explain             print what bootstrap, genesis, distribute and up will do on each host;
+                        touch and write nothing
+```
+
+### Multi-host fleet planner: `bootstrap`
+
+```text
+usage: fleetctl.py bootstrap [-h] --plan-dir PLAN_DIR [--inventory INVENTORY] [--host HOST]
+                             [--check] [--no-keys] [--pxp2p-x86_64 PXP2P_X86_64]
+                             [--etcd-x86_64 ETCD_X86_64] [--pxp2p-aarch64 PXP2P_AARCH64]
+                             [--etcd-aarch64 ETCD_AARCH64] [--rebuild-release]
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+  --host HOST
+  --check               change nothing; report what would change
+  --no-keys
+  --pxp2p-x86_64 PXP2P_X86_64
+  --etcd-x86_64 ETCD_X86_64
+  --pxp2p-aarch64 PXP2P_AARCH64
+  --etcd-aarch64 ETCD_AARCH64
+  --rebuild-release
+```
+
+### Multi-host fleet planner: `keys`
+
+```text
+usage: fleetctl.py keys [-h] --plan-dir PLAN_DIR [--inventory INVENTORY]
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+```
+
+### Multi-host fleet planner: `genesis`
+
+```text
+usage: fleetctl.py genesis [-h] --plan-dir PLAN_DIR [--inventory INVENTORY] [--execute]
+                           [--after-prepare] [--trust-root-sha256 TRUST_ROOT_SHA256]
+                           [--ceremony-timeout-s CEREMONY_TIMEOUT_S] [--no-relay-start]
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+  --execute             proof runs only: run the two sheets on the ceremony host
+  --after-prepare
+  --trust-root-sha256 TRUST_ROOT_SHA256
+  --ceremony-timeout-s CEREMONY_TIMEOUT_S
+  --no-relay-start      end after the pin; `fleetctl up` starts the relays
+```
+
+### Multi-host fleet planner: `pin`
+
+```text
+usage: fleetctl.py pin [-h] --plan-dir PLAN_DIR [--inventory INVENTORY] --trust-root-sha256
+                       TRUST_ROOT_SHA256 [--host HOST]
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+  --trust-root-sha256 TRUST_ROOT_SHA256
+  --host HOST
+```
+
+### Multi-host fleet planner: `distribute`
+
+```text
+usage: fleetctl.py distribute [-h] --plan-dir PLAN_DIR [--inventory INVENTORY] [--host HOST]
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+  --host HOST
+```
+
+### Multi-host fleet planner: `up`
+
+```text
+usage: fleetctl.py up [-h] --plan-dir PLAN_DIR [--inventory INVENTORY] [--no-distribute]
+                      [--no-audit] [--no-gate]
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+  --no-distribute
+  --no-audit            start the roles even when the key audit flags a file
+  --no-gate             do not end with the launch checklist (`fleetctl gate`)
+```
+
+### Multi-host fleet planner: `audit-keys`
+
+```text
+usage: fleetctl.py audit-keys [-h] --plan-dir PLAN_DIR [--inventory INVENTORY] [--host HOST]
+                              [--verbose] [--json] [--table]
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+  --host HOST
+  --verbose             list every private file, not only the flagged ones
+  --json
+  --table               print the table of every private file of a run and stop
+```
+
+### Multi-host fleet planner: `revoke-host-certs`
+
+```text
+usage: fleetctl.py revoke-host-certs [-h] --plan-dir PLAN_DIR [--inventory INVENTORY] --host HOST
+                                     [--execute]
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+  --host HOST
+  --execute             a proof run only: run it on the ceremony host and distribute the list
+```
+
+### Multi-host fleet planner: `status`
+
+```text
+usage: fleetctl.py status [-h] --plan-dir PLAN_DIR [--inventory INVENTORY] [--units]
+                          [--units-only] [--json]
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+  --units               also every unit on its own line
+  --units-only          the kit's unit table alone (no status command is run on the hosts)
+  --json
+```
+
+### Multi-host fleet planner: `pause`
+
+```text
+usage: fleetctl.py pause [-h] --plan-dir PLAN_DIR [--inventory INVENTORY] [--execute]
+                         [--operator-seed-file OPERATOR_SEED_FILE] [--status]
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+  --execute             proof runs only: sign with the seed named by --operator-seed-file
+  --operator-seed-file OPERATOR_SEED_FILE
+                        proof runs with --execute: the seed ON the ceremony host
+  --status              what is paused now (no key)
+```
+
+### Multi-host fleet planner: `resume`
+
+```text
+usage: fleetctl.py resume [-h] --plan-dir PLAN_DIR [--inventory INVENTORY] [--execute]
+                          [--operator-seed-file OPERATOR_SEED_FILE]
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+  --execute             proof runs only: sign with the seed named by --operator-seed-file
+  --operator-seed-file OPERATOR_SEED_FILE
+                        proof runs with --execute: the seed ON the ceremony host
+```
+
+### Multi-host fleet planner: `gate`
+
+```text
+usage: fleetctl.py gate [-h] --plan-dir PLAN_DIR [--inventory INVENTORY] --stage
+                        {internal,invited,public} [--only ONLY] [--json]
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+  --stage {internal,invited,public}
+  --only ONLY
+  --json
+```
+
+### Multi-host fleet planner: `renew`
+
+```text
+usage: fleetctl.py renew [-h] --plan-dir PLAN_DIR [--inventory INVENTORY] [--list] [--alarms]
+                         [--warn-days WARN_DAYS] [--json] [--timer] [--stage] [--execute]
+                         [--operator-seed-file OPERATOR_SEED_FILE] [--valid-s VALID_S] [--now]
+                         [--relay RELAY] [--accept-known-defect]
+                         [{,admission-asn,admission-record,bootstrap-source,control-service-cert,join-cert,join-token,operator-cert,owner-qualification,relay-record,role-cert,tls-ca,tls-cert}]
+
+positional arguments:
+  {,admission-asn,admission-record,bootstrap-source,control-service-cert,join-cert,join-token,operator-cert,owner-qualification,relay-record,role-cert,tls-ca,tls-cert}
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+  --list
+  --alarms              check per-host relay renewal status.json and raise alarms on
+                        failure/expiry
+  --warn-days WARN_DAYS
+  --json
+  --timer               print a timer for the operator's machine that runs `renew bootstrap-
+                        source`
+  --stage               role-cert: sign and carry the next certificate of every relay that is not
+                        a control member
+  --execute             --stage in a proof run: run the operator's signing step on the ceremony
+                        host
+  --operator-seed-file OPERATOR_SEED_FILE
+                        --stage --execute: the run operator's seed ON the ceremony host
+  --valid-s VALID_S     --stage: a lifetime SHORTER than the run's sealed role_ttl_ms (never
+                        longer)
+  --now                 --stage: the host installs it at its next look, not when the one in use is
+                        due
+  --relay RELAY         --stage: this relay index only
+  --accept-known-defect
+                        --stage: go on although an installed renewal stops head publication in
+                        this tree (rehearsals only)
+```
+
+### Multi-host fleet planner: `source-reissue`
+
+```text
+usage: fleetctl.py source-reissue [-h] --plan-dir PLAN_DIR [--inventory INVENTORY]
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+```
+
+### Multi-host fleet planner: `stop`
+
+```text
+usage: fleetctl.py stop [-h] --plan-dir PLAN_DIR [--inventory INVENTORY] [--all] [--host HOST]
+                        [--role ROLE]
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+  --all
+  --host HOST
+  --role ROLE
+```
+
+### Multi-host fleet planner: `restart-role`
+
+```text
+usage: fleetctl.py restart-role [-h] --plan-dir PLAN_DIR [--inventory INVENTORY] --host HOST
+                                instance
+
+positional arguments:
+  instance
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+  --host HOST
+```
+
+### Multi-host fleet planner: `replace-host`
+
+```text
+usage: fleetctl.py replace-host [-h] --plan-dir PLAN_DIR [--inventory INVENTORY] --host HOST
+                                [--new-ssh NEW_SSH] [--new-private-addr NEW_PRIVATE_ADDR]
+                                [--new-public-addr NEW_PUBLIC_ADDR] [--restored-keys] [--dry-run]
+                                [--execute] [--operator-seed-file OPERATOR_SEED_FILE]
+                                [--rotation-seed-file ROTATION_SEED_FILE] [--rotate-validator]
+                                [--pxp2p-x86_64 PXP2P_X86_64] [--etcd-x86_64 ETCD_X86_64]
+                                [--pxp2p-aarch64 PXP2P_AARCH64] [--etcd-aarch64 ETCD_AARCH64]
+                                [--rebuild-release]
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+  --host HOST           the role host of the plan whose machine is gone
+  --new-ssh NEW_SSH     how the new machine is reached (same addresses)
+  --new-private-addr NEW_PRIVATE_ADDR
+  --new-public-addr NEW_PUBLIC_ADDR
+  --restored-keys
+  --dry-run
+  --execute             proof runs only: run the steps that need an operator seed through the
+                        transport (otherwise each is printed for the operator and the command
+                        waits)
+  --operator-seed-file OPERATOR_SEED_FILE
+                        the run operator's seed ON the ceremony host (relay role certificates, the
+                        retirement of a lost relay's record); default: the ceremony's
+                        keys/operator.seed
+  --rotation-seed-file ROTATION_SEED_FILE
+                        the seed of operator_keys.halt_resume_operator_pub ON the ceremony host:
+                        it orders a validator rotation
+  --rotate-validator    replace the lost validator by a new key (a rotation ordered with the
+                        operator key). NOT the default: in this tree the relays' sidecars refuse
+                        the first head after an admission the new validator signed (rehearsal r5)
+  --pxp2p-x86_64 PXP2P_X86_64
+  --etcd-x86_64 ETCD_X86_64
+  --pxp2p-aarch64 PXP2P_AARCH64
+  --etcd-aarch64 ETCD_AARCH64
+  --rebuild-release
+```
+
+### Multi-host fleet planner: `rotate`
+
+```text
+usage: fleetctl.py rotate [-h] --plan-dir PLAN_DIR [--inventory INVENTORY] [--remove REMOVE]
+                          [--add-id ADD_ID] [--add-pubkey-hex ADD_PUBKEY_HEX]
+                          [--add-pubkey-json ADD_PUBKEY_JSON]
+                          [--operator-seed-file OPERATOR_SEED_FILE] [--execute]
+                          {validator,notes}
+
+positional arguments:
+  {validator,notes}
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+  --remove REMOVE
+  --add-id ADD_ID
+  --add-pubkey-hex ADD_PUBKEY_HEX
+                        not used: the step reads the new validator's <id>.pub.json
+  --add-pubkey-json ADD_PUBKEY_JSON
+                        the new validator's <id>.pub.json ON the ceremony host (default:
+                        <etc>/ceremony/pubkeys/<add-id>.pub.json)
+  --operator-seed-file OPERATOR_SEED_FILE
+                        proof runs with --execute: the operator key's seed ON the ceremony host
+  --execute
+```
+
+### Multi-host fleet planner: `reenter`
+
+```text
+usage: fleetctl.py reenter [-h] --plan-dir PLAN_DIR [--inventory INVENTORY] [--execute]
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+  --execute
+```
+
+### Multi-host fleet planner: `store-restore`
+
+```text
+usage: fleetctl.py store-restore [-h] --plan-dir PLAN_DIR [--inventory INVENTORY]
+                                 [--target-host TARGET_HOST] [--from-snapshot FROM_SNAPSHOT]
+                                 [--bump-revision BUMP_REVISION] [--etcdctl ETCDCTL] [--mark-only]
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+  --target-host TARGET_HOST
+                        host taking over the three voters (default: standby store host)
+  --from-snapshot FROM_SNAPSHOT
+                        snapshot file path on target host instead of standby data dir
+  --bump-revision BUMP_REVISION
+                        raise restored store revision by this much (default 1,000,000)
+  --etcdctl ETCDCTL     etcdctl binary path on target host (default <bin>/etcdctl or PATH)
+  --mark-only           stop after marking store-restore/pending so operator can repoint DNS first
+```
+
+### Multi-host fleet planner: `store-authorize`
+
+```text
+usage: fleetctl.py store-authorize [-h] --plan-dir PLAN_DIR [--inventory INVENTORY]
+                                   [--last-lost-head-seq LAST_LOST_HEAD_SEQ]
+                                   [--operator-seed-file OPERATOR_SEED_FILE] [--execute]
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+  --last-lost-head-seq LAST_LOST_HEAD_SEQ
+                        newest head seq seen by any surviving relay/validator (default: restored +
+                        1)
+  --operator-seed-file OPERATOR_SEED_FILE
+                        proof runs with --execute: halt-resume operator seed ON ceremony host
+  --execute
+```
+
+### Multi-host fleet planner: `join-command`
+
+```text
+usage: fleetctl.py join-command [-h] --plan-dir PLAN_DIR [--inventory INVENTORY] --os {linux,mac}
+
+options:
+  -h, --help            show this help message and exit
+  --plan-dir PLAN_DIR
+  --inventory INVENTORY
+  --os {linux,mac}
 ```
 
 ## Public-parameters server

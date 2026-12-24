@@ -1620,6 +1620,25 @@ class _Base:
         """Scheduling lane: a failed relay must not occupy every poll worker."""
         return self._shard_index(fragment_id) if self.shard_reads else 0
 
+    def fetch_absolute_meta(self, fragment_id: int, version: int) -> dict | None:
+        """Metadata-only query for the newest absolute at or below ``version`` (-1 = newest).
+
+        Returns ``{"fragment_id", "version", "digest", "cid", "term", "nbytes", "url"}`` or None.
+        Transfers no payload bytes so a local verified published blob cache can hit by ``cid``.
+        """
+        meta, _ = self._call_sharded(
+            lambda stub: th.parse_absolute_stream(self._blob_stream(
+                stub.TrunkFetchAbsolute,
+                pb.TrunkAbsoluteRequest(
+                    run_id=self.run_id, fragment_id=int(fragment_id), version=int(version),
+                    metadata_only=True,
+                ),
+                what="fetch_absolute_meta",
+            )),
+            what="fetch_absolute_meta", fragment_id=int(fragment_id),
+        )
+        return meta
+
     def fetch_absolute(self, fragment_id: int, version: int) -> tuple[int, bytes]:
         """(version, bf16 absolute bytes): the newest absolute at or below
         ``version`` (-1 = newest). TrunkTransportError when none exists."""

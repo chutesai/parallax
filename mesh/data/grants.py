@@ -4622,6 +4622,11 @@ class DataAuthority:
             })
         return out
 
+    @staticmethod
+    def _is_permanent_reclaim(reason: str, epoch: int) -> bool:
+        """True when a learner-reclaimed row permanently closes ``(pid, inc)``."""
+        return int(epoch) <= 0 or str(reason).startswith(('revoked', 'fenced', 'incarnation_superseded'))
+
     def reclaim_departed_learner(
         self,
         pid: str,
@@ -4630,11 +4635,13 @@ class DataAuthority:
         reason: str = 'session_ended',
         session_epoch: int | None = None,
     ) -> T.Outcome:
-        """Atomically reclaim all uncompleted ranges of a departed two-tier learner exactly once.
+        """Atomically reclaim all uncompleted ranges of a departed two-tier learner.
 
         Records ``reclaimed_session_epoch`` so old proofs from the departed session remain refused,
         while allowing the same incarnation to open a new session (higher ``session_epoch``) after
-        a non-revocation session lapse (Item 5 / N6).
+        a non-revocation session lapse (Item 5 / N6). When the same incarnation later departs again
+        or is permanently superseded/revoked/fenced, any grants acquired after the prior session-lapse
+        reclaim are still reclaimed and ``learner-reclaimed`` is updated with a monotonic ``reclaim_gen``.
         """
         from mesh.control import learner_tier as _LT
         if not _LT.is_enabled(self.ro):
@@ -4651,44 +4658,69 @@ class DataAuthority:
             if ptr is not None and int(ptr['incarnation']) == int(inc):
                 target_epoch = int(ptr['session_epoch'])
 
+        req_permanent = self._is_permanent_reclaim(reason, target_epoch)
+        if req_permanent:
+            target_epoch = 0
+
         rec_key = S.rest('learner-reclaimed', pid, inc)
+        pk, ik = S.rest('grant-index', pid), S.rest('grant-index', pid, inc)
         existing_rec_row = self.store.get(self.p.key(rec_key))[0]
+        existing_iidx_row = self.store.get(self.p.key(ik))[0]
+        ex_active = 0
+        if existing_iidx_row is not None:
+            try:
+                ex_active = int(cbor.decode(existing_iidx_row.value).get('active_count', 0))
+            except Exception:
+                ex_active = 1
+        ex_gen = 0
         if existing_rec_row is not None:
             try:
                 ex_doc = cbor.decode(existing_rec_row.value)
                 ex_epoch = int(ex_doc.get('reclaimed_session_epoch', 0))
+                ex_reason = str(ex_doc.get('reason', ''))
+                ex_gen = int(ex_doc.get('reclaim_gen', 0))
             except Exception:
                 ex_epoch = 0
-            if target_epoch <= 0 or ex_epoch >= target_epoch:
+                ex_reason = ''
+                ex_gen = 0
+            ex_permanent = self._is_permanent_reclaim(ex_reason, ex_epoch)
+            if ex_active == 0 and (ex_permanent or (not req_permanent and ex_epoch >= target_epoch)):
                 self._learner_ranges_by_subject.pop((str(pid), int(inc)), None)
                 return T.Outcome(D.OK)
 
-        pk, ik = S.rest('grant-index', pid), S.rest('grant-index', pid, inc)
+        next_gen = ex_gen + 1
         ix = S.rest('replay', 'index', self.scope(pid, inc))
         for chunk in range(self.ro['max_outstanding_ranges'] + 1):
-            q = T.q_key('lt-reclaim', pid, inc, target_epoch, chunk)
+            q = T.q_key('lt-reclaim', pid, inc, 'perm' if req_permanent else target_epoch, next_gen, chunk)
             payload = dict(
                 participant_id=pid,
                 incarnation=inc,
                 reason=str(reason),
                 session_epoch=target_epoch,
+                reclaim_gen=next_gen,
                 chunk=chunk,
             )
 
             def build(r):
                 tx = self._base(r)
                 cur_rec_row = r.get(rec_key)
+                own = self._own_ranges(r, pid, inc)
+                cur_ep = 0
+                cur_gen = 0
+                cur_permanent = False
                 if cur_rec_row is not None:
                     cur_doc = cbor.decode(cur_rec_row.value)
                     cur_ep = int(cur_doc.get('reclaimed_session_epoch', 0))
-                    if target_epoch <= 0 or cur_ep >= target_epoch:
+                    cur_reason = str(cur_doc.get('reason', ''))
+                    cur_gen = int(cur_doc.get('reclaim_gen', 0))
+                    cur_permanent = self._is_permanent_reclaim(cur_reason, cur_ep)
+                    if not own and (cur_permanent or (not req_permanent and cur_ep >= target_epoch)):
                         tx.row(rec_key, cur_rec_row)
                         tx.receipt(q, T.payload_hash(payload), 'OK', self.binding)
                         return tx
                 c = self._accounting(tx, r)
                 _, pidx = self._index(r, pid)
                 _, iidx = self._index(r, pid, inc)
-                own = self._own_ranges(r, pid, inc)
                 require(iidx['active_count'] == len(own), message='ACCOUNTING_MISMATCH lt-reclaim index')
                 selected = own[:1]
                 n, released, young_n, young_count = 0, 0, 0, 0
@@ -4748,12 +4780,19 @@ class DataAuthority:
                     )
                     self._counter_write(tx, c, r)
                 if len(own) <= len(selected):
+                    if req_permanent:
+                        new_epoch = 0
+                    elif cur_rec_row is not None and not cur_permanent and target_epoch <= cur_ep and selected:
+                        new_epoch = cur_ep + 1
+                    else:
+                        new_epoch = target_epoch
                     rec_doc = {
                         'v': 1,
                         'participant_id': pid,
                         'incarnation': int(inc),
                         'reason': str(reason),
-                        'reclaimed_session_epoch': target_epoch,
+                        'reclaimed_session_epoch': new_epoch,
+                        'reclaim_gen': max(next_gen, cur_gen + 1),
                         'reclaimed_unix_ms': int(self.clock()),
                     }
                     req_index_row = r.get(S.rest('request-index', pid, inc))
@@ -4779,12 +4818,25 @@ class DataAuthority:
             if not out.ok:
                 return out
             check_row = self.store.get(self.p.key(rec_key))[0]
-            if check_row is not None:
+            check_iidx = self.store.get(self.p.key(ik))[0]
+            c_active = 0
+            if check_iidx is not None:
                 try:
-                    c_ep = int(cbor.decode(check_row.value).get('reclaimed_session_epoch', 0))
+                    c_active = int(cbor.decode(check_iidx.value).get('active_count', 0))
+                except Exception:
+                    c_active = 1
+            if check_row is not None and c_active == 0:
+                try:
+                    c_doc = cbor.decode(check_row.value)
+                    c_ep = int(c_doc.get('reclaimed_session_epoch', 0))
+                    c_reason = str(c_doc.get('reason', ''))
+                    c_gen = int(c_doc.get('reclaim_gen', 0))
                 except Exception:
                     c_ep = 0
-                if target_epoch <= 0 or c_ep >= target_epoch:
+                    c_reason = ''
+                    c_gen = 0
+                c_permanent = self._is_permanent_reclaim(c_reason, c_ep)
+                if c_permanent or (not req_permanent and c_ep >= target_epoch and c_gen >= next_gen):
                     self._learner_ranges_by_subject.pop((str(pid), int(inc)), None)
                     return out
         return T.Outcome(D.REFUSED_LIMIT, detail='lt-reclaim exceeded outstanding range bound')

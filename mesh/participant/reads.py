@@ -266,6 +266,8 @@ class ParticipantReads:
             yield
         finally:
             self._export_scope.on = previous
+            if not previous and (self.local_cache_hits or self.mirror_fetches or self.network_fetches):
+                self._print_sources(final=True)
 
     def _in_export_scope(self) -> bool:
         return bool(getattr(self._export_scope, "on", False))

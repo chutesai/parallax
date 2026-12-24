@@ -39,7 +39,7 @@ $C offhost-keys --out $WORK/offhost_keys
 
 ```bash
 $C template --shape $SHAPE --out $WORK/template.json --port-base $PORT_BASE \
-  --tokens-per-step 65536 --physical-inner-lr-ppm 300 --checkpoint-min-free-gib 80 --owner-host-slots 4 \
+  --tokens-per-step 65536 --physical-inner-lr-ppm 300 --checkpoint-free --owner-host-slots 4 \
   --set relay_tier_policy.relay_session_recovery=true --set relay_tier_policy.authority_loss_exit_s=120 \
   --set update_guards.recorded_ledger=true
 ```
@@ -73,7 +73,7 @@ $C wait etcd --work-dir $WORK --timeout-s 90
 
 ```bash
 $L finalize $PRODUCTION_FLAG --work-dir $WORK --template $WORK/template.json --relay-ip $HOST_A \
-  --accum-rows 16 --microbatch-rows 1 --rate-mib-s 50.0 --checkpoint-every-minutes 45 \
+  --accum-rows 16 --microbatch-rows 1 --rate-mib-s 50.0 --checkpoint-free \
   --trunk-outage relay_loss_wait_s=3600,refused_completion_abandon_s=120,no_progress_exit_s=7200,generation_from_records=on \
   --view-handoff-budget-s 60 --trunk-publication-zstd-level 1 --trunk-publication-zstd-library "$ZSTD_LIB" \
   --trunk-offer-coding compact1 --owner-host-genesis-bank $WORK/owner_genesis_bank --pxp2p $PXP2P

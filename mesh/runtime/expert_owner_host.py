@@ -1026,6 +1026,9 @@ class SlotWorker:
         self.folds: list[dict[str, Any]] = []
         self.rekeys: list[dict[str, Any]] = []
         self.publishes: list[dict[str, Any]] = []
+        self.evidence_admitted = 0
+        self.unchanged_digest_versions = 0
+        self._last_checksum: dict[str, str] = {}
         self.replayed_folds = 0
         self.replay_s = 0.0
         self.phase = "starting"
@@ -1996,23 +1999,26 @@ class SlotWorker:
         if first_copy:
             self._raw_by_local_ik[l_ik] = artifact.to_bytes()
         disp = self.controller.receive_evidence(worker_id, local, **kw)
-        if disp != EvidenceDisposition.ADMITTED and first_copy:
+        if disp == EvidenceDisposition.ADMITTED and not self._replaying:
+            self.evidence_admitted += 1
+        elif disp != EvidenceDisposition.ADMITTED and first_copy:
             self._raw_by_local_ik.pop(l_ik, None)
         return disp
 
     def _keep_idle_experts_healthy(self) -> None:
-        """Under a fold window an expert the kit holds no rows for is IDLE, not stuck.
+        """An expert a slot worker holds no pending work for is IDLE, not stuck.
 
         The kit ages every key in steps since its last fold and, past about a hundred, walks its
         recovery ladder for a stuck key: a repair keyframe, then quarantine fences, each a new
-        version that is a full copy.  A slot worker's step clock is its own (one step per fold of
-        any of the slot's experts, one a second otherwise), so an expert whose rows are waiting
-        for their window, or that simply has none, reached that age in a minute or two: 251 of
-        1,052 version steps of a 256-learner run were such copies (an unpublished measurement/
-        launch_n256_w60_e9e14a9), each pulled by every learner that routes to the expert.  Here
-        the age of every expert that is healthy and has nothing handed to the kit is restarted;
-        an expert whose handed-over rows the kit does not fold keeps ageing, and the ladder
-        still applies to it and to any key the kit marked for another reason."""
+        version that is a full copy whose quarantine refuses evidence naming an older base
+        version.  A slot worker's step clock is its own (one step per fold of any of the slot's
+        experts, one every few seconds otherwise), so an expert with no rows yet (during a
+        learner's cold join, in a small fleet, or while waiting for a fold window) reached that
+        age in about ten minutes and entered a quarantine-fence loop that rejected learners'
+        evidence.  Here the age of every expert that is healthy and has no pending rows or
+        in-flight recovery/fold work in the kit is restarted; an expert whose rows do not fold
+        or that has an open fold tail, restart pin, repair fence or uninstalled base keeps
+        ageing, and the ladder still applies to it and to any key already marked non-healthy."""
         if getattr(self, "_idle_health_step", None) == int(self.step):
             return          # ages are counted in steps: nothing to restart until the step moves
         self._idle_health_step = int(self.step)
@@ -2021,17 +2027,45 @@ class SlotWorker:
 
         records = self.controller._key_recovery()
         in_flight = {local_key for local_key, _idents in self._window_in_flight.values()}
+        check_kit = not bool(getattr(self, "_replaying", False))
+        if check_kit and not self.controller.fold_policy_ready(int(self.step)):
+            return
+        inbox = self.controller.evidence_inbox if check_kit else None
+        pending_folds = (getattr(self.controller, "_pending_owner_folds", None) or ()) if check_kit else ()
+        restart_pins = (getattr(self.bridge, "_restart_epoch_pins", None) or ()) if check_kit else ()
+        resume_blocked = (getattr(self.controller, "_resume_keyframe_blocked", None) or ()) if check_kit else ()
+        open_txns = set(self.controller._open_fold_transactions() or ()) if check_kit else ()
+        fleet_clock_fn = None
+        if check_kit:
+            from mesh.runtime.fold_cadence import fleet_clock as _fleet_clock
+            fleet_clock_fn = _fleet_clock
         wall = time.time()
         for layer in range(self.shape["layers"]):
+            rt = self.runtimes[layer] if check_kit else None
+            if check_kit and rt.config.fold_every_tokens and not fleet_clock_fn(rt).observed:
+                continue
+            q_flags = getattr(rt, "quarantined_experts", None) if check_kit else None
             for j in range(self.n_local):
                 key = ExpertStateKey(layer, j)
                 if key in in_flight:
+                    continue
+                if check_kit and (
+                    inbox.pending_for_key(key)
+                    or key in pending_folds
+                    or key in restart_pins
+                    or key in resume_blocked
+                    or key in open_txns
+                    or self.bridge.fold_in_progress(key)
+                    or (q_flags is not None and bool(q_flags[j]))
+                    or self.bridge.issued_floor(key) > int(rt.base_versions[j])
+                ):
                     continue
                 record = records.get(key)
                 if record is None:
                     records[key] = KeyRecovery(last_step=int(self.step), last_at=wall)
                 elif record.state == "HEALTHY":
                     record.last_step = max(int(record.last_step), int(self.step))
+                    record.last_at = wall
 
     def _release_due_windows(self) -> int:
         """Hand the kit the rows of every expert whose window has closed.  An expert whose
@@ -2141,6 +2175,12 @@ class SlotWorker:
         recent.append([self._l2g_ik.get(l_ik, l_ik) for l_ik in local_ids])
         del recent[:-RECENT_FOLDS_KEPT]
         self._last_journalled[wk_s] = int(art.manifest.new_version)
+        prev_cs = self._last_checksum.get(wk_s) or str(getattr(art.manifest, "base_checksum", "") or "")
+        new_cs = str(art.manifest.new_checksum or "")
+        if not self._replaying and prev_cs and new_cs and prev_cs == new_cs:
+            self.unchanged_digest_versions += 1
+        if new_cs:
+            self._last_checksum[wk_s] = new_cs
         self._dirty.add((int(wire_key.layer_index), int(wire_key.expert_id)))
         self._folds_since_ckpt += 1
         for l_ik in local_ids:
@@ -2197,6 +2237,12 @@ class SlotWorker:
                 self._census_note_replayed(key0.wire_key, int(art.manifest.new_version))
         if art is not None and not self._replaying:
             key = self._wire_key(art.manifest.key)
+            prev_cs = self._last_checksum.get(key.wire_key) or str(getattr(art.manifest, "base_checksum", "") or "")
+            new_cs = str(art.manifest.new_checksum or "")
+            if not prev_cs or (new_cs and prev_cs == new_cs):
+                self.unchanged_digest_versions += 1
+            if new_cs:
+                self._last_checksum[key.wire_key] = new_cs
             nbytes = self.journal.append({
                 "v": 1, "slot": self.slot, "term": self.term, "wire_key": key.wire_key,
                 "layer": int(key.layer_index), "expert": int(key.expert_id),
@@ -2220,6 +2266,8 @@ class SlotWorker:
         )
 
     def _drive(self, *, mutate: bool = True) -> None:
+        if not self._replaying:
+            self._keep_idle_experts_healthy()
         self._release_due_windows()
         self.controller._fold_ready_owner_evidence(completed_step=self.step)
         self.controller._flush_state_batches(completed_step=self.step)
@@ -2625,6 +2673,7 @@ class SlotWorker:
             "vm_hwm_bytes": mem["vm_hwm_bytes"], "vm_rss_bytes": mem["vm_rss_bytes"],
             "folds_total": len(self.folds), "replayed_folds": self.replayed_folds, "replay_s": round(self.replay_s, 3),
             "keyframe_version_steps": len(self.rekeys),
+            "unchanged_digest_versions": int(getattr(self, "unchanged_digest_versions", 0)),
             "first_versions_from": getattr(self, "genesis_source", ""),
             "adapter_scale": {"alpha": getattr(self, "adapter_alpha", None), "scaling": getattr(self, "adapter_scaling", ""),
                               "from": getattr(self, "adapter_source", "")},
@@ -2656,9 +2705,11 @@ class SlotWorker:
             "refusals": {
                 **{k: float(v) for k, v in conn_metrics.items() if "refused" in k or "rejected" in k or "drop" in k},
                 **{k: float(v) for k, v in ctrl_metrics.items()
-                   if "refused" in k or "rejected" in k or "stale" in k or "subsample" in k or "deferred_ack" in k},
+                   if "refused" in k or "rejected" in k or "stale" in k or "subsample" in k or "deferred_ack" in k or "fenced" in k},
             },
+            "quarantine_evidence_fenced": float(ctrl_metrics.get("quarantine_evidence_fenced", 0.0)),
             "evidence_received": float(conn_metrics.get("evidence_received", 0.0)),
+            "evidence_admitted": int(getattr(self, "evidence_admitted", 0)),
             "non_cohort_refused": int(getattr(self, "non_cohort_refused", 0) or 0),
             "census": self._census_status(),
             "rows_dropped_by_reason": dict(getattr(self, "rows_dropped_by_reason", {}) or {}),
@@ -2737,11 +2788,13 @@ class SlotWorker:
                         # kit's poll).  Each fold is brought live and checkpointed before the next
                         # one starts: a fold that is journalled but not yet in a checkpoint is what
                         # a new holder has to replay.
+                        self._keep_idle_experts_healthy()
                         self._release_due_windows()
                         self.controller._fold_ready_owner_evidence(completed_step=self.step)
                         if len(self.folds) > folds_before:
                             self._settle_and_checkpoint()
                         mid = len(self.folds)
+                        self._keep_idle_experts_healthy()
                         self.controller._flush_state_batches(completed_step=self.step)
                         self.controller.poll(completed_step=self.step, mutate=True)
                         if len(self.folds) > mid:

@@ -1553,6 +1553,17 @@ class RelayRuntime:
                 raise DynError(
                     D.REFUSED_ROLE, "S1 relay is outside initial RelaySet (C-RC2-12)"
                 )
+        if self._control_member_cert_renewal_sealed():
+            cm_local = self.config.node_volume / "control-member-certs.cbor"
+            if cm_local.is_file():
+                try:
+                    cm_doc = cbor.decode(cm_local.read_bytes())
+                    for k in ("relay_cert", "control_member_cert", "head_signer_cert", "operator_cert", "peer_record"):
+                        raw = cm_doc.get(k)
+                        if isinstance(raw, (bytes, bytearray)) and raw:
+                            self.sink.put(ids.cid(bytes(raw)), bytes(raw))
+                except Exception:
+                    pass
         for v in values:
             self.trust.add_operator(v["operator_cert"])
             self._bootstrap_role(v["peer_id"], "relay")
@@ -1588,6 +1599,8 @@ class RelayRuntime:
         self._load_voters()
         self.control_seed = None
         if config.control_key is not None:
+            if self._head_signer_replacement_sealed():
+                self._refresh_head_signer_orders()
             # [DECISION] Initial-voter role chain is verified provisionally before
             # the first head. Full CRL/role revalidation follows before later signing.
             self._bootstrap_role(self.node.peer_id, "head-signer")
@@ -2025,7 +2038,16 @@ class RelayRuntime:
         """
         part = str(partition)
         if self.node.peer_id not in self.voters:
-            if not (allow_non_voter and domain == "grants" and self.node.peer_id in self.relays):
+            is_ordered_hs = (
+                self._head_signer_replacement_sealed()
+                and self.control_seed is not None
+                and (
+                    self.node.peer_id in getattr(getattr(self, "_hs_overlay", None), "authorized_head_signers", ())
+                    or (self._refresh_head_signer_orders() is not None
+                        and self.node.peer_id in getattr(getattr(self, "_hs_overlay", None), "authorized_head_signers", ()))
+                )
+            )
+            if not is_ordered_hs and not (allow_non_voter and domain == "grants" and self.node.peer_id in self.relays):
                 return None
         key = (domain, service) if part == "0" else (domain, service, part)
         if key in self.elections:
@@ -2077,6 +2099,17 @@ class RelayRuntime:
         cbor.check_iarray(values, ("peer_id",))
         self.voters = {}
         self.identities = {}
+        if self._control_member_cert_renewal_sealed():
+            cm_local = self.config.node_volume / "control-member-certs.cbor"
+            if cm_local.is_file():
+                try:
+                    cm_doc = cbor.decode(cm_local.read_bytes())
+                    for k in ("relay_cert", "control_member_cert", "head_signer_cert", "operator_cert", "peer_record"):
+                        raw = cm_doc.get(k)
+                        if isinstance(raw, (bytes, bytearray)) and raw:
+                            self.sink.put(ids.cid(bytes(raw)), bytes(raw))
+                except Exception:
+                    pass
         for v in values:
             op = self.trust.add_operator(v["operator_cert"])
             if v["peer_id"] != ids.peer_id(v["node_pubkey"]):
@@ -2252,6 +2285,10 @@ class RelayRuntime:
                     self._resume_or_reestablish_relay_session()
             elif self.ro['v'] == 2:
                 self._resume_or_reestablish_relay_session()
+            if self._control_member_cert_renewal_sealed():
+                self._refresh_control_member_certs()
+            if self._head_signer_replacement_sealed():
+                self._refresh_head_signer_orders()
             if (
                 format(self.store.cluster_id, "x")
                 != self.plan.cluster_genesis["etcd_cluster_id"]
@@ -2330,7 +2367,7 @@ class RelayRuntime:
         if self.ro['v'] == 2:
             if 'cpu_ownership' in self.ro or 'native_departure' in self.ro:
                 services.append((self.members_partition,'source-proj'))
-        if self._member_relay_copies_sealed():
+        if self._member_relay_copies_sealed() or self._relay_cert_renewal_sealed():
             # Sealed relay_tier_policy.member_relay_copies: the relay copies the ceremony installs in the
             # members and relays partitions need a projector of their own where the run has none.
             for extra in ((self.members_partition, 'source-proj'),
@@ -2401,6 +2438,21 @@ class RelayRuntime:
                 # Sealed relay_tier_policy.sidecar_admission_gate: the sidecar serves in full only the
                 # learners whose admission this relay verified (its live learner-tier sessions).
                 admitted_source=self._sidecar_admitted_rows)
+            if self._control_member_cert_renewal_sealed():
+                self.sidecar.peer_record_overlay = self._control_member_peer_overlay
+                self._refresh_control_member_certs()
+
+    def _control_member_peer_overlay(self) -> dict[bytes, bytes]:
+        if not self._control_member_cert_renewal_sealed():
+            return {}
+        try:
+            self._refresh_control_member_certs()
+        except Exception:
+            pass
+        overlay = getattr(self, "_cm_cert_overlay", None)
+        if overlay is None:
+            return {}
+        return dict(getattr(overlay, "cm_peer_records", {}))
 
     def _sidecar_admitted_rows(self):
         from mesh.discovery import admitted as _admitted
@@ -2756,6 +2808,28 @@ class RelayRuntime:
         except (StoreError, StoreUnavailable, AmbiguousCommit):
             return False
 
+    def _own_term_advanced_ahead_of_head(self) -> bool:
+        """Sealed ``control_member_cert_renewal`` / ``head_signer_replacement`` only: True when
+        THIS relay's live ``relays/0/relay-auth/<own>`` term is strictly ahead of the currently
+        accepted head's RelaySet entry for this relay. Only another head signer can publish the
+        head citing our new term; releasing ``services/heads`` avoids a self-deadlock."""
+        if not (self._control_member_cert_renewal_sealed() or self._head_signer_replacement_sealed()):
+            return False
+        try:
+            a = self.eligible_relays.sources.peek()
+            rec = next((r for r in a.relay_set["entries"] if r["peer_id"] == self.node.peer_id), None)
+            if rec is None:
+                return False
+            from mesh.control.relay_sessions import RELAY_AUTH
+            rp = S.Partition(self.binding["run_id"], "relays")
+            row, _ = self.store.get(rp.key(S.rest("relay-auth", self.node.peer_id)))
+            if row is None:
+                return False
+            auth = RELAY_AUTH.decode(row.value)
+            return int(auth["term"]) > int(rec["term"])
+        except Exception:
+            return False
+
     #: Sealed blackout_reentry: seconds a relay that yielded the heads lease does not campaign for it.
     BLACKOUT_STAND_BACK_S = 60.0
 
@@ -3066,8 +3140,10 @@ class RelayRuntime:
                     except T.Refuse as exc:
                         if (key == ('services', 'heads') and lead is not None
                                 and exc.status in (D.REFUSED_AUTH, D.REFUSED_RECEIPT)
-                                and self._heads_journal_resume_sealed()
-                                and self._own_session_gone_or_replaced()):
+                                and (
+                                    (self._heads_journal_resume_sealed() and self._own_session_gone_or_replaced())
+                                    or self._own_term_advanced_ahead_of_head()
+                                )):
                             # Sealed outage.heads_journal_resume only (without the key this clause re-raises
                             # and nothing else happens, as before). The heads leader's OWN authority proof is
                             # refused before any effect: its session rows are gone (REFUSED_AUTH) or were
@@ -3270,13 +3346,19 @@ class RelayRuntime:
                         out = project(self,election.p,lead.guard)
                         if not out.ok:raise DynError(out.status,out.detail)
                     elif key == ("services", "quorum"):
+                        self._refresh_control_member_certs()
                         out = self.quorum.init_membership(lead.guard)
                         if not out.ok:
                             raise DynError(out.status)
                         self._rebind_voter_members(lead.guard)
+                        self._sync_quorum_cert_renewals(lead.guard)
                     elif key == ("services", "heads"):
+                        self._refresh_control_member_certs()
+                        self._refresh_head_signer_orders()
                         self._publish(lead)
                     elif key == ("relays", "registry"):
+                        self._refresh_control_member_certs()
+                        self._refresh_head_signer_orders()
                         self._registry_leader_guard = lead.guard
                         self._poll_runtime_relay_membership(election.p, lead.guard)
                     self._archive_scopes(election.p, key[1], lead.guard)
@@ -4195,6 +4277,19 @@ class RelayRuntime:
             except DynError as exc:
                 if exc.status != D.REFUSED_PREDECESSOR:
                     raise
+        # Content-addressed fallback for runtime relay certificates and updated
+        # eligibility dependency vectors committed under relays/0/cert-blob/.
+        if isinstance(cid, (bytes, bytearray)):
+            cid_b = bytes(cid)
+            try:
+                relays_p = S.Partition(self.binding["run_id"], "relays")
+                row, _ = self.store.get(relays_p.key("cert-blob/" + cid_b.hex()))
+                if row is not None and row.value and ids.cid(row.value) == cid_b:
+                    raw = bytes(row.value)
+                    self.sink.put(cid_b, raw)
+                    return raw
+            except Exception:
+                pass
         return None
 
     def _cpu_source_blob(self, cid):
@@ -5326,8 +5421,19 @@ class RelayRuntime:
                 return self._source_project(partition, guard)
 
     def _source_project(self, partition, guard):
-        if partition.domain in ('members', 'relays') and self._member_relay_copies_sealed():
+        if partition.domain in ('members', 'relays') and (
+            self._member_relay_copies_sealed()
+            or self._relay_cert_renewal_sealed()
+            or self._control_member_cert_renewal_sealed()
+            or self._head_signer_replacement_sealed()
+        ):
             self._refresh_member_relay_copies(guard, partition)
+            if partition.domain == 'members' and (
+                self._relay_cert_renewal_sealed()
+                or self._control_member_cert_renewal_sealed()
+                or self._head_signer_replacement_sealed()
+            ):
+                self._refresh_relay_eligibility_copies(guard, partition)
             if partition.domain == 'relays' or ('cpu_ownership' not in self.ro and 'native_departure' not in self.ro):
                 return          # this projector exists only for the relay copies in such a run
         if partition == self.members_partition and 'cpu_ownership' in self.ro:
@@ -5457,6 +5563,12 @@ class RelayRuntime:
                 self.composition.project_member_ages(partition,guard)
                 self._project_cpu_screen(partition,guard)
         self._relay_copy_after = cursors
+        if (
+            self._relay_cert_renewal_sealed()
+            or self._control_member_cert_renewal_sealed()
+            or self._head_signer_replacement_sealed()
+        ) and partition.domain in P.AUTHORIZING:
+            self._refresh_relay_eligibility_copies(guard, partition)
 
         if not early_faa:
             self.composition.project_member_ages(partition, guard)
@@ -5779,6 +5891,260 @@ class RelayRuntime:
         tier = self.ro.get("relay_tier_policy") if isinstance(self.ro, dict) else None
         return isinstance(tier, dict) and tier.get("genesis_relays_ordinary") is True
 
+    def _relay_cert_renewal_sealed(self) -> bool:
+        """Sealed ``relay_tier_policy.relay_cert_renewal``: enables registry-issued eligibility
+        source renewal at same-key re-admission, cross-domain projection of updated eligibility
+        sources, and cryptographic expiry fencing of lapsed non-voter relays."""
+        tier = self.ro.get("relay_tier_policy") if isinstance(self.ro, dict) else None
+        return isinstance(tier, dict) and tier.get("relay_cert_renewal") is True
+
+    def _control_member_cert_renewal_sealed(self) -> bool:
+        """Sealed ``relay_tier_policy.control_member_cert_renewal``: enables in-place renewal of
+        control-relay/voter role certificates (relay, control-member, head-signer) committed by
+        the registry leader and overlaid onto VoterList/RelaySet/CertifiedRoles."""
+        tier = self.ro.get("relay_tier_policy") if isinstance(self.ro, dict) else None
+        return isinstance(tier, dict) and tier.get("control_member_cert_renewal") is True
+
+    def _head_signer_replacement_sealed(self) -> bool:
+        """Sealed ``relay_tier_policy.head_signer_replacement``: enables ordering a new head signer
+        signed by the dedicated operator key together with the validators' quorum (never root)."""
+        tier = self.ro.get("relay_tier_policy") if isinstance(self.ro, dict) else None
+        return isinstance(tier, dict) and tier.get("head_signer_replacement") is True
+
+    def _refresh_head_signer_orders(self) -> list[bytes]:
+        """Verify and overlay committed ``relays/0/head-signer-order/*`` records onto ``self.relays``
+        and ``self.sink``."""
+        if not self._head_signer_replacement_sealed():
+            return []
+        if getattr(self, "store", None) is None:
+            return []
+        from mesh.control.head_signer_order import HeadSignerOverlay
+
+        overlay = getattr(self, "_hs_overlay", None)
+        if overlay is None:
+            overlay = HeadSignerOverlay(
+                self.store,
+                self.ro,
+                self.binding,
+                root_pubkey=(self.config.run_dir / "root.pub").read_bytes(),
+                relays=self.relays,
+                sink=self.sink,
+                clock=self.clock,
+            )
+            self._hs_overlay = overlay
+        return overlay.refresh()
+
+    def _refresh_control_member_certs(self) -> list[bytes]:
+        """Apply committed ``relays/0/control-member-cert/<peer>`` records to in-memory voters,
+        relays, identities (runtime, quorum, publisher), peer_records, and sink."""
+        if not self._control_member_cert_renewal_sealed():
+            return []
+        if getattr(self, "store", None) is None or not getattr(self, "voters", None):
+            return []
+        from mesh.control.control_member_renewal import ControlMemberCertOverlay
+
+        overlay = getattr(self, "_cm_cert_overlay", None)
+        if overlay is None:
+            id_maps = [self.identities]
+            if getattr(self, "quorum", None) is not None and hasattr(self.quorum, "identities"):
+                id_maps.append(self.quorum.identities)
+            if getattr(self, "_publisher", None) is not None and hasattr(self._publisher, "identities"):
+                id_maps.append(self._publisher.identities)
+            sc_spec = getattr(getattr(self, "sidecar", None), "spec", None)
+            sc_peers = getattr(sc_spec, "peer_records", None) if sc_spec is not None else None
+            overlay = ControlMemberCertOverlay(
+                self.store,
+                self.binding,
+                root_pubkey=(self.config.run_dir / "root.pub").read_bytes(),
+                voters=self.voters,
+                relays=self.relays,
+                identity_maps=id_maps,
+                peer_records=sc_peers if isinstance(sc_peers, dict) else {},
+                sink=self.sink,
+                clock=self.clock,
+                own_peer=self.node.peer_id,
+            )
+            self._cm_cert_overlay = overlay
+        else:
+            sc_spec = getattr(getattr(self, "sidecar", None), "spec", None)
+            sc_peers = getattr(sc_spec, "peer_records", None) if sc_spec is not None else None
+            if isinstance(sc_peers, dict):
+                overlay.peer_records = sc_peers
+            for extra in (
+                getattr(getattr(self, "quorum", None), "identities", None),
+                getattr(getattr(self, "_publisher", None), "identities", None),
+            ):
+                if extra is not None and extra not in overlay.identity_maps:
+                    overlay.identity_maps.append(extra)
+        applied = overlay.refresh()
+        if getattr(self, "sidecar", None) is not None and getattr(self.sidecar, "peer_record_overlay", None) is None:
+            self.sidecar.peer_record_overlay = self._control_member_peer_overlay
+        return applied
+
+    def _sync_quorum_cert_renewals(self, guard) -> None:
+        """On the ``services/quorum`` leader: advance ``cluster/membership["membership_revision"]``
+        whenever committed control-member renewals change voter role certificates."""
+        if not self._control_member_cert_renewal_sealed():
+            return
+        self._refresh_control_member_certs()
+        overlay = getattr(self, "_cm_cert_overlay", None)
+        if overlay is None or getattr(self, "quorum", None) is None:
+            return
+        snap = overlay.committed_seq_map()
+        if not snap:
+            return
+        out = self.quorum.sync_cert_renewal_revision(guard, snap)
+        if out.ok:
+            overlay.refresh()
+
+    def _refresh_relay_eligibility_copies(self, guard, partition) -> None:
+        """Project updated ``relays/0/relay-eligibility/<peer>`` sources and matching cursors into
+        ``partition`` via ``CommittedCopies.evidence`` when ``relay_cert_renewal``,
+        ``control_member_cert_renewal``, or ``head_signer_replacement`` is sealed."""
+        if not (
+            self._relay_cert_renewal_sealed()
+            or self._control_member_cert_renewal_sealed()
+            or self._head_signer_replacement_sealed()
+        ) or partition.domain == "relays":
+            return
+        try:
+            from mesh.control.heads import CommittedCopies
+
+            source_partition = S.Partition(self.binding["run_id"], "relays")
+            src_rows, _ = self.store.range_prefix(source_partition.key("relay-eligibility/"))
+            for row in sorted(src_rows, key=lambda r_: r_.key):
+                suffix = source_partition.suffix_of(row.key)
+                ident = (partition.label, "elig:" + suffix)
+                if self._copy_tokens.get(ident) == row.mod_revision:
+                    continue
+                old_row, _ = self.store.get(partition.key(suffix))
+                src_elig = S.RELAY_ELIGIBILITY_SOURCE.decode(row.value)
+                peer_b = bytes(src_elig["peer_id"])
+                if old_row is None:
+                    if not self._head_signer_replacement_sealed():
+                        self._copy_tokens[ident] = row.mod_revision
+                        continue
+                    hs_row, _ = self.store.get(source_partition.key("head-signer-member/" + peer_b.hex()))
+                    if hs_row is None:
+                        self._copy_tokens[ident] = row.mod_revision
+                        continue
+                else:
+                    old_elig = S.RELAY_ELIGIBILITY_SOURCE.decode(old_row.value)
+                    if (
+                        old_elig["role_cert_cid"] == src_elig["role_cert_cid"]
+                        and old_elig["dependencies"] == src_elig["dependencies"]
+                        and int(old_elig["source_revision"]) >= int(src_elig["source_revision"])
+                    ):
+                        self._copy_tokens[ident] = row.mod_revision
+                        continue
+                # Stage the dependency vector and every referenced blob locally before importing.
+                dep_cid = bytes(src_elig["dependencies"])
+                dep_raw = self._publication_blob(dep_cid)
+                if dep_raw is None:
+                    continue
+                deps_list = cbor.decode(dep_raw)
+                missing_blob = False
+                for entry in deps_list:
+                    if self._publication_blob(bytes(entry["cid"])) is None:
+                        missing_blob = True
+                        break
+                if missing_blob:
+                    continue
+                relay_row, _ = self.store.get(source_partition.key("relay/" + peer_b.hex()))
+                if relay_row is not None:
+                    elig_digest = source_copy_digest(dict(
+                        copy_kind="relay",
+                        source_domain="relays",
+                        source_partition="0",
+                        source_lineage=self.binding["lineage_id"],
+                        source_generation=int(src_elig["source_generation"]),
+                        source_revision=int(src_elig["source_revision"]),
+                        payload_cid=ids.cid(relay_row.value),
+                    ))
+                else:
+                    elig_digest = ids.sha256(row.value)
+                origin = dict(
+                    domain="relays",
+                    partition="0",
+                    lineage_id=self.binding["lineage_id"],
+                    generation=int(src_elig["source_generation"]),
+                    revision=int(src_elig["source_revision"]),
+                    decision_digest=elig_digest,
+                    dependencies=dep_cid,
+                )
+                canonical_origin = cbor.decode(cbor.encode(origin))
+
+                def verify(payload, key=suffix, raw=row.value, origin=canonical_origin, row=row):
+                    current, _ = self.store.get(source_partition.key(key))
+                    return (
+                        current is not None
+                        and current.mod_revision == row.mod_revision
+                        and current.value == raw
+                        and payload["key"] == key
+                        and payload["value"] == raw
+                        and payload["source"] == origin
+                    )
+
+                copies = CommittedCopies(
+                    self.store,
+                    partition,
+                    self.binding,
+                    self.ro,
+                    leader=guard,
+                    verify_source=verify,
+                    read_blob=self._publication_blob,
+                    supported_run_versions=(self.ro["v"],),
+                )
+                out = copies.evidence(suffix, row.value, source=origin)
+                if out.ok:
+                    # Keep this partition's relay-auth / relay-sess aligned with relays/0 on the same live lease
+                    try:
+                        from mesh.control.client import Cmp, Put
+                        ak_suf = S.rest("relay-auth", peer_b)
+                        sk_suf = S.rest("relay-sess", peer_b)
+                        src_a, _ = self.store.get(source_partition.key(ak_suf))
+                        src_s, _ = self.store.get(source_partition.key(sk_suf))
+                        dst_a, _ = self.store.get(partition.key(ak_suf))
+                        if (
+                            src_a is not None and src_s is not None and src_a.lease > 0 and src_a.lease == src_s.lease
+                            and (dst_a is None or dst_a.value != src_a.value or dst_a.lease != src_a.lease)
+                        ):
+                            cmp_a = (
+                                Cmp(partition.key(ak_suf), "CREATE", "EQUAL", 0)
+                                if dst_a is None
+                                else Cmp(partition.key(ak_suf), "MOD", "EQUAL", dst_a.mod_revision)
+                            )
+                            self.store.txn(
+                                [cmp_a],
+                                [
+                                    Put(partition.key(ak_suf), src_a.value, src_a.lease),
+                                    Put(partition.key(sk_suf), src_s.value, src_s.lease),
+                                ],
+                                [],
+                            )
+                    except Exception:
+                        pass
+                    self._copy_tokens[ident] = row.mod_revision
+                    self.composition.projection_refusals.pop(ident, None)
+                    log.info(
+                        "RELAY_ELIGIBILITY_COPY_REFRESHED partition=%s key=%s source_revision=%d role_cert=%s",
+                        partition.label,
+                        suffix,
+                        int(src_elig["source_revision"]),
+                        bytes(src_elig["role_cert_cid"]).hex()[:16],
+                    )
+                else:
+                    self.composition.projection_refusals[ident] = (out.status.name, str(out.detail))
+                    log.warning(
+                        "RELAY_ELIGIBILITY_COPY_REFUSED partition=%s key=%s status=%s detail=%s",
+                        partition.label,
+                        suffix,
+                        out.status.name,
+                        out.detail,
+                    )
+        except Exception as exc:  # never end the projector's own loop
+            log.warning("RELAY_ELIGIBILITY_COPY_REFRESH_FAILED %s: %s", type(exc).__name__, exc)
+
     def _refresh_member_relay_copies(self, guard, partition=None):
         """Keep the relay copies of the members partition (and of the relays partition itself) equal
         to the committed relay records. Runs only when the run seals
@@ -5822,17 +6188,35 @@ class RelayRuntime:
                     self._copy_tokens[ident] = row.mod_revision
                     continue
                 self.sink.put(payload_cid, row.value)
+                eff_gen = relay["term"]
+                eff_rev = row.mod_revision
                 dependencies = ids.cid(cbor.encode([]))
+                if (
+                    relay["status"] == "active"
+                    and (
+                        self._relay_cert_renewal_sealed()
+                        or self._control_member_cert_renewal_sealed()
+                        or self._head_signer_replacement_sealed()
+                    )
+                ):
+                    erow, _ = self.store.get(source_partition.key("relay-eligibility/" + peer.hex()))
+                    if erow is not None:
+                        se = S.RELAY_ELIGIBILITY_SOURCE.decode(erow.value)
+                        if int(se["term"]) == int(relay["term"]):
+                            eff_gen = int(se["source_generation"])
+                            eff_rev = int(se["source_revision"])
+                            dependencies = bytes(se["dependencies"])
+                            self._publication_blob(dependencies)
                 value = dict(
                     v=1, term=old["term"] + 1, copy_kind="relay", source_domain="relays", source_partition="0",
-                    source_lineage=self.binding["lineage_id"], source_generation=relay["term"],
-                    source_revision=row.mod_revision, payload_cid=payload_cid,
+                    source_lineage=self.binding["lineage_id"], source_generation=eff_gen,
+                    source_revision=eff_rev, payload_cid=payload_cid,
                     payload_digest=ids.sha256(row.value), dependencies=dependencies,
                 )
                 value["decision_digest"] = source_copy_digest(value)
                 raw = P.SOURCE_COPY.encode(value)
                 origin = dict(domain="relays", partition="0", lineage_id=self.binding["lineage_id"],
-                              generation=relay["term"], revision=row.mod_revision,
+                              generation=eff_gen, revision=eff_rev,
                               decision_digest=value["decision_digest"], dependencies=dependencies)
                 canonical_origin = cbor.decode(cbor.encode(origin))
 
@@ -5843,7 +6227,7 @@ class RelayRuntime:
                             and payload["value"] == raw and payload["source"] == origin)
 
                 copies = CommittedCopies(self.store, dest, self.binding, self.ro, leader=guard,
-                                         verify_source=verify, read_blob=self.sink.get,
+                                         verify_source=verify, read_blob=self._publication_blob,
                                          supported_run_versions=(self.ro["v"],))
                 out = copies.relay(peer, raw, source=origin)
                 if out.ok:
@@ -5874,11 +6258,31 @@ class RelayRuntime:
         key = "relay-copy/" + relay["peer_id"].hex()
         old_row, _ = self.store.get(partition.key(key))
         old = P.SOURCE_COPY.decode(old_row.value) if old_row else None
-        if old and old["source_revision"] >= row.mod_revision:
+        eff_gen = relay["term"]
+        eff_rev = row.mod_revision
+        dependencies = ids.cid(cbor.encode([]))
+        elig_aligned = False
+        if (
+            relay["status"] == "active"
+            and (
+                self._relay_cert_renewal_sealed()
+                or self._control_member_cert_renewal_sealed()
+                or self._head_signer_replacement_sealed()
+            )
+        ):
+            erow, _ = self.store.get(source_partition.key("relay-eligibility/" + relay["peer_id"].hex()))
+            if erow is not None:
+                se = S.RELAY_ELIGIBILITY_SOURCE.decode(erow.value)
+                if int(se["term"]) == int(relay["term"]):
+                    eff_gen = int(se["source_generation"])
+                    eff_rev = int(se["source_revision"])
+                    dependencies = bytes(se["dependencies"])
+                    self._publication_blob(dependencies)
+                    elig_aligned = True
+        if old and old["source_revision"] >= eff_rev:
             self._copy_tokens[ident] = row.mod_revision
             return
         self.sink.put(ids.cid(row.value), row.value)
-        dependencies = ids.cid(cbor.encode([]))
         digest = ids.sha256(row.value)
         value = dict(
             v=1,
@@ -5887,20 +6291,21 @@ class RelayRuntime:
             source_domain="relays",
             source_partition="0",
             source_lineage=self.binding["lineage_id"],
-            source_generation=relay["term"],
-            source_revision=row.mod_revision,
+            source_generation=eff_gen,
+            source_revision=eff_rev,
             payload_cid=ids.cid(row.value),
             payload_digest=digest,
             dependencies=dependencies,
         )
         # B1.5.4: share the consumer's canonical SourceCopy preimage.
         value["decision_digest"] = source_copy_digest(value)
+        cursor_digest = value["decision_digest"] if elig_aligned else digest
 
         def verify(payload):
             return (
                 payload["value"] == value
-                and payload["source_digest"] == digest
-                and payload["source_revision"] == row.mod_revision
+                and payload["source_digest"] == cursor_digest
+                and payload["source_revision"] == eff_rev
                 and payload["dependencies"] == dependencies
             )
 
@@ -5909,9 +6314,9 @@ class RelayRuntime:
             value,
             schema=P.SOURCE_COPY,
             source_domain="relays",
-            source_generation=relay["term"],
-            source_revision=row.mod_revision,
-            source_digest=digest,
+            source_generation=eff_gen,
+            source_revision=eff_rev,
+            source_digest=cursor_digest,
             dependencies=dependencies,
             verify=verify,
         )
@@ -6700,6 +7105,13 @@ class RelayRuntime:
             keeper = getattr(getattr(self, "initial_sessions", None), "keeper", None)
         lease_lost = keeper is not None and keeper.lost.is_set()
         refused_since = getattr(self, "_role_refused_since", None)
+        if refused_since is not None and not lease_lost and (now - getattr(self, "_role_reprobe_mono", 0.0)) >= 2.0:
+            self._role_reprobe_mono = now
+            try:
+                self._assert_relay()
+                refused_since = getattr(self, "_role_refused_since", None)
+            except Exception:
+                pass
         since = getattr(self, "_authority_lost_since", None)
         peer = self.node.peer_id.hex()[:12]
         if not lease_lost and refused_since is None:
@@ -6756,6 +7168,21 @@ class RelayRuntime:
             if current is None:
                 current = getattr(getattr(self, "initial_sessions", None), "keeper", None)
             if current is None or not current.lost.is_set():
+                if self._control_member_cert_renewal_sealed() and self.node.peer_id in getattr(self, "voters", {}):
+                    rp = S.Partition(self.binding["run_id"], "relays")
+                    suf = self.node.peer_id.hex()
+                    pend, _ = self.store.get(rp.key("pending-control-renewal/" + suf))
+                    if pend is not None:
+                        rk_row, _ = self.store.get(rp.key("relay/" + suf))
+                        if rk_row is not None and S.RELAY_RECORD.decode(rk_row.value).get("status") == "gone":
+                            if current is not None:
+                                try:
+                                    current.stop(revoke=True)
+                                except Exception:
+                                    pass
+                                self._relay_session_keeper = None
+                            self._establish_own_relay_session()
+                            return True
                 return False
             self._session_recovery_not_before = now + 2.0
             self._resume_or_reestablish_relay_session()
@@ -6799,9 +7226,16 @@ class RelayRuntime:
             and auth_row.lease == sess_row.lease > 0
             and self.store.lease_ttl(auth_row.lease) > 0
         ):
-            self._relay_session_keeper = LeaseKeeper(self.store, auth_row.lease, 30).start()
-            log.info("RELAY_SESSION_LEASE_RESUMED peer=%s lease_id=%s", suffix[:12], auth_row.lease)
-            return
+            resumed_ttl = self.store.lease_keepalive_once(auth_row.lease)
+            if resumed_ttl > 0:
+                self._relay_session_keeper = LeaseKeeper(self.store, auth_row.lease, int(resumed_ttl)).start()
+                log.info(
+                    "RELAY_SESSION_LEASE_RESUMED peer=%s lease_id=%s ttl=%s",
+                    suffix[:12],
+                    auth_row.lease,
+                    resumed_ttl,
+                )
+                return
         lease_id, ttl = self.store.lease_grant(30)
         keeper = LeaseKeeper(self.store, lease_id, ttl).start()
         lease_text = str(lease_id)
@@ -6835,20 +7269,29 @@ class RelayRuntime:
             log.info("RELAY_SESSION_LEASE_REESTABLISHED_NONVOTER peer=%s lease_id=%s", suffix[:12], lease_id)
             return
         old_elig = S.RELAY_ELIGIBILITY_SOURCE.decode(rows[ek].value)
-        op_cid = ids.cid(self.relays[peer]["operator_cert"])
-        new_elig = S.RELAY_ELIGIBILITY_SOURCE.encode(
-            dict(
-                old_elig,
-                role_cert_cid=rec["role_cert_cid"],
-                operator_cert_cid=op_cid,
-                term=int(rec["term"]),
-                lease_id=lease_text,
-                source_revision=max(int(old_elig["source_revision"]), int(rows[rk].mod_revision)),
-            )
+        # Never overwrite role_cert_cid, operator_cert_cid, term, source_revision, or dependencies
+        # from this relay: only the relays/registry leader may issue an eligibility source with a
+        # new certificate and matching source-dependency-vector/cursor. Doing so here without a
+        # matching dependency vector causes validate_source_dependencies to refuse every head.
+        elig_matches_rec = (
+            bytes(old_elig["role_cert_cid"]) == bytes(rec["role_cert_cid"])
+            and int(old_elig["term"]) == int(rec["term"])
         )
+        new_elig = (
+            S.RELAY_ELIGIBILITY_SOURCE.encode(dict(old_elig, lease_id=lease_text))
+            if elig_matches_rec
+            else None
+        )
+        puts = [Put(ak, new_auth, lease_id), Put(sk, new_sess, lease_id)]
+        if new_elig is not None:
+            puts.append(Put(ek, new_elig))
         res = self.store.txn(
-            [Cmp(fk, "CREATE", "EQUAL", 0), Cmp(rk, "MOD", "EQUAL", rows[rk].mod_revision)],
-            [Put(ak, new_auth, lease_id), Put(sk, new_sess, lease_id), Put(ek, new_elig)],
+            [
+                Cmp(fk, "CREATE", "EQUAL", 0),
+                Cmp(rk, "MOD", "EQUAL", rows[rk].mod_revision),
+                Cmp(ek, "MOD", "EQUAL", rows[ek].mod_revision),
+            ],
+            puts,
         )
         if not res.succeeded:
             keeper.stop(revoke=True)
@@ -6856,14 +7299,25 @@ class RelayRuntime:
         for dom in ("members", "services", "ownership", "grants", "placement"):
             dp = S.Partition(self.binding["run_id"], dom)
             dfk = dp.key("fence/relay/" + suffix)
-            self.store.txn(
-                [Cmp(dfk, "CREATE", "EQUAL", 0)],
-                [
-                    Put(dp.key(S.rest("relay-auth", peer)), new_auth, lease_id),
-                    Put(dp.key(S.rest("relay-sess", peer)), new_sess, lease_id),
-                    Put(dp.key("relay-eligibility/" + suffix), new_elig),
-                ],
-            )
+            dek = dp.key("relay-eligibility/" + suffix)
+            dom_puts = [
+                Put(dp.key(S.rest("relay-auth", peer)), new_auth, lease_id),
+                Put(dp.key(S.rest("relay-sess", peer)), new_sess, lease_id),
+            ]
+            dom_cmps = [Cmp(dfk, "CREATE", "EQUAL", 0)]
+            if new_elig is not None:
+                dom_elig_row, _ = self.store.get(dek)
+                if dom_elig_row is not None:
+                    dom_elig = S.RELAY_ELIGIBILITY_SOURCE.decode(dom_elig_row.value)
+                    if (
+                        dom_elig["role_cert_cid"] == old_elig["role_cert_cid"]
+                        and dom_elig["dependencies"] == old_elig["dependencies"]
+                        and int(dom_elig["source_revision"]) == int(old_elig["source_revision"])
+                        and int(dom_elig["source_generation"]) == int(old_elig["source_generation"])
+                    ):
+                        dom_cmps.append(Cmp(dek, "MOD", "EQUAL", dom_elig_row.mod_revision))
+                        dom_puts.append(Put(dek, new_elig))
+            self.store.txn(dom_cmps, dom_puts)
         self._relay_session_keeper = keeper
         log.info("RELAY_SESSION_LEASE_REESTABLISHED peer=%s lease_id=%s", suffix[:12], lease_id)
 
@@ -7135,6 +7589,14 @@ class RelayRuntime:
 
     @traced("signer.verify")
     def _assert_signer(self):
+        self._refresh_control_member_certs()
+        self._refresh_head_signer_orders()
+        if not self.control_seed:
+            raise DynError(D.ROLE_DENIED, "control key required to sign heads")
+        if self.node.peer_id not in getattr(self, "voters", {}):
+            hs_overlay = getattr(self, "_hs_overlay", None)
+            if not (self._head_signer_replacement_sealed() and hs_overlay is not None and self.node.peer_id in hs_overlay.authorized_head_signers):
+                raise DynError(D.ROLE_DENIED, "peer is not a genesis voter or an operator+validator-quorum ordered head signer")
         self.trust._control(ids.kid(self.plan.control_service_pubkey), "sign-head")
         self.trust._control(
             ids.kid(self.plan.control_service_pubkey), "issue-join-cert"
@@ -7247,6 +7709,7 @@ class RelayRuntime:
 
     def _dynamic_relay_registry(self, leader_guard):
         from mesh.control.relay_membership import DynamicRelayRegistry
+        renew_sealed = self._relay_cert_renewal_sealed() or self._control_member_cert_renewal_sealed()
         return DynamicRelayRegistry(
             self.store,
             self.binding["run_id"],
@@ -7255,6 +7718,9 @@ class RelayRuntime:
             validator_policy=self.validator_relay_policy(),
             control_seed=self.control_seed,
             clock=self.clock,
+            blob_reader=self._publication_blob,
+            enable_eligibility_renewal=renew_sealed,
+            enable_expiry_fencing=renew_sealed,
         )
 
     def admit_runtime_relay(
@@ -7561,7 +8027,321 @@ class RelayRuntime:
                     self.store.txn([], [Delete(row.key)], [])
                 except Exception:
                     pass
+        if self._control_member_cert_renewal_sealed() and self.control_seed:
+            processed += self._poll_control_member_renewals(relays_partition, leader_guard)
+        if self._head_signer_replacement_sealed() and self.control_seed:
+            processed += self._poll_head_signer_orders(relays_partition, leader_guard)
+        if self._relay_cert_renewal_sealed() and self.control_seed:
+            processed += self._fence_expired_ordinary_relays(relays_partition, leader_guard)
+        if self._control_member_cert_renewal_sealed() and self.control_seed:
+            processed += self._fence_expired_control_relays(relays_partition, leader_guard)
         return processed
+
+    def _poll_head_signer_orders(self, relays_partition, leader_guard) -> int:
+        """Sealed ``relay_tier_policy.head_signer_replacement``: process queued
+        ``relays/0/pending-head-signer-order/<seq>`` orders on the ``relays/registry`` leader."""
+        from mesh.control.client import Delete, Put
+        from mesh.control.head_signer_order import commit_head_signer_order
+
+        processed = 0
+        try:
+            rows, _ = self.store.range_prefix(relays_partition.key("pending-head-signer-order/"))
+        except Exception:
+            return 0
+        root_pub = (self.config.run_dir / "root.pub").read_bytes()
+        crl_env = None
+        try:
+            ch = self.current_head()
+            if ch is not None and isinstance(getattr(ch, "head", None), dict):
+                crl_env = self._publication_blob(ch.head["crl_cid"])
+        except Exception:
+            crl_env = None
+        for row in rows[:4]:
+            suffix = row.key.rsplit("/", 1)[-1]
+            res_key = relays_partition.key("head-signer-order-result/" + suffix)
+            try:
+                payload = cbor.decode(row.value)
+                out, rs_env, emitted = commit_head_signer_order(
+                    self.store,
+                    self.binding["run_id"],
+                    self.binding,
+                    leader_guard=leader_guard,
+                    payload=payload,
+                    run_object=self.ro,
+                    root_pubkey=root_pub,
+                    control_seed=self.control_seed,
+                    now_ms=int(self.clock()),
+                    blob_reader=self._publication_blob,
+                    crl_env=crl_env,
+                    control_pubkey=self.plan.control_service_pubkey,
+                    supported_run_versions=(self.ro["v"],),
+                    replay_window=self.ro["replay_window_keys"],
+                )
+                if out.ok:
+                    if getattr(self, "sink", None) is not None:
+                        for c_cid, c_raw in emitted.items():
+                            self.sink.put(c_cid, c_raw)
+                        if rs_env is not None:
+                            self.sink.put(ids.cid(rs_env), rs_env)
+                    self._refresh_head_signer_orders()
+                    result = {
+                        "ok": True,
+                        "action": "head-signer-order",
+                        "status": out.status.name,
+                        "revision": int(out.revision),
+                        "ts_ms": int(self.clock()),
+                    }
+                    processed += 1
+                else:
+                    result = {
+                        "ok": False,
+                        "action": "head-signer-order",
+                        "status": out.status.name,
+                        "reason": str(out.detail or ""),
+                        "ts_ms": int(self.clock()),
+                    }
+            except DynError as exc:
+                result = {
+                    "ok": False,
+                    "action": "head-signer-order",
+                    "status": exc.status.name,
+                    "reason": str(exc),
+                    "ts_ms": int(self.clock()),
+                }
+            except Exception as exc:
+                result = {
+                    "ok": False,
+                    "action": "head-signer-order",
+                    "status": D.RECORD_REJECTED.name,
+                    "reason": str(exc),
+                    "ts_ms": int(self.clock()),
+                }
+            try:
+                self.store.txn([], [Put(res_key, cbor.encode(result)), Delete(row.key)], [])
+            except Exception:
+                pass
+        return processed
+
+    def _poll_control_member_renewals(self, relays_partition, leader_guard) -> int:
+        """Sealed ``relay_tier_policy.control_member_cert_renewal``: process queued
+        ``relays/0/pending-control-renewal/<peer>`` payloads on the ``relays/registry`` leader."""
+        from mesh.control.client import Delete, Put
+        from mesh.control.control_member_renewal import commit_control_member_renewal
+
+        processed = 0
+        try:
+            rows, _ = self.store.range_prefix(relays_partition.key("pending-control-renewal/"))
+        except Exception:
+            return 0
+        root_pub = (self.config.run_dir / "root.pub").read_bytes()
+        crl_env = None
+        try:
+            ch = self.current_head()
+            if ch is not None and isinstance(getattr(ch, "head", None), dict):
+                crl_env = self._publication_blob(ch.head["crl_cid"])
+        except Exception:
+            crl_env = None
+        if crl_env is None:
+            try:
+                cur_row, _ = self.store.get(self.services_partition.key("heads/current"))
+                if cur_row is not None:
+                    cur_seq = S.HEADS_CURRENT.decode(cur_row.value)["seq"]
+                    h_row, _ = self.store.get(self.services_partition.key(f"heads/{cur_seq}"))
+                    if h_row is not None:
+                        crl_env = self._publication_blob(S.CONTROL_HEAD.decode(h_row.value)["crl_cid"])
+            except Exception:
+                crl_env = None
+        for row in rows[:8]:
+            suffix = row.key.rsplit("/", 1)[-1]
+            res_key = relays_partition.key("control-renewal-result/" + suffix)
+            try:
+                payload = cbor.decode(row.value)
+                out, rs_env, emitted = commit_control_member_renewal(
+                    self.store,
+                    self.binding["run_id"],
+                    self.binding,
+                    leader_guard=leader_guard,
+                    payload=payload,
+                    root_pubkey=root_pub,
+                    control_seed=self.control_seed,
+                    voters=self.voters,
+                    now_ms=int(self.clock()),
+                    blob_reader=self._publication_blob,
+                    crl_env=crl_env,
+                    control_pubkey=self.plan.control_service_pubkey,
+                    run_object=self.ro,
+                    supported_run_versions=(self.ro["v"],),
+                    replay_window=self.ro["replay_window_keys"],
+                )
+                if out.ok:
+                    if getattr(self, "sink", None) is not None:
+                        for c_cid, c_raw in emitted.items():
+                            self.sink.put(c_cid, c_raw)
+                        if rs_env is not None:
+                            self.sink.put(ids.cid(rs_env), rs_env)
+                    self._refresh_control_member_certs()
+                    result = {
+                        "ok": True,
+                        "action": "control-member-renew",
+                        "status": out.status.name,
+                        "revision": int(out.revision),
+                        "ts_ms": int(self.clock()),
+                    }
+                    processed += 1
+                else:
+                    result = {
+                        "ok": False,
+                        "action": "control-member-renew",
+                        "status": out.status.name,
+                        "reason": str(out.detail or ""),
+                        "ts_ms": int(self.clock()),
+                    }
+            except DynError as exc:
+                result = {
+                    "ok": False,
+                    "action": "control-member-renew",
+                    "status": exc.status.name,
+                    "reason": str(exc),
+                    "ts_ms": int(self.clock()),
+                }
+            except Exception as exc:
+                result = {
+                    "ok": False,
+                    "action": "control-member-renew",
+                    "status": D.RECORD_REJECTED.name,
+                    "reason": str(exc),
+                    "ts_ms": int(self.clock()),
+                }
+            try:
+                self.store.txn([], [Put(res_key, cbor.encode(result)), Delete(row.key)], [])
+            except Exception:
+                pass
+        return processed
+
+    def _fence_expired_control_relays(self, relays_partition, leader_guard) -> int:
+        """Sealed ``relay_tier_policy.control_member_cert_renewal``: fence any active control relay
+        whose committed role certificate has reached ``not_after_unix_ms`` (only while at least one
+        other active control relay remains unexpired so the fleet never bricks itself)."""
+        now_ms = int(self.clock())
+        try:
+            relay_rows, _ = self.store.range_prefix(relays_partition.key("relay/"))
+        except Exception:
+            return 0
+        voter_peers = set(getattr(self, "voters", None) or ())
+        expired_targets: list[tuple[bytes, dict, bytes, int]] = []
+        live_voters = 0
+        for row in relay_rows:
+            try:
+                rec = S.RELAY_RECORD.decode(row.value)
+            except Exception:
+                continue
+            peer = bytes(rec["peer_id"])
+            if rec.get("status") != "active" or peer not in voter_peers:
+                continue
+            cert_cid = bytes(rec["role_cert_cid"])
+            cert_raw = self._publication_blob(cert_cid)
+            if cert_raw is None and peer in getattr(self, "relays", {}):
+                cand = self.relays[peer].get("relay_cert")
+                if cand is not None and ids.cid(cand) == cert_cid:
+                    cert_raw = bytes(cand)
+            if cert_raw is None or ids.cid(cert_raw) != cert_cid:
+                live_voters += 1
+                continue
+            try:
+                body = envelope.open_envelope(cert_raw)["_body"]
+                not_after = int(body["not_after_unix_ms"])
+            except Exception:
+                live_voters += 1
+                continue
+            if now_ms >= not_after:
+                expired_targets.append((peer, rec, cert_raw, not_after))
+            else:
+                live_voters += 1
+        if live_voters < 1 or not expired_targets:
+            return 0
+        fenced = 0
+        for peer, rec, cert_raw, not_after in expired_targets:
+            log.warning(
+                "CONTROL_RELAY_ROLE_CERT_EXPIRED peer=%s not_after_unix_ms=%d now_ms=%d status=EXPIRED",
+                peer.hex()[:16],
+                not_after,
+                now_ms,
+            )
+            try:
+                dyn_reg = self._dynamic_relay_registry(leader_guard)
+                out, rs_env = dyn_reg.fence_expired_relay(
+                    peer,
+                    role_cert_bytes=cert_raw,
+                    leave_id=f"expired-cm-{peer.hex()[:12]}-{int(rec['term'])}",
+                )
+                if out.ok:
+                    if rs_env is not None and getattr(self, "sink", None) is not None:
+                        self.sink.put(ids.cid(rs_env), rs_env)
+                    fenced += 1
+            except Exception as exc:
+                log.warning("CONTROL_RELAY_ROLE_CERT_EXPIRED_FENCE_FAILED peer=%s: %s", peer.hex()[:16], exc)
+        return fenced
+
+    def _fence_expired_ordinary_relays(self, relays_partition, leader_guard) -> int:
+        """Sealed ``relay_tier_policy.relay_cert_renewal``: fence any active non-voter relay whose
+        committed role certificate has reached ``not_after_unix_ms`` so it is refused by name
+        (``EXPIRED``) and removed from ``RelaySet`` before poisoning head acceptance."""
+        now_ms = int(self.clock())
+        fenced = 0
+        try:
+            relay_rows, _ = self.store.range_prefix(relays_partition.key("relay/"))
+        except Exception:
+            return 0
+        voter_peers = set(getattr(self, "voters", None) or ())
+        for row in relay_rows:
+            try:
+                rec = S.RELAY_RECORD.decode(row.value)
+            except Exception:
+                continue
+            peer = bytes(rec["peer_id"])
+            if rec.get("status") != "active" or peer in voter_peers:
+                continue
+            cert_cid = bytes(rec["role_cert_cid"])
+            cert_raw = self._publication_blob(cert_cid)
+            if cert_raw is None and peer in getattr(self, "relays", {}):
+                cand = self.relays[peer].get("relay_cert")
+                if cand is not None and ids.cid(cand) == cert_cid:
+                    cert_raw = bytes(cand)
+            if cert_raw is None or ids.cid(cert_raw) != cert_cid:
+                continue
+            try:
+                body = envelope.open_envelope(cert_raw)["_body"]
+                not_after = int(body["not_after_unix_ms"])
+            except Exception:
+                continue
+            if now_ms < not_after:
+                continue
+            log.warning(
+                "RELAY_ROLE_CERT_EXPIRED peer=%s role_cert_cid=%s not_after_unix_ms=%d now_ms=%d status=EXPIRED",
+                peer.hex()[:16],
+                cert_cid.hex()[:16],
+                not_after,
+                now_ms,
+            )
+            try:
+                dyn_reg = self._dynamic_relay_registry(leader_guard)
+                out, rs_env = dyn_reg.fence_expired_relay(
+                    peer,
+                    role_cert_bytes=cert_raw,
+                    leave_id=f"expired-{peer.hex()[:12]}-{int(rec['term'])}",
+                )
+                if out.ok:
+                    if rs_env is not None and getattr(self, "sink", None) is not None:
+                        self.sink.put(ids.cid(rs_env), rs_env)
+                    fenced += 1
+                    log.warning(
+                        "RELAY_ROLE_CERT_EXPIRED_FENCED peer=%s term=%d status=gone",
+                        peer.hex()[:16],
+                        int(rec["term"]),
+                    )
+            except Exception as exc:
+                log.warning("RELAY_ROLE_CERT_EXPIRED_FENCE_FAILED peer=%s: %s", peer.hex()[:16], exc)
+        return fenced
 
     def _publish(self, lead):
         # The elected publisher has no enclosing RPC byte scope. Reuse
